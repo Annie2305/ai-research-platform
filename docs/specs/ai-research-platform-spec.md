@@ -664,6 +664,6 @@ Still pending from the v0.2 review (not resolved by v0.4; see the [review resolu
 
 ## Further Notes
 
-- **Source format.** The v0.2 source file has a `.md` extension but contains RTF (F-41).
+- **Source format.** The v0.2 source is kept as the original RTF (`Architecture & Technical Specification v0.2.rtf`), with a verified Markdown conversion alongside it (`… v0.2.md`). F-41 is resolved.
 - **Development rules** [C]: v0.2 §14 applies unchanged. In particular: never bypass authorisation, never make Redis or temporary files the only durable copy, never assume a file is a standalone S3 object, and get approval before architecture changes.
 - **Tracker.** No issue tracker is configured. The specs live in `docs/`.
