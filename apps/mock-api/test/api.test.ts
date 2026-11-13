@@ -43,7 +43,16 @@ async function findFile(workbenchId: string, folderPath: string, name: string) {
 describe("workbenches (AC-01)", () => {
   it("lists only workbenches the caller is a member of", async () => {
     const page = (await (await get("/api/v1/workbenches")).json()) as WorkbenchPage;
-    expect(page.items!.map((w) => w.name)).toEqual(["CoWoS-AP6"]);
+    expect(page.items!.map((w) => [w.name, w.my_role])).toEqual([
+      ["CoWoS-AP6", "owner"],
+      ["Shared Methods", "viewer"],
+    ]);
+  });
+
+  it("forbids a viewer from renaming (role matrix, PR-1.4)", async () => {
+    const res = await fetch(apiBase + `/api/v1/workbenches/${ids.methods}`, { method: "PATCH", body: JSON.stringify({ name: "x" }) });
+    expect(res.status).toBe(403);
+    expect(((await res.json()) as { code: string }).code).toBe("forbidden");
   });
 
   it("returns not_found (never forbidden) to non-members on every path", async () => {

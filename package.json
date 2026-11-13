@@ -14,9 +14,11 @@
     "typecheck": "npm run typecheck --workspaces --if-present",
     "test": "npm run test --workspaces --if-present",
     "dev:mock": "npm run dev -w @arp/mock-api",
-    "dev:web": "npm run dev -w @arp/web"
+    "dev:web": "npm run dev -w @arp/web",
+    "test:e2e": "playwright test"
   },
   "devDependencies": {
+    "@playwright/test": "1.65.0",
     "typescript": "5.9.3"
   }
 }

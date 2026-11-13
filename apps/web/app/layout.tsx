@@ -7,12 +7,11 @@ export const metadata: Metadata = {
   description: "Multi-workbench agentic research platform",
 };
 
+// No web-font download at build time: the app must build in restricted enterprise networks (AP-06).
 export default function RootLayout({ children }: { children: ReactNode }) {
   return (
-    <html lang="en">
-      <body className="h-screen bg-white text-neutral-900 antialiased dark:bg-neutral-950 dark:text-neutral-100">
-        {children}
-      </body>
+    <html lang="en" className="font-sans">
+      <body className="h-screen overflow-hidden antialiased">{children}</body>
     </html>
   );
 }

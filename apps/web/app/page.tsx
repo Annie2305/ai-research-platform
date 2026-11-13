@@ -1,36 +1,38 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import type { User, Workbench } from "@arp/shared-types";
+import { useRouter } from "next/navigation";
 import { api } from "@/lib/api";
+import { safeStorage, storageKeys } from "@/lib/browser-storage";
 
-/** Slice 1 placeholder: proves the web → mock API wiring. Replaced by the three-column layout in slice 2. */
+/** Entry: open the last-used workbench (if still accessible) or the first one. */
 export default function Home() {
-  const [me, setMe] = useState<User | null>(null);
-  const [workbenches, setWorkbenches] = useState<Workbench[]>([]);
-  const [error, setError] = useState<string | null>(null);
+  const router = useRouter();
+  const [message, setMessage] = useState("Loading workbenches…");
 
   useEffect(() => {
-    Promise.all([api.me(), api.listWorkbenches()])
-      .then(([u, page]) => {
-        setMe(u);
-        setWorkbenches(page.items ?? []);
-      })
-      .catch((e: unknown) => setError(e instanceof Error ? e.message : String(e)));
-  }, []);
+    let cancelled = false;
+    (async () => {
+      try {
+        const [me, page] = await Promise.all([api.me(), api.listWorkbenches()]);
+        const items = page.items ?? [];
+        const last = safeStorage.getItem(storageKeys.lastWorkbench(me.id ?? ""));
+        const target = items.find((w) => w.id === last) ?? items[0];
+        if (cancelled) return;
+        if (target) router.replace(`/w/${target.id}`);
+        else setMessage("You aren't a member of any workbench yet.");
+      } catch {
+        if (!cancelled) setMessage("Couldn't load workbenches. Check that the API is running.");
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [router]);
 
   return (
-    <main className="mx-auto max-w-xl p-8">
-      <h1 className="text-xl font-semibold">AI Research Platform</h1>
-      {error && <p role="alert" className="mt-4 text-red-600">{error}</p>}
-      {me && <p className="mt-2 text-sm text-neutral-500">Signed in as {me.display_name}</p>}
-      <ul className="mt-6 space-y-1" aria-label="Workbenches">
-        {workbenches.map((w) => (
-          <li key={w.id}>
-            {w.name} <span className="text-xs text-neutral-500">({w.my_role})</span>
-          </li>
-        ))}
-      </ul>
+    <main className="grid h-screen place-items-center text-sm text-muted-foreground">
+      <p role="status">{message}</p>
     </main>
   );
 }

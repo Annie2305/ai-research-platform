@@ -84,6 +84,7 @@ export interface SeedIds {
   outsider: string;
   ap6: string;
   ap3: string;
+  methods: string;
 }
 
 export function seed(store: Store): SeedIds {
@@ -103,5 +104,9 @@ export function seed(store: Store): SeedIds {
   const ap3 = store.createWorkbench(outsider, "CoWoS-AP3").id;
   store.writeFile(outsider, ap3, "/data/confidential.csv", Buffer.from("id,value\n1,42\n"));
 
-  return { researcher, outsider, ap6, ap3 };
+  // A workbench where the researcher is only a viewer (role-matrix cases: can't rename).
+  const methods = store.createWorkbench(outsider, "Shared Methods").id;
+  store.addMember(methods, researcher, "viewer");
+
+  return { researcher, outsider, ap6, ap3, methods };
 }
