@@ -1,0 +1,22 @@
+{
+  "name": "ai-research-platform",
+  "private": true,
+  "description": "AI Research Platform monorepo. Spec: docs/specs/ai-research-platform-spec.md (v0.4).",
+  "engines": {
+    "node": ">=22.14.0"
+  },
+  "workspaces": [
+    "apps/*",
+    "packages/*"
+  ],
+  "scripts": {
+    "generate": "npm run generate -w @arp/shared-types",
+    "typecheck": "npm run typecheck --workspaces --if-present",
+    "test": "npm run test --workspaces --if-present",
+    "dev:mock": "npm run dev -w @arp/mock-api",
+    "dev:web": "npm run dev -w @arp/web"
+  },
+  "devDependencies": {
+    "typescript": "5.9.3"
+  }
+}

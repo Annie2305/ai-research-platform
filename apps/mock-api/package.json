@@ -1,0 +1,20 @@
+{
+  "name": "@arp/mock-api",
+  "private": true,
+  "type": "module",
+  "description": "Phase 1 stateful mock of the platform API (platform-api.openapi.yaml) plus a mock content origin (ADR-017). Synthetic data only.",
+  "scripts": {
+    "dev": "tsx watch src/main.ts",
+    "start": "tsx src/main.ts",
+    "test": "vitest run",
+    "typecheck": "tsc -p tsconfig.json"
+  },
+  "dependencies": {
+    "@arp/shared-types": "*"
+  },
+  "devDependencies": {
+    "@types/node": "22.20.5",
+    "tsx": "4.23.15",
+    "vitest": "5.1.0"
+  }
+}

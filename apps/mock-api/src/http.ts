@@ -1,0 +1,169 @@
+import { randomUUID } from "node:crypto";
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import type { ApiError, ErrorCode } from "@arp/shared-types";
+import { ACTIVE_MEDIA_TYPES, Forbidden, NotFound, Store, ValidationFailed } from "./store.ts";
+
+export interface MockConfig {
+  /** Origin of the web app, allowed to frame content-origin previews. */
+  appOrigin: string;
+  /** Public origin of the content listener; preview URLs point here. */
+  contentOrigin: string;
+  /** User assumed when no `x-mock-user` header is sent (mock stand-in for the session cookie). */
+  defaultUserId: string;
+}
+
+type Params = Record<string, string>;
+type Handler = (ctx: { req: IncomingMessage; res: ServerResponse; params: Params; url: URL; userId: string; requestId: string }) => Promise<void> | void;
+
+class Router {
+  private routes: { method: string; pattern: RegExp; keys: string[]; handler: Handler }[] = [];
+  on(method: string, path: string, handler: Handler) {
+    const keys: string[] = [];
+    const pattern = new RegExp("^" + path.replace(/\{(\w+)\}/g, (_, k: string) => (keys.push(k), "([^/]+)")) + "$");
+    this.routes.push({ method, pattern, keys, handler });
+  }
+  match(method: string, pathname: string): { handler: Handler; params: Params } | undefined {
+    for (const r of this.routes) {
+      if (r.method !== method) continue;
+      const m = r.pattern.exec(pathname);
+      if (m) return { handler: r.handler, params: Object.fromEntries(r.keys.map((k, i) => [k, decodeURIComponent(m[i + 1]!)])) };
+    }
+    return undefined;
+  }
+}
+
+function sendJson(res: ServerResponse, status: number, body: unknown) {
+  res.writeHead(status, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
+  res.end(JSON.stringify(body));
+}
+
+function sendError(res: ServerResponse, status: number, code: ErrorCode, message: string, requestId: string) {
+  const body: ApiError = { code, message, request_id: requestId };
+  sendJson(res, status, body);
+}
+
+async function readJson(req: IncomingMessage): Promise<unknown> {
+  const chunks: Buffer[] = [];
+  for await (const c of req) chunks.push(c as Buffer);
+  if (chunks.length === 0) return {};
+  try {
+    return JSON.parse(Buffer.concat(chunks).toString("utf8"));
+  } catch {
+    throw new ValidationFailed("body must be JSON");
+  }
+}
+
+/**
+ * API-origin byte serving (ADR-017, security-boundaries §5.2): always an attachment,
+ * nosniff, CSP sandbox, and active types downgraded to application/octet-stream.
+ */
+export function sendFileBytesAsAttachment(res: ServerResponse, bytes: Buffer, mediaType: string, filename: string, sha256: string) {
+  const safeType = ACTIVE_MEDIA_TYPES.has(mediaType) ? "application/octet-stream" : mediaType;
+  res.writeHead(200, {
+    "content-type": safeType,
+    "content-length": String(bytes.length),
+    "content-disposition": `attachment; filename*=UTF-8''${encodeURIComponent(filename)}`,
+    "x-content-type-options": "nosniff",
+    "content-security-policy": "sandbox; default-src 'none'",
+    "cache-control": "private, no-store",
+    "cross-origin-resource-policy": "same-origin",
+    "digest-sha256": sha256,
+  });
+  res.end(bytes);
+}
+
+/** Content-origin preview headers (security-boundaries §5.2). Scripts are never allowed. */
+export function contentOriginHeaders(mediaType: string, appOrigin: string): Record<string, string> {
+  return {
+    "content-type": mediaType,
+    "content-security-policy": `sandbox; default-src 'none'; img-src data:; style-src 'unsafe-inline'; font-src data:; form-action 'none'; frame-ancestors ${appOrigin}`,
+    "x-content-type-options": "nosniff",
+    "referrer-policy": "no-referrer",
+    "cache-control": "private, no-store",
+    "cross-origin-resource-policy": "cross-origin",
+  };
+}
+
+function wrap(router: Router, store: Store, config: MockConfig) {
+  return async (req: IncomingMessage, res: ServerResponse) => {
+    const requestId = (req.headers["x-request-id"] as string | undefined) ?? randomUUID();
+    res.setHeader("x-request-id", requestId);
+    const url = new URL(req.url ?? "/", "http://mock.local");
+    const found = router.match(req.method ?? "GET", url.pathname);
+    if (!found) return sendError(res, 404, "not_found", "No such route", requestId);
+    const userId = (req.headers["x-mock-user"] as string | undefined) ?? config.defaultUserId;
+    try {
+      await found.handler({ req, res, params: found.params, url, userId, requestId });
+    } catch (e) {
+      if (e instanceof NotFound) return sendError(res, 404, "not_found", "Not found", requestId);
+      if (e instanceof Forbidden) return sendError(res, 403, "forbidden", "Not allowed", requestId);
+      if (e instanceof ValidationFailed) {
+        if (e.message === "unsupported_media_type") return sendError(res, 415, "unsupported_media_type", "Preview not supported for this type", requestId);
+        return sendError(res, 422, "validation_failed", e.message, requestId);
+      }
+      console.error(e);
+      return sendError(res, 500, "internal", "Internal error", requestId);
+    }
+  };
+}
+
+export function createApiServer(store: Store, config: MockConfig): Server {
+  const r = new Router();
+
+  r.on("GET", "/healthz", ({ res }) => sendJson(res, 200, { status: "ok" }));
+  r.on("GET", "/api/v1/me", ({ res, userId }) => sendJson(res, 200, store.me(userId)));
+
+  r.on("GET", "/api/v1/workbenches", ({ res, userId }) =>
+    sendJson(res, 200, { items: store.listWorkbenches(userId), next_cursor: null }),
+  );
+  r.on("POST", "/api/v1/workbenches", async ({ req, res, userId }) => {
+    const body = (await readJson(req)) as { name?: unknown };
+    if (typeof body.name !== "string") throw new ValidationFailed("name is required");
+    sendJson(res, 201, store.createWorkbench(userId, body.name));
+  });
+  r.on("GET", "/api/v1/workbenches/{workbenchId}", ({ res, params, userId }) =>
+    sendJson(res, 200, store.getWorkbench(userId, params.workbenchId!)),
+  );
+  r.on("PATCH", "/api/v1/workbenches/{workbenchId}", async ({ req, res, params, userId }) => {
+    const body = (await readJson(req)) as { name?: unknown };
+    if (typeof body.name !== "string") throw new ValidationFailed("name is required");
+    sendJson(res, 200, store.renameWorkbench(userId, params.workbenchId!, body.name));
+  });
+
+  r.on("GET", "/api/v1/workbenches/{workbenchId}/files", ({ res, params, url, userId }) =>
+    sendJson(res, 200, store.listFolder(userId, params.workbenchId!, url.searchParams.get("folder_id") ?? undefined)),
+  );
+  r.on("GET", "/api/v1/files/{fileId}", ({ res, params, userId }) => sendJson(res, 200, store.getFile(userId, params.fileId!)));
+  r.on("GET", "/api/v1/files/{fileId}/versions", ({ res, params, userId }) =>
+    sendJson(res, 200, store.listVersions(userId, params.fileId!)),
+  );
+  r.on("GET", "/api/v1/files/{fileId}/content", ({ res, params, userId }) => {
+    const { version, file } = store.readVersion(userId, params.fileId!);
+    sendFileBytesAsAttachment(res, version.bytes, version.media_type, file.name, version.sha256);
+  });
+  r.on("GET", "/api/v1/files/{fileId}/versions/{versionId}/content", ({ res, params, userId }) => {
+    const { version, file } = store.readVersion(userId, params.fileId!, params.versionId!);
+    sendFileBytesAsAttachment(res, version.bytes, version.media_type, file.name, version.sha256);
+  });
+  r.on("POST", "/api/v1/files/{fileId}/versions/{versionId}/preview-token", ({ res, params, userId }) => {
+    const { token, expires_at } = store.createPreviewToken(userId, params.fileId!, params.versionId!);
+    sendJson(res, 201, { url: `${config.contentOrigin}/p/${token}`, expires_at });
+  });
+
+  return createServer(wrap(r, store, config));
+}
+
+/**
+ * Mock content origin (ADR-017): a separate listener (different port = different origin).
+ * Never reads cookies; authenticates only via the preview token, re-authorised per fetch.
+ */
+export function createContentServer(store: Store, config: MockConfig): Server {
+  const r = new Router();
+  r.on("GET", "/healthz", ({ res }) => sendJson(res, 200, { status: "ok" }));
+  r.on("GET", "/p/{token}", ({ res, params }) => {
+    const version = store.redeemPreviewToken(params.token!);
+    res.writeHead(200, { ...contentOriginHeaders(version.media_type, config.appOrigin), "content-length": String(version.bytes.length) });
+    res.end(version.bytes);
+  });
+  return createServer(wrap(r, store, config));
+}
