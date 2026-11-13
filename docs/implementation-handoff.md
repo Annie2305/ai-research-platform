@@ -78,7 +78,7 @@ These aren't in the spec. A ticket executor must follow them.
 
 **Source:** this handoff §1 "Remaining", plus [implementation-plan.md](implementation-plan.md) Phases 2–5.
 **Already done; must not be ticketed:** Phase 0, P1 slices 1 and 2, the contract fix.
-**No tickets exist yet**, so there's no duplication risk. If tickets are later created elsewhere, match on the `P1-S3`-style references.
+**Tickets published (2026-11-13):** 29 tickets in `.scratch/mvp/issues/` (01–29, dependency order; 07, 20 and 23 are `ready-for-human` decisions). **Work from those tickets from now on; don't regenerate them.** The table below is the input they were created from. P1-S3 → tickets 01–02, P1-S4 → 03–04, P1-S5 → 05, P1-S6 → 06.
 
 **Suggested Phase 1 tickets** (edges reflect real dependencies):
 
