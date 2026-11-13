@@ -8,3 +8,4 @@
 
 - [ ] Decision recorded in the spec's open-decisions table (D-07) with date
 - [ ] If the caps change, ADR-021's consequences are noted accordingly
+- [ ] Decision D-09 (Library caps, ADR-023) recorded with date: 16 KiB per prompt, `system` prompts counting toward the D-07 total, at most 32 tools per snapshot, at most 200 workbench-scope items per workbench

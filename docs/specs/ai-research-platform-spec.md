@@ -5,7 +5,8 @@
 | **Supersedes** | Specification v0.3 (revision 2), which superseded *Architecture & Technical Specification v0.2* |
 | **Status** | **Signed off by the Product Owner on 2026-11-13 as the implementation baseline.** Later changes go through an ADR. Incorporates the resolution of the [v0.3 architecture review](../architecture/architecture-review.md) (R-01 to R-25) and owner decisions A to F (2026-11-13). |
 | **Date** | 2026-11-13 |
-| **ADRs** | [ADR-001 to ADR-022](../decisions/initial-adrs.md) |
+| **ADRs** | [ADR-001 to ADR-023](../decisions/initial-adrs.md) |
+| **Amendments since sign-off** | **ADR-023 (2026-11-14):** Library, scoped skills, tools and prompts, Domain Bundles. Affected text is marked "ADR-023". |
 | **Architecture** | [Pi integration](../architecture/pi-integration.md) · [Component architecture](../architecture/component-architecture.md) · [Data model](../architecture/data-model.md) · [Security boundaries](../architecture/security-boundaries.md) |
 | **Contracts** | [Platform API (OpenAPI)](../api/platform-api.openapi.yaml) · [Agent tools](../api/agent-tools.md) · [Simulator Service API (OpenAPI)](../api/simulator-service.openapi.yaml) |
 | **Plans and traceability** | [Implementation plan](../implementation-plan.md) · [Review resolution](../architecture/review-resolution.md) · [v0.2 review findings](./v0.2-review-findings.md) |
@@ -33,6 +34,12 @@ Where a requirement depends on Pi SDK behaviour, it says whether that behaviour 
 - **Content-origin isolation** for HTML and SVG is now mandatory, and the Result Viewer gains image preview (PNG, JPEG, SVG).
 - **Other policies:** fail-fast context policy, redacted cross-workbench lineage, and a Simulator OpenAPI contract with service authentication.
 - **Acceptance criteria:** AC-15 to AC-18 added; AC-01 to AC-14 tightened.
+
+### Amended after sign-off (ADR-023, 2026-11-14)
+
+- The catalogue becomes the **Library**: skills, tools and prompts in platform scope and workbench scope, plus **Domain Bundles** (for example `underfill`) that a workbench applies and customises.
+- Users can author skills, prompts, `preset` tools and `script` tools in their own workbench. External connector tools stay out of scope.
+- Changed: PR-2.1, PR-2.3, PR-2.4, AR-4.2, AR-4.4, AR-5.2, the Out of Scope list. Added: PR-2.5 to PR-2.10, AR-4.6, AR-4.7, AR-5.4, AC-19, AC-20, D-09.
 
 ---
 
@@ -85,6 +92,12 @@ Use these terms consistently in code, APIs, documentation and UI.
 | **Agent Run** | One execution of the agent loop for one user message. |
 | **Tool / Tool Execution** | A versioned platform capability the agent can call, and one invocation of it. |
 | **Skill** | A versioned bundle of domain instructions (`SKILL.md` and text resources) whose `allowed-tools` are its required tools. Rendered by the platform. [D] (ADR-021) |
+| **Library** | The place that holds every Library Item a workbench can use. It replaces "catalogue" for skills, tools and prompts. [D] (ADR-023) |
+| **Library Item** | A versioned, immutable skill, tool, prompt or Domain Bundle, in **platform scope** (admin-registered, visible to all) or **workbench scope** (authored in one workbench, visible only there). [D] (ADR-023) |
+| **Tool kind** | `builtin` (platform code), `preset` (a builtin tool plus fixed arguments) or `script` (Python run in the CPU sandbox). [D] (ADR-023) |
+| **Prompt** | A versioned text item: `system` (rendered into the system prompt) or `message` (a template inserted into the chat input). [D] (ADR-023) |
+| **Domain Bundle** | A versioned manifest of skill, tool and prompt versions plus default parameters for one domain. Applying it copies its references into a snapshot. Not the skill archive of ADR-021. [D] (ADR-023) |
+| **Fork** | A workbench-scope copy of a Library Item, at version 1, recording `forked_from`. [D] (ADR-023) |
 | **Job** | A durable record of a long-running task: `agent_run`, `simulation`, `python_execution`, `storage_pack` or `storage_gc`. |
 | **Python Execution** (Sandbox Execution) | One `run_python` invocation's execution in the CPU sandbox. Records code, environment, limits, inputs and outputs. [D] (ADR-015) |
 | **Sandbox Manager** | A dedicated, credential-less service that alone controls the container runtime, stages files into sandboxes and collects outputs. [D] (ADR-016) |
@@ -116,6 +129,13 @@ Use these terms consistently in code, APIs, documentation and UI.
 11. As a workbench owner, I want to enable specific versions of approved skills, so that the agent gets domain knowledge reproducibly.
 12. As a workbench owner, I want enabling a skill to fail when the tools it needs aren't enabled, so that I never end up with a broken configuration.
 13. As a researcher, I want every agent run to record the exact configuration snapshot it used, so that I can tell how a past answer was produced.
+
+### Library (ADR-023)
+13a. As a workbench owner, I want to apply a ready-made Domain Bundle such as underfill, so that the agent has that domain's skills, tools and prompts without me assembling them.
+13b. As a workbench owner, I want to customise what a bundle gave me, so that the workbench fits my programme.
+13c. As a researcher, I want to write my own skills and prompts in my workbench, so that the agent follows my team's methods.
+13d. As a researcher, I want to save a parameter preset or a Python script as a tool, so that the agent can repeat a known analysis reliably.
+13e. As a researcher, I want reusable message templates, so that I don't retype common requests.
 
 ### Chat
 14. As a researcher, I want to send a natural-language message and see the response stream in, so that I get feedback without waiting for the whole answer.
@@ -219,10 +239,16 @@ Use these terms consistently in code, APIs, documentation and UI.
 - **PR-1.6** [P] Platform Admin is a platform-level role that manages the catalogue and has no implicit access to workbench data.
 
 ### PR-2 Agent configuration
-- **PR-2.1** [C] Workbenches use only *approved* models, tools and skills. [P] Platform Admins maintain the catalogue. Provider credentials live in the secret store and never reach an API response, the frontend, the LLM context, a sandbox or a simulator.
+- **PR-2.1** [C] Workbenches use only *approved* models, tools and skills. [P] Platform Admins maintain the model catalogue and the platform scope of the Library. [D] Workbench-scope Library Items are authored by that workbench's owners and editors (ADR-023). Provider credentials live in the secret store and never reach an API response, the frontend, the LLM context, a sandbox or a simulator.
 - **PR-2.2** [C] Each workbench independently selects its model, enabled tools and enabled skill versions.
-- **PR-2.3** [D] Configuration is a single **immutable Agent Configuration Snapshot**: model and provider reference, enabled tools and versions, enabled skills and versions, and agent parameters. Saving creates a new version (`If-Match`). Every agent run references the exact snapshot version it used (ADR-014).
+- **PR-2.3** [D] Configuration is a single **immutable Agent Configuration Snapshot**: model and provider reference, enabled tools and versions, enabled skills and versions, enabled prompts and versions, the Domain Bundles it was built from (ADR-023), and agent parameters. Saving creates a new version (`If-Match`). Every agent run references the exact snapshot version it used (ADR-014).
 - **PR-2.4** [P] Saving a snapshot is rejected (`config_invalid`) when a skill's required tools (its `allowed-tools`) aren't enabled, a model isn't approved, a tool version is unknown, or skill size caps are exceeded.
+- **PR-2.5** [D] The **Library** holds skills, tools, prompts and Domain Bundles as versioned, immutable Library Items in platform scope or workbench scope. A workbench sees platform-scope items and its own. Another workbench's items are `not_found` (ADR-023).
+- **PR-2.6** [D] A workbench owner can **apply** a Domain Bundle. Applying copies the bundle's references into a draft snapshot that the owner can edit before saving. The saved snapshot records the bundle, its version, and whether it was customised. A newer bundle version never changes a workbench until an owner applies it.
+- **PR-2.7** [D] Owners and editors can create, version, fork and withdraw workbench-scope skills, prompts, `preset` tools and `script` tools. Only a saved snapshot makes an item available to the agent.
+- **PR-2.8** [D] Prompts are `system` (rendered into the system prompt) or `message` (a template with named variables, inserted into the chat input).
+- **PR-2.9** [D] Snapshot validation also rejects (`config_invalid`): a reference to an item the workbench can't see, duplicate tool names or a name shadowing a builtin tool, a `preset` whose base tool version isn't approved, and exceeded Library caps (D-09).
+- **PR-2.10** [D] The MVP ships a platform-scope `underfill` Domain Bundle as seeded data.
 
 ### PR-3 AI Chat
 - **PR-3.1** [C] Streams responses, persists sessions, shows tool execution status and results, supports cancel, supports file references and attachments, applies workbench-specific configuration, handles errors, keeps execution history, and links to generated files, Python executions and simulation runs.
@@ -358,19 +384,22 @@ Use these terms consistently in code, APIs, documentation and UI.
 
 ### AR-4 Tool registry — see [agent-tools.md](../api/agent-tools.md)
 - **AR-4.1** [C] Tool definitions include: ID and version, name and description, input and output schemas, handler, required permissions, timeout and limits, workbench availability, and audit metadata.
-- **AR-4.2** [C][D] The MVP tools are exactly `list_files`, `read_file`, `write_file`, `search_files`, `run_simulation`, `get_simulation_status`, `get_simulation_results` [C], and **`run_python`** [D].
+- **AR-4.2** [C][D] The MVP **builtin** tools (ADR-023) are exactly `list_files`, `read_file`, `write_file`, `search_files`, `run_simulation`, `get_simulation_status`, `get_simulation_results` [C], and **`run_python`** [D].
 - **AR-4.3** [C] Every invocation validates input and permissions independently of the LLM, and writes a `tool_executions` row.
-- **AR-4.4** [P] Tools are defined in code, versioned, and seeded into `tool_definitions`.
+- **AR-4.4** [P] Builtin tools are defined in code, versioned, and seeded into `tool_definitions`. [D] `preset` and `script` tools are defined as data (ADR-023).
 - **AR-4.5** [D] There are two execution patterns:
   - **synchronous-await over a job** (`run_python`), where tool timeout > job timeout, and
   - **asynchronous submit plus poll** (simulation).
 
   Both use the same job model.
+- **AR-4.6** [D] The set of tool **handlers** in platform code is closed: the 8 builtin handlers, one `preset` dispatcher and one `script` dispatcher. A `preset` validates the call against its own schema, merges its fixed arguments (fixed values win), and invokes the base builtin handler with that tool's full authorisation. Presets don't chain (ADR-023).
+- **AR-4.7** [D] A `script` tool runs as a `python_execution` job through the same path as `run_python`, with the call's arguments staged as a file and its file parameters staged as inputs. Script code never runs in a platform process.
 
 ### AR-5 Skill registry (ADR-021)
 - **AR-5.1** [C] Skills are reusable and versioned, each with SKILL.md, optional resources, required tools and access permissions. Workbenches enable approved skills independently.
-- **AR-5.2** [P] Platform Admins register immutable skill versions from version-controlled bundles.
+- **AR-5.2** [P] Platform Admins register immutable platform-scope skill versions from version-controlled bundles. [D] Owners and editors author workbench-scope skill versions through the API (ADR-023).
 - **AR-5.3** [D] **The platform renders skills.** Enabled skill versions in the snapshot are rendered in full into the system prompt. `allowed-tools` is the required-tools list. Caps (32 KiB per skill, 96 KiB total [P]) are enforced when a snapshot is saved. Supporting resources are text-only in the MVP. Pi's directory-based skill loader isn't used.
+- **AR-5.4** [D] System prompt order: platform base prompt, enabled skills, enabled `system` prompts, then `workbench_prompt`. `system` prompts count toward the total rendered cap (ADR-023).
 
 ### AR-6 Job manager
 - **AR-6.1** [C] Durable jobs. States: `queued → running → succeeded | failed | cancelled`.
@@ -472,7 +501,7 @@ Use these terms consistently in code, APIs, documentation and UI.
 
 ## Acceptance Criteria
 
-AC-01 to AC-12 are confirmed from v0.2 [C]. Their verification steps make them testable without changing their meaning. AC-13 and AC-14 are from v0.3 [D]. **AC-15 to AC-18 are new in v0.4** [D]. Every AC is automated at the seam shown. "Scenario n" refers to the owner's ten v0.4 acceptance scenarios; the mapping is at the end of this section.
+AC-01 to AC-12 are confirmed from v0.2 [C]. Their verification steps make them testable without changing their meaning. AC-13 and AC-14 are from v0.3 [D]. **AC-15 to AC-18 are new in v0.4** [D]. **AC-19 and AC-20 were added by ADR-023** [D]. Every AC is automated at the seam shown. "Scenario n" refers to the owner's ten v0.4 acceptance scenarios; the mapping is at the end of this section.
 
 | ID | Criterion | Verification | Seam |
 |---|---|---|---|
@@ -494,6 +523,8 @@ AC-01 to AC-12 are confirmed from v0.2 [C]. Their verification steps make them t
 | **AC-16 Interruption and Cancellation** [D] | Worker interruption and cancellation leave consistent, recoverable state. *(Scenario 7)* | (a) **Cancel during `run_python`:** the job goes to `cancelled`, the container is removed, no outputs are committed, the run is `cancelled`, the turn is repaired, and the next message succeeds.<br>(b) **Kill the agent-worker mid-turn:** the run fails with `worker_lost`, its Python job is cancelled, the transcript keeps the provisional assistant `toolCall` plus a synthetic tool result and a `platform_interruption` entry, and the session continues.<br>(c) **Kill the job-worker during execution:** the job fails with `worker_lost`, the tool returns that code, and the sandbox is cleaned up.<br>(d) **Restart the sandbox-manager:** the result is `sandbox_lost`, with cleanup.<br>(e) **Timeout:** the result is `timeout`, and the log is committed.<br>(f) **Second message while a run is active:** `run_active`.<br>(g) **Cancel with Redis pub/sub disabled** still completes through polling within the poll interval plus the grace period. | API, Compose |
 | **AC-17 Cross-Workbench Isolation** [D] | Unauthorised cross-workbench access is blocked on every path. *(Scenario 8)* | User and agent in workbench B, with **no** grant to A:<br>• `read_file`, `list_files`, `search_files`, `run_python` inputs, `run_simulation` inputs, preview and download tokens, content-origin fetches and every API read of A's resources return `not_found`;<br>• `write_file` and copy into A are rejected.<br>With a read grant: reads succeed, and every write path is rejected with `forbidden`.<br>Lineage across the boundary returns redacted references with **no** ID, name, path, content, checksum or timestamp. Redacted keys differ between viewer workbenches and aren't expanded. | API |
 | **AC-18 Context Window** [D] | Context exhaustion fails fast with a structured error. | The admission check rejects an oversized message with `409 context_exceeded` and creates no run. A scripted provider overflow error during a run makes the run fail with `context_exceeded`, repairs the transcript, and sends `run_failed{code: context_exceeded}` over SSE. | API |
+| **AC-19 Library and Domain Bundles** [D] *(ADR-023)* | A workbench can apply and customise a Domain Bundle and use its own skills and prompts. | • Applying the seeded `underfill` bundle and saving produces a snapshot that records the bundle and version with `customised: false`; removing one item makes it `customised: true`.<br>• Publishing a newer bundle version changes no existing snapshot or run.<br>• A workbench-scope skill and a `system` prompt authored by an editor appear in the system prompt, in the AR-5.4 order, only after an owner saves a snapshot.<br>• A fork records `forked_from`, and editing it never changes the original.<br>• Workbench B gets `not_found` on workbench A's items, and a snapshot in B referencing one is rejected with `config_invalid`.<br>• A `message` prompt is inserted into the chat input with its variables filled (E2E). | API, E2E |
+| **AC-20 Custom Tools** [D] *(ADR-023)* | Users can define `preset` and `script` tools without widening the tool security boundary. | • A `preset` over `run_simulation` calls the simulator with the fixed parameters; the model can't override a fixed argument.<br>• A preset based on a preset or a script is rejected.<br>• A `script` tool call produces a Python execution with the same limits, output validation and lineage as `run_python`, and its lineage names the script tool version.<br>• With `run_python` disabled in the snapshot, an enabled `script` tool still works and `run_python` is blocked.<br>• The handler allowlist test passes: 8 builtin handlers plus the two dispatchers, and no other handler can be registered.<br>• A tool name that duplicates another or shadows a builtin is rejected with `config_invalid`. | API |
 
 **Scenario mapping:**
 
@@ -505,7 +536,7 @@ AC-01 to AC-12 are confirmed from v0.2 [C]. Their verification steps make them t
 | 9 | AC-05 |
 | 10 | AC-14 |
 
-**MVP definition** [D] (ADR-011, ADR-015): the MVP covers **Phases 0–5**. It's complete when **AC-01 to AC-18** pass on Docker Compose, with AC-14 counting the mock run only. Phase 6 Kubernetes deployment is post-MVP. **Phase 6 gates:**
+**MVP definition** [D] (ADR-011, ADR-015): the MVP covers **Phases 0–5**. It's complete when **AC-01 to AC-20** (AC-19 and AC-20 added by ADR-023) pass on Docker Compose, with AC-14 counting the mock run only. Phase 6 Kubernetes deployment is post-MVP. **Phase 6 gates:**
 - the real-simulator AC-14 run;
 - IT approval of the production sandbox runtime;
 - re-running AC-13, plus the sandbox parts of AC-15 and AC-16, on that runtime (closes RA-01).
@@ -525,8 +556,10 @@ Each phase's exit criterion must pass before the next phase starts [C]. The work
 | **2 Backend & Pi Agent** [C][D] | API, PostgreSQL, workbenches with membership authorisation, Redis/BullMQ, agent-worker, **`agent-runtime` on pi-agent-core 1.5.2** behind the lint boundary, configuration snapshots, **transcript persistence and repair**, Redis Streams to SSE, **cancellation and one active run**, **context fail-fast**, scripted `streamFn`, a mock tool only (R-21), dev-auth kill switch, required attribution configuration, request IDs. **Spikes S-1a to S-1d pass.** | Users can chat with an agent and run a mock tool. AC-02, AC-03 and AC-18 pass. Cancellation and interruption parts of AC-16 pass for a mock tool. |
 | **3 Storage & Traceability** [C][D] | Unified File API, PostgreSQL staging, packing as jobs (two-step, uncompressed), standalone objects, version allocation, `storage_objects.workbench_id`, the **file tools** and attachments, lineage, **content-origin listener**, safe byte serving, preview and download tokens, test hooks and the SIGKILL test. | Files stay accessible and traceable whatever their physical storage state. AC-04 to AC-08 and AC-10 (file parts) pass. |
 | **4 Simulator & Job Execution** [C][D] | Simulation jobs, a Mock Simulator implementing the **OpenAPI contract with service authentication** on the `sim` network, generated client types, the contract suite, simulation tools, job status streaming, result persistence, end-to-end lineage. | The agent can run a complete simulation workflow. AC-09, AC-10 and AC-14 (mock) pass. |
-| **5 Security, Sandbox & Python Analysis** [C][D] | Full RBAC, read-only grants, **lineage redaction**, audit logging, the **sandbox-manager** container and **`run_python`** under RA-01 controls C1–C7, spike S-3 (mount and quota mechanism), security tests, failure recovery. | Cross-workbench isolation and sandbox restrictions pass automated tests. **AC-01 to AC-18 all pass (MVP complete).** |
+| **5 Security, Sandbox & Python Analysis** [C][D] | Full RBAC, read-only grants, **lineage redaction**, audit logging, the **sandbox-manager** container and **`run_python`** under RA-01 controls C1–C7, spike S-3 (mount and quota mechanism), security tests, failure recovery. | Cross-workbench isolation and sandbox restrictions pass automated tests. **AC-01 to AC-20 all pass (MVP complete; AC-19 and AC-20 added by ADR-023).** |
 | **6 Enterprise Deployment** [C] — *post-MVP* [D] | Kubernetes manifests or Helm, CI/CD, secrets, observability, production configuration, documentation. **Production sandbox runtime ADR, IT approval, and Kubernetes no-network staging mechanism.** Real simulator integration, contract run, numerical validation. Content-origin production domain. Attribution policy. | Passes company infrastructure and security acceptance. **RA-01 closed.** |
+
+**Amendment (ADR-023) [D].** Phase 2 also delivers the Library (scopes, skills, prompts, Domain Bundles, apply and customise, the Library UI). Phase 4 also delivers `preset` tools and the seeded `underfill` bundle. Phase 5 also delivers `script` tools. The MVP exit is **AC-01 to AC-20**.
 
 **Note [D].** Python analysis is a core MVP capability but is delivered in Phase 5, because it depends on Unified File Storage (Phase 3), the job infrastructure (Phases 2–4) and the sandbox security controls (Phase 5). It's inside the MVP (ADR-011).
 
@@ -540,7 +573,8 @@ Each phase's exit criterion must pass before the next phase starts [C]. The work
 | **workbench** | Workbenches, membership, roles, grants, **central authorisation**, lineage redaction keys | `can(actor, action, resource)` |
 | **storage** | Unified File Storage (only module touching S3 or `staged_blobs`) | `write`, `read`, `list`, `move`, `copy`, `delete`, `restore`, `pack`, `recover`, plus test hooks |
 | **traceability** | Lineage edges, queries, redaction | `record(edge)`, graph queries |
-| **tool-registry** | The 8 tool definitions and handlers. `run_python` handler (job client and await). | `invoke(tool, input, ctx)` as an `AgentTool` factory |
+| **library** | Library Items, scopes, versions, forks, Domain Bundles, snapshot reference validation (ADR-023) | `resolve(ref, workbench)`, `validateRefs(snapshot)` |
+| **tool-registry** | The 8 builtin tool definitions and handlers, plus the `preset` and `script` dispatchers (ADR-023). `run_python` handler (job client and await). | `invoke(tool, input, ctx)` as an `AgentTool` factory |
 | **skill-registry** | Skill versions, validation, rendering | `render(snapshot)` |
 | **agent-runtime** | **The only Pi importer.** Agent construction, transcript store and repair, context policy, scripted `streamFn`. | `runAgentTurn`, `projectTranscript`, `validateConfigSnapshot` |
 | **simulator-adapter** | Generated Simulator client, input push, output pull, commit | Submit, status, cancel, collect |
@@ -630,7 +664,7 @@ Defined in [simulator-service.openapi.yaml](../api/simulator-service.openapi.yam
 - Deleting or archiving workbenches.
 - Cross-workbench write. Grants on sessions, jobs or configuration.
 - Full-text search.
-- A direct-simulation UI form. A skill-authoring UI. Self-service tool registration.
+- A direct-simulation UI form. External connector tools (HTTP or MCP). Sharing workbench-scope Library Items between workbenches. Personal (per-user) Library scope. *(ADR-023 moved skill authoring and `preset` / `script` tool creation into the MVP.)*
 - **Asynchronous Python tools.** Python runtimes other than the approved image. Package installation at runtime. **Any sandbox network access.** GPU execution for Python.
 - Persisting the generated Python code as a workbench file (it's recorded on the execution record instead).
 - Context truncation, summarisation or compaction.
@@ -657,6 +691,7 @@ Defined in [simulator-service.openapi.yaml](../api/simulator-service.openapi.yam
 | **D-06** | Cancelling an agent run doesn't cancel the simulations it submitted | Not cancelled [P] | Phase 4 |
 | **D-07** | Skill caps (32 KiB per skill, 96 KiB total) and text-only resources | As listed [P] | Phase 2 |
 | **D-08** | Content origin in production as a separate registrable domain (IT and Security) | Required [P] | Phase 6 |
+| **D-09** | Library caps (ADR-023): 16 KiB per prompt; `system` prompts count toward the D-07 total; at most 32 tools per snapshot; at most 200 workbench-scope items per workbench | As listed [P] | Phase 2 |
 
 Still pending from the v0.2 review (not resolved by v0.4; see the [review resolution](../architecture/review-resolution.md#pending-findings-from-the-v02-review)): F-05, F-07, F-08 (now production runtime, RA-01 closure), F-11, F-15, F-29, F-34, F-47, F-48, F-49, F-50, F-51, F-55, F-56, F-57, F-59.
 

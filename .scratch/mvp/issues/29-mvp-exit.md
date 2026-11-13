@@ -1,8 +1,8 @@
 # 29: MVP exit
 
-**What to build:** Confirm the MVP is complete: AC-01 to AC-18 pass on Docker Compose (AC-14 mock run only), and the RA-01 risk acceptance is reviewed (ADR-011).
+**What to build:** Confirm the MVP is complete: AC-01 to AC-20 pass on Docker Compose (AC-14 mock run only), and the RA-01 risk acceptance is reviewed (ADR-011).
 
-**Blocked by:** 25, 27, 28
+**Blocked by:** 25, 27, 28, 34, 36
 
 **Status:** ready-for-agent
 

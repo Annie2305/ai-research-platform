@@ -12,3 +12,7 @@
 - [ ] A tool disabled in the snapshot is blocked before execution
 - [ ] Enabled skills appear in the system prompt within the D-07 caps
 - [ ] Provider credentials never appear in any API response, transcript or log
+
+## Comments
+
+- 2026-11-14: ADR-023 extends this area. Build the snapshot as `agent-config-snapshot/1` here. Scopes, prompts, Domain Bundles and schema 2 are ticket 30 and 31; don't build them in this ticket, but don't make `skills` or `tool_definitions` hard to extend with `owner_workbench_id`.

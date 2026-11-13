@@ -17,7 +17,7 @@
 | Database schema | Done ([data-model.md](./architecture/data-model.md)) |
 | API contracts | Done ([platform-api.openapi.yaml](./api/platform-api.openapi.yaml), [agent-tools.md](./api/agent-tools.md), [simulator-service.openapi.yaml](./api/simulator-service.openapi.yaml)) |
 | Security and storage assumptions, risk register | Done ([security-boundaries.md](./architecture/security-boundaries.md), RA-01) |
-| ADRs | Done (ADR-001 to ADR-022) |
+| ADRs | Done (ADR-001 to ADR-022). ADR-023 added on 2026-11-14, after sign-off. |
 | Review resolution | Done ([review-resolution.md](./architecture/review-resolution.md)) |
 | **Owner sign-off of spec v0.4** | **Done** (2026-11-13) |
 | **Decisions D-01 to D-08 recorded or deferred with an owner** | **Done.** D-02 decided. D-01 and D-08 deferred to Phase 6, D-03 to D-05 to Phase 5, D-06 to Phase 4, D-07 to Phase 2. The Product Owner owns all of them. |
@@ -71,8 +71,9 @@ Known limits carried forward (by design in Phase 1): the explorer refreshes afte
 8. Context admission check and runtime detection.
 9. Configuration snapshot API and validation. Skill registration and rendering.
 10. A mock tool only.
+11. **Library (ADR-023):** scopes on skills and tools, `prompts`, `domain_bundles`, snapshot schema 2, apply and customise, forks, the Library UI. `preset` tools over the mock tool.
 
-Exit: AC-02, AC-03, AC-18, and the mock-tool parts of AC-16.
+Exit: AC-02, AC-03, AC-18, the mock-tool parts of AC-16, and the skill, prompt and bundle parts of AC-19.
 
 ## Phase 3 — Storage and traceability
 
@@ -90,8 +91,9 @@ Exit: AC-04 to AC-08 and the file parts of AC-10.
 2. Mock Simulator (Python) implementing the contract, **with service-token authentication**, on the `sim` network.
 3. Simulation jobs, tools, status streaming, output commit and lineage.
 4. Contract suite (response schema validation).
+5. **`preset` tools over the simulation tools, and the seeded `underfill` Domain Bundle** (ADR-023).
 
-Exit: AC-09, AC-10, and AC-14 (mock run).
+Exit: AC-09, AC-10, AC-14 (mock run), AC-19, and the preset parts of AC-20.
 
 ## Phase 5 — Security, sandbox and Python analysis
 
@@ -102,8 +104,9 @@ Exit: AC-09, AC-10, and AC-14 (mock run).
 5. Job-worker sandbox client: staging, collection, content validation, atomic commit.
 6. The `run_python` tool: await, timeouts, cancellation propagation.
 7. Security suites: AC-13, AC-16 (full), AC-17. The AC-15 end-to-end test.
+8. **`script` tools** (ADR-023), and the `underfill` bundle's analysis scripts.
 
-Exit: **AC-01 to AC-18 pass on Compose. The MVP is complete.** Then review the RA-01 register.
+Exit: **AC-01 to AC-20 pass on Compose. The MVP is complete.** Then review the RA-01 register.
 
 ## Phase 6 — Enterprise deployment (post-MVP)
 

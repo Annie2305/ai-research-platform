@@ -3,6 +3,7 @@
 These ADRs record the decisions the owner approved on 2026-11-13:
 - **ADR-001 to ADR-011:** decided during the review of *Architecture & Technical Specification v0.2*.
 - **ADR-012 to ADR-022:** decided during the resolution of the [v0.3 architecture review](../architecture/architecture-review.md), recorded in spec v0.4.
+- **ADR-023:** decided by the owner on 2026-11-14, after sign-off. It amends spec v0.4.
 
 The confirmed v0.2 principles AP-01 to AP-07 are not repeated here; see the [spec](../specs/ai-research-platform-spec.md).
 
@@ -23,15 +24,16 @@ The confirmed v0.2 principles AP-01 to AP-07 are not repeated here; see the [spe
 | 011 | The MVP is Phases 0–5 | Accepted | F-36 |
 | 012 | Pi runtime packages and integration boundary | Accepted | R-01, R-08, R-09 |
 | 013 | The per-turn Pi transcript is the authoritative session state | Accepted. Supersedes ADR-008 in part. | R-02 |
-| 014 | Immutable agent configuration snapshots | Accepted | R-19 |
+| 014 | Immutable agent configuration snapshots | Accepted. Extended by ADR-023. | R-19 |
 | 015 | `run_python`: synchronous-await tool over an asynchronous job | Accepted. Supersedes ADR-002 in part. | R-04 |
 | 016 | CPU sandbox isolation and trusted file staging | Accepted, with risk acceptance RA-01 | R-16 |
 | 017 | Content-origin isolation for active content and safe downloads | Accepted. Extends ADR-010. | R-14 |
 | 018 | Simulator Service OpenAPI contract and service authentication | Accepted. Extends ADR-005. | R-17, R-20 |
 | 019 | Fail-fast context-window policy | Accepted | R-06 |
 | 020 | Redacted cross-workbench lineage references | Accepted | R-10 |
-| 021 | Platform-rendered skills | Accepted | R-03 |
+| 021 | Platform-rendered skills | Accepted. Extended by ADR-023. | R-03 |
 | 022 | Cancellation propagation and one active run per session | Accepted | R-05 |
+| 023 | Library: scoped skills, tools and prompts, and Domain Bundles | Accepted. Extends ADR-014 and ADR-021. | Owner requirement, 2026-11-14 |
 
 ---
 
@@ -206,6 +208,8 @@ Simulator contract tests sit alongside these. Unit tests cover only pure logic i
 
 ## ADR-014 — Immutable agent configuration snapshots
 
+> **Status: Extended by ADR-023 (2026-11-14).** The snapshot gains `prompts` and `bundles` (schema 2). The decision below stands.
+
 **Context.** Model, tool and skill configuration in three independently mutated tables can't be captured atomically (R-19).
 
 **Decision.**
@@ -340,6 +344,8 @@ Simulator contract tests sit alongside these. Unit tests cover only pure logic i
 
 ## ADR-021 — Platform-rendered skills
 
+> **Status: Extended by ADR-023 (2026-11-14).** Skills may also be authored in workbench scope. The decision below stands.
+
 **Context.** R-03: Pi's skill mechanism relies on the model reading `SKILL.md` through the built-in `read` tool, which is excluded.
 
 **Decision.**
@@ -367,3 +373,56 @@ Simulator contract tests sit alongside these. Unit tests cover only pure logic i
 **Consequences.**
 - Cancellation doesn't depend on Redis pub/sub delivery.
 - AC-16 verifies the whole chain.
+
+## ADR-023 — Library: scoped skills, tools and prompts, and Domain Bundles
+
+> **Status: Accepted (2026-11-14).** Extends ADR-014 (snapshot schema 2) and ADR-021 (who may author skills). Amends spec v0.4 after sign-off: PR-2, AR-4.2, AR-4.4, AR-5.2 and the Out of Scope list. Owner decision, 2026-11-14: all of it is in the MVP, except external connectors.
+
+**Context.** Spec v0.4 has an admin-maintained catalogue of models, tools and skills. It has no prompt library, no way to group items by domain, and it puts skill authoring and self-service tool registration out of scope. The owner requires:
+- one place that holds skills, tools and prompts;
+- ready-made domain groupings (for example underfill) that a workbench can select and then customise;
+- users creating their own skills, prompts and tools.
+
+Letting users register arbitrary tool handlers would break security invariant I-1 (the tool surface is the agent's security boundary).
+
+**Decision.**
+
+- **Library.** The catalogue becomes the **Library**. It holds four kinds of versioned, immutable **Library Items**: skills, tools, prompts and Domain Bundles. Models stay in the admin-only model catalogue.
+- **Two scopes.**
+  - **Platform scope:** registered by a Platform Admin and visible to every workbench.
+  - **Workbench scope:** created by an owner or editor of one workbench, visible to that workbench's members only. A workbench-scope item can never be referenced by another workbench's snapshot or bundle (`config_invalid`). Promoting an item to platform scope means an admin registers it again.
+- **Tool kinds.** A tool definition has a `kind`:
+
+  | Kind | Defined by | What it is | Who may create it |
+  |---|---|---|---|
+  | `builtin` | Platform code | The 8 tools of spec v0.4 | Nobody at runtime (seeded on deploy) |
+  | `preset` | Data | One `builtin` tool plus fixed arguments and a narrowed input schema | Admin (platform), owner or editor (workbench) |
+  | `script` | Data | Python code plus an input schema, executed as a `python_execution` job in the CPU sandbox | Admin (platform), owner or editor (workbench) |
+
+  - A `preset` can't be based on a `preset` or a `script`. No chains.
+  - A `script` tool runs through exactly the same path as `run_python`: same authorisation, limits, concurrency caps, output validation, commit and lineage. Its code is never loaded into a platform process (I-4).
+  - **Invariant I-1 is restated, not relaxed:** the set of tool **handlers** in platform code is closed (the 8 `builtin` handlers, one `preset` dispatcher and one `script` dispatcher). `preset` and `script` definitions are data. The regression test asserts the handler allowlist and that every tool in a snapshot resolves to one of them.
+- **Prompts.** A prompt has a `kind`:
+  - `system`: rendered by the platform into the system prompt, after the enabled skills and before `workbench_prompt`.
+  - `message`: a reusable message template with named `{{variables}}`. The UI inserts it into the chat input; the transcript records the text that was sent. It has no runtime effect.
+- **Domain Bundle.** A versioned, immutable manifest that references specific versions of skills, tools and prompts, and may carry default agent parameters and limits. It never includes a model. A platform-scope bundle may reference only platform-scope items.
+  - A Domain Bundle isn't the "bundle" of ADR-021, which is the `SKILL.md` archive a skill is registered from.
+- **Applying a bundle is a copy, not a link.** Applying merges the bundle's item references into a new draft of the workbench's Agent Configuration Snapshot, which the owner may edit and then saves with `If-Match` as usual. The snapshot records `bundles: [{ bundle_id, version, customised }]`. `customised` is computed by the server: true when the snapshot no longer contains every manifest item at the manifest's version.
+- **Bundle updates never change a workbench silently.** A newer bundle version shows as "update available". Nothing changes until an owner applies it and saves a new snapshot.
+- **Customising.** After applying, the owner may add, remove or re-version items and change parameters. To change an item's content, a user **forks** it into workbench scope: a new item at version 1 with `forked_from` recorded. `builtin` tools can't be forked; they can only be the base of a `preset`.
+- **Snapshot schema 2.** `agent-config-snapshot/2` adds `prompts` and `bundles`, and `tools` may reference `preset` and `script` tools. Validation (PR-2.4) extends to: every reference is visible to the workbench and approved; tool `name`s are unique in the snapshot and don't shadow a `builtin` name; a `preset`'s base tool version is approved; caps hold.
+- **Authoring roles.** Owners and editors create and version workbench-scope items. Only owners save snapshots, so only an owner can put an item in front of the agent.
+- **Built-in domain content is data.** The `underfill` bundle and its items live in a version-controlled directory and are seeded on deploy, like `tool_definitions`. Platform modules still contain no domain-specific code (v0.2 dev rule 5).
+
+**Out of scope.**
+- External connector tools (HTTP or MCP). They need network egress, credentials and admin approval, and get their own ADR after the MVP.
+- Sharing workbench-scope items between workbenches. Per-user (personal) scope.
+- An approval workflow for promoting workbench items to platform scope.
+
+**Consequences.**
+- User-authored skill and prompt text reaches the system prompt. This stays inside one workbench and needs an owner's snapshot save, so it doesn't cross a tenant boundary. Platform-scope text is still admin-approved.
+- Tool definitions count against the context window. New caps are needed (decision D-09), and system prompts count toward the D-07 total.
+- The spec's "exactly 8 tools" (AR-4.2) now means exactly 8 `builtin` tools.
+- Script tools depend on the CPU sandbox, so they're delivered in Phase 5. Presets over simulation tools are delivered in Phase 4. Skills, prompts, bundles and the Library UI are delivered in Phase 2.
+- A workbench owner can disable `run_python` (no model-written code) and still enable a reviewed `script` tool, where the model controls only the arguments.
+- New acceptance criteria AC-19 (Library and Domain Bundles) and AC-20 (custom tools). The MVP exit becomes AC-01 to AC-20.

@@ -6,7 +6,7 @@
 | **Status** | Phase 0 deliverable, draft for owner sign-off |
 | **Date** | 2026-11-13 |
 | **Resolves** | Review findings R-14, R-15, R-16, R-17, R-18 (see [review resolution](./review-resolution.md)) |
-| **Related ADRs** | ADR-007, ADR-009, ADR-010, ADR-016, ADR-017, ADR-018, ADR-020 |
+| **Related ADRs** | ADR-007, ADR-009, ADR-010, ADR-016, ADR-017, ADR-018, ADR-020, ADR-023 |
 
 This document states the trust model, the boundaries that enforce it, and the one risk that has been knowingly accepted (**RA-01**). If anything in another document contradicts it, this document takes precedence until the conflict is resolved by ADR.
 
@@ -20,6 +20,8 @@ This document states the trust model, the boundaries that enforce it, and the on
 | **LLM output** (assistant text, tool-call names and arguments) | **Untrusted input** | Prompt injection through file content is expected, not hypothetical: the agent reads arbitrary CSV, Markdown and HTML files |
 | File content (uploads, agent writes, Python outputs, simulator outputs) | **Untrusted** | Any file may be adversarial |
 | Python code passed to `run_python` | **Untrusted** | It's written by the LLM and may be shaped by injected content |
+| `script` tool code (ADR-023) | **Untrusted** | It's written by a user. It runs only in the CPU sandbox, like `run_python` code. |
+| Workbench-scope skill, prompt and tool-description text (ADR-023) | Trusted **only within its own workbench** | Authored by that workbench's owners and editors, and enabled only by an owner's snapshot save. It never reaches another workbench's agent. |
 | Simulator Service responses | Semi-trusted | It's an authenticated internal service, but responses are still schema-validated and size-limited |
 | Platform services (API, agent-worker, job-worker) | Trusted | They hold credentials, so they must never execute untrusted code |
 | Sandbox Manager | Trusted to control the container runtime; holds **no** application credentials | ADR-016, RA-01 |
@@ -32,7 +34,8 @@ These are non-negotiable. A change that would break one needs a superseding ADR 
 - The agent can only affect the world through platform-registered tools ([agent-tools.md](../api/agent-tools.md)).
 - No tool may expose the worker's filesystem, shell, process environment, network, credentials, or the internal APIs of any platform service.
 - Pi's built-in coding tools are never loaded. Only `pi-agent-core` is used ([pi-integration.md](./pi-integration.md)), and it has none.
-- A regression test asserts that the registered tool set equals the approved allowlist, which in the MVP is exactly 8 tools.
+- A regression test asserts that the registered **handler** set equals the approved allowlist: the 8 builtin handlers, the `preset` dispatcher and the `script` dispatcher (ADR-023).
+- Library-defined tools are data. A `preset` can only narrow a builtin tool, and a `script` can only run code in the CPU sandbox. Neither adds a capability the builtin tools don't have.
 
 **I-2. Every tool call is authorised twice, independently of the LLM.**
 1. Pi's `beforeToolCall` hook (verified in `pi-agent-core` 1.5.2: `{ block: true }` prevents execution) calls the central authorisation module. It checks:

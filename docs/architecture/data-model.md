@@ -6,7 +6,7 @@
 | **Status** | Phase 0 deliverable, draft for owner sign-off. Columns are normative. Exact SQL types and indexes are finalised in the Phase 2 migration. |
 | **Date** | 2026-11-13 |
 | **Resolves** | R-02, R-05, R-07, R-12, R-13, R-19 |
-| **Related ADRs** | ADR-004, ADR-013, ADR-014, ADR-020, ADR-022 |
+| **Related ADRs** | ADR-004, ADR-013, ADR-014, ADR-020, ADR-022, ADR-023 |
 
 PostgreSQL is authoritative for all metadata, lineage, job state, transcripts and staged bytes (AR-2.4). IDs are UUIDv7 [P]: they're stable and their creation order is sortable. All timestamps are `timestamptz`. "WB" means the column references `workbenches.id`.
 
@@ -27,32 +27,40 @@ PostgreSQL is authoritative for all metadata, lineage, job state, transcripts an
 | `workbench_members` | workbench_id, user_id, role, added_by, created_at | PK(workbench_id, user_id); CHECK role ∈ (`owner`,`editor`,`viewer`). At least one owner per workbench, enforced in a transaction (PR-1.5 [P]). |
 | `resource_grants` | id, owner_workbench_id (WB), resource_type, resource_id, grantee_type (`user\|workbench`), grantee_id, permission, granted_by, created_at, revoked_at, revoked_by | CHECK resource_type ∈ (`file`,`folder`); CHECK permission = `read`; partial UNIQUE(resource_type, resource_id, grantee_type, grantee_id) WHERE revoked_at IS NULL |
 
-## 3. Catalogue and agent configuration (ADR-014)
+## 3. Catalogue, Library and agent configuration (ADR-014, ADR-023)
 
 | Table | Columns | Constraints |
 |---|---|---|
 | `model_catalog_entries` | id, provider_id, model_id, **pi_model JSONB** (a complete pi-ai `Model`: id, name, api, provider, baseUrl, input, cost, reasoning, contextWindow, maxTokens, plus optional thinkingLevelMap, promptCache, compat; R-07), secret_ref, status (`approved\|deprecated\|revoked`), revision, created_by, created_at | UNIQUE(provider_id, model_id, revision). `pi_model` is validated against pi-ai 1.5.2's `Model` type on insert. |
-| `tool_definitions` | tool_id, version, name, description, input_schema JSONB, output_schema JSONB, required_permission, execution_mode, replay (`never\|safe`), timeout_ms, status (`approved\|withdrawn`) | PK(tool_id, version). Seeded from code on deploy (AR-4.4). |
-| `skills` | skill_id, version, name, description, body_md, text_resources JSONB, allowed_tools text[], content_sha256, rendered_bytes, status (`approved\|withdrawn`), visibility (`all\|listed`), created_by, created_at | PK(skill_id, version). Immutable after insert. |
+| `tool_definitions` | tool_id, version, **kind** (`builtin\|preset\|script`), **owner_workbench_id** (WB, NULL = platform scope), name, description, input_schema JSONB, output_schema JSONB, required_permission, execution_mode, replay (`never\|safe`), timeout_ms, **base_tool_id**, **base_tool_version**, **fixed_arguments** JSONB (preset only), **code_text**, **code_sha256** (script only), **forked_from** JSONB, created_by, created_at, status (`approved\|withdrawn`) | PK(tool_id, version). Immutable after insert. `builtin` rows are seeded from code on deploy (AR-4.4) and always platform scope. CHECK: preset columns set only for `preset`, script columns only for `script`. The base of a `preset` must be `builtin`. |
+| `skills` | skill_id, version, **owner_workbench_id** (WB, NULL = platform scope), name, description, body_md, text_resources JSONB, allowed_tools text[], content_sha256, rendered_bytes, **forked_from** JSONB, status (`approved\|withdrawn`), visibility (`all\|listed`), created_by, created_at | PK(skill_id, version). Immutable after insert. `visibility` applies to platform scope only. |
 | `skill_visibility` | skill_id, workbench_id | Present only for `visibility = listed` |
+| **`prompts`** | prompt_id, version, owner_workbench_id (WB, NULL = platform scope), kind (`system\|message`), name, description, body, variables JSONB (message only), content_sha256, forked_from JSONB, status (`approved\|withdrawn`), created_by, created_at | PK(prompt_id, version). Immutable after insert. |
+| **`domain_bundles`** | bundle_id, version, owner_workbench_id (WB, NULL = platform scope), domain (for example `underfill`), name, description, **manifest JSONB**, manifest_sha256, status (`approved\|withdrawn`), created_by, created_at | PK(bundle_id, version). Immutable after insert. The manifest is validated on insert: every reference exists, is approved, and is visible to the bundle's scope. A platform-scope bundle references platform-scope items only. |
 | **`agent_config_versions`** | id, workbench_id (WB), version (int), **snapshot JSONB**, snapshot_sha256, created_by, created_at | UNIQUE(workbench_id, version). Immutable: no UPDATE or DELETE grants for the application role. |
 
 **Snapshot shape** (normative; validated on insert by `agent-runtime.validateConfigSnapshot`):
 
 ```json
 {
-  "schema": "agent-config-snapshot/1",
+  "schema": "agent-config-snapshot/2",
   "model": { "catalog_entry_id": "…", "provider_id": "anthropic", "model_id": "…", "revision": 3 },
   "parameters": { "thinking_level": "medium", "max_output_tokens": 8192, "workbench_prompt": "…" },
   "tools": [ { "tool_id": "read_file", "version": "1.0.0" }, { "tool_id": "run_python", "version": "1.0.0" } ],
   "skills": [ { "skill_id": "underfill-basics", "version": "1.2.0", "content_sha256": "…" } ],
+  "prompts": [ { "prompt_id": "underfill-report-style", "version": "1.0.0", "kind": "system", "content_sha256": "…" } ],
+  "bundles": [ { "bundle_id": "underfill", "version": "1.0.0", "customised": false } ],
   "limits": { "python": { "job_timeout_s": 120 } }
 }
 ```
 
 **Rules:**
 - An update writes a new version, conditional on the caller's `If-Match` matching the current version, and moves `workbenches.current_agent_config_version_id` in the same transaction.
-- If a catalogue entry, tool or skill in the current snapshot is later withdrawn, **new runs** fail with `config_invalid` until an owner saves a valid snapshot. Historical snapshots stay readable.
+- **Library scope (ADR-023).** Platform-scope item IDs are slugs. Workbench-scope IDs are server-generated (`ws_…` skills, `wt_…` tools, `wp_…` prompts, `wb_…` bundles). A snapshot or bundle may reference a workbench-scope item only when `owner_workbench_id` equals its own workbench; every Library read goes through the central authorisation module.
+- **Tool names.** A tool's `name` is what the model sees. It matches `[a-z][a-z0-9_]{2,47}`, is unique within a snapshot, and never equals a `builtin` name unless the tool is that builtin.
+- **`bundles` is provenance.** The server computes `customised` on save. Bundle manifests have the shape `{ skills, tools, prompts, parameters?, limits? }`, with the same reference objects as the snapshot and no `model`.
+- **Schema 1 snapshots** stay readable; they have no prompts or bundles.
+- If a catalogue entry, tool, skill or prompt in the current snapshot is later withdrawn, **new runs** fail with `config_invalid` until an owner saves a valid snapshot. Historical snapshots stay readable.
 
 ## 4. Sessions, transcripts and runs (ADR-013, ADR-022)
 
@@ -85,7 +93,7 @@ PostgreSQL is authoritative for all metadata, lineage, job state, transcripts an
 | `jobs` | id, workbench_id (WB), type (`agent_run\|simulation\|python_execution\|storage_pack\|storage_gc`), status, idempotency_key, payload JSONB, attempt, max_attempts, progress, timeout_at, lease_until, **cancel_requested_at**, failure_code, error JSONB, created_by_user, agent_run_id, tool_execution_id, request_id, created_at, started_at, ended_at | UNIQUE(workbench_id, type, idempotency_key) |
 | `simulation_runs` | id, job_id, workbench_id (WB), tool_execution_id (nullable for direct API runs), initiated_by_user, simulator_version, simulator_run_id, parameters JSONB, status, error JSONB, created_at, started_at, ended_at | — |
 | `simulation_run_inputs` | simulation_run_id, file_version_id, input_name, sha256 | PK(simulation_run_id, input_name) |
-| **`sandbox_executions`** | id, job_id, workbench_id (WB), tool_execution_id, runtime (`python`), **image_digest**, python_version, package_manifest_sha256, **code_text**, **code_sha256**, limits JSONB, status, exit_code, failure_code (`timeout\|oom\|output_quota_exceeded\|cancelled\|sandbox_lost\|worker_lost\|access_revoked\|nonzero_exit`), stdout_bytes, stderr_bytes, log_file_version_id, output_folder_id, rejected_outputs JSONB, created_at, started_at, ended_at | Code is stored on this internal record, not as a workbench file (owner decision, 2026-11-13) |
+| **`sandbox_executions`** | id, job_id, workbench_id (WB), tool_execution_id, **tool_id**, **tool_version** (`run_python`, or the `script` tool that supplied the code; ADR-023), runtime (`python`), **image_digest**, python_version, package_manifest_sha256, **code_text**, **code_sha256**, limits JSONB, status, exit_code, failure_code (`timeout\|oom\|output_quota_exceeded\|cancelled\|sandbox_lost\|worker_lost\|access_revoked\|nonzero_exit`), stdout_bytes, stderr_bytes, log_file_version_id, output_folder_id, rejected_outputs JSONB, created_at, started_at, ended_at | Code is stored on this internal record, not as a workbench file (owner decision, 2026-11-13) |
 | `sandbox_execution_inputs` | sandbox_execution_id, file_version_id, mount_name, sha256 | PK(sandbox_execution_id, mount_name) |
 
 ## 7. Lineage (ADR-020)
@@ -105,6 +113,8 @@ Edge direction is **effect → cause**: the source is the newer entity, the targ
 | `invoked` | tool_execution → simulation_run or sandbox_execution |
 | `executed_in` | tool_execution → agent_run |
 | `configured_by` | agent_run → agent_config_version |
+
+Library Items aren't lineage nodes. They're reached through the snapshot (`configured_by`) and, for `script` tools, through `sandbox_executions.tool_id` and `tool_version`.
 
 Python code and environment aren't separate nodes. They're attributes of the `sandbox_execution` node (`code_sha256`, `image_digest`, `python_version`, `package_manifest_sha256`), and the code text is returned only to authorised readers.
 

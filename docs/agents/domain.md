@@ -7,7 +7,7 @@ This is a **single-context** repo. Its domain docs live where the project alread
 ## Before exploring, read these
 
 - **Glossary:** the `## Glossary` section of [`docs/specs/ai-research-platform-spec.md`](../specs/ai-research-platform-spec.md) (spec v0.4). If a root `GLOSSARY.md` is added later, it takes precedence.
-- **ADRs:** [`docs/decisions/initial-adrs.md`](../decisions/initial-adrs.md). It's a single file, currently holding ADR-001 to ADR-022. Read the ADRs that touch the area you're about to work in. The file's own rule applies: ADRs are **never edited in place**, only superseded by a new ADR. The one exception is a status-line pointer to the ADR that superseded it.
+- **ADRs:** [`docs/decisions/initial-adrs.md`](../decisions/initial-adrs.md). It's a single file, currently holding ADR-001 to ADR-023. Read the ADRs that touch the area you're about to work in. The file's own rule applies: ADRs are **never edited in place**, only superseded by a new ADR. The one exception is a status-line pointer to the ADR that superseded it.
 
 If any of these files don't exist, **proceed silently**. Don't flag their absence; don't suggest creating them upfront. The `/domain-modeling` skill creates them lazily when terms or decisions actually get resolved.
 
@@ -16,7 +16,7 @@ If any of these files don't exist, **proceed silently**. Don't flag their absenc
 ```
 /
 ├── docs/specs/ai-research-platform-spec.md   ← § Glossary
-├── docs/decisions/initial-adrs.md            ← ADR-001 … ADR-022
+├── docs/decisions/initial-adrs.md            ← ADR-001 … ADR-023
 ├── apps/
 └── packages/
 ```

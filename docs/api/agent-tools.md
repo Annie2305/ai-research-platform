@@ -6,9 +6,9 @@
 | **Status** | Phase 0 contract, draft for owner sign-off |
 | **Date** | 2026-11-13 |
 | **Resolves** | R-04, R-15 (tool allowlist), R-08 (execution mode) |
-| **Related ADRs** | ADR-012, ADR-015, ADR-016, ADR-018 |
+| **Related ADRs** | ADR-012, ADR-015, ADR-016, ADR-018, ADR-023 |
 
-The MVP tool allowlist has **exactly 8 tools**. A regression test asserts that the registered tool set equals this list (security-boundaries I-1). The v0.2 tool names are unchanged [C]. `run_code` (ADR-002) is replaced by **`run_python`** (ADR-015).
+The MVP has **exactly 8 builtin tools**, plus `preset` and `script` tools defined as data in the Library ([below](#library-defined-tools-adr-023)). A regression test asserts that the registered **handler** set equals the 8 builtin handlers plus the two dispatchers (security-boundaries I-1). The v0.2 tool names are unchanged [C]. `run_code` (ADR-002) is replaced by **`run_python`** (ADR-015).
 
 ## Common rules
 
@@ -170,3 +170,35 @@ The sandbox execution node carries `code_sha256`, `image_digest`, `python_versio
 - **Input:** `{ simulation_id: uuid }`
 - **Output:** `{ simulation_id, simulator_version, outputs: [{ path, file_id, version_id, media_type, size }] }`. Returns `validation_failed` if the simulation hasn't succeeded.
 - **Lineage:** each output file_version `generated_by` simulation_run (recorded at commit time by the job-worker).
+
+## Library-defined tools (ADR-023)
+
+These are data, not code. Each one becomes a pi-agent-core `AgentTool` whose `name`, `description` and input schema come from its `tool_definitions` row, and whose handler is one of two platform dispatchers. All the [common rules](#common-rules) apply.
+
+### `preset` tools
+
+- **Definition:** `{ base_tool: { tool_id, version }, fixed_arguments: object, input_schema }`. The base must be a `builtin` tool. `input_schema` must be a subset of the base schema with the fixed properties removed.
+- **Call:**
+  1. validate the arguments against the preset's `input_schema`,
+  2. merge `fixed_arguments` over them (fixed values win),
+  3. validate the result against the base tool's schema, and
+  4. invoke the base handler, with the base tool's permission, authorisation, timeout and `replay` rule.
+- **Record:** the `tool_executions` row carries the preset's `tool_id` and version, and its `input` holds the merged arguments.
+- **Output and lineage:** exactly the base tool's.
+
+### `script` tools
+
+- **Definition:** `{ code_text (UTF-8, <= 64 KiB), input_schema, timeout_s? }`. In `input_schema`, a property marked `"x-platform-file": true` takes a file **version ID**.
+- **Call:** runs as a `python_execution` job through the same steps as [`run_python`](#run_python):
+  - the validated arguments are staged as `/input/.platform/args.json`;
+  - each file property is authorised (read) and staged as `/input/<property name>`;
+  - the code is the definition's `code_text`, never text from the model;
+  - limits, queue budget, concurrency caps, cancellation, output validation and commit are `run_python`'s.
+- **Output:** the `run_python` output shape.
+- **Lineage:** as for `run_python`. The `sandbox_executions` row records the script tool's `tool_id` and `tool_version`, and `code_sha256` equals the definition's.
+- **Availability:** needs Python execution enabled on the platform. It doesn't need `run_python` enabled in the snapshot.
+
+| Kind | Permission | `replay` | Timeout |
+|---|---|---|---|
+| `preset` | The base tool's | The base tool's | The base tool's |
+| `script` | edit (own workbench); read on file arguments | `never` | `tool_timeout`, as for `run_python` |
