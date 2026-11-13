@@ -689,7 +689,7 @@ Defined in [simulator-service.openapi.yaml](../api/simulator-service.openapi.yam
 | **D-04** | Python sandbox image package set (for example numpy, pandas, scipy, matplotlib, …) and the Python version | To be proposed in Phase 5 | Phase 5 |
 | **D-05** | Python output allowlist (`csv tsv txt md json png jpg jpeg svg html pdf`) and committing valid outputs on a non-zero exit | As listed [P] | Phase 5 |
 | **D-06** | Cancelling an agent run doesn't cancel the simulations it submitted | Not cancelled [P] | Phase 4 |
-| **D-07** | Skill caps (32 KiB per skill, 96 KiB total) and text-only resources | As listed [P] | Phase 2 |
+| **D-07** | Skill caps (32 KiB per skill, 96 KiB total) and text-only resources | **Decided 2026-11-14:** the Product Owner confirmed the proposed caps and the text-only rule unchanged. | — (closed) |
 | **D-08** | Content origin in production as a separate registrable domain (IT and Security) | Required [P] | Phase 6 |
 | **D-09** | Library caps (ADR-023): 16 KiB per prompt; `system` prompts count toward the D-07 total; at most 32 tools per snapshot; at most 200 workbench-scope items per workbench | As listed [P] | Phase 2 |
 
