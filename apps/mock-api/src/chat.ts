@@ -32,6 +32,7 @@ interface StoredSession {
   created_at: string;
   active_run_id: string | null;
   last_input_tokens: number;
+  deleted: boolean;
 }
 
 interface StoredRun {
@@ -74,7 +75,7 @@ export class ChatService {
   listSessions(userId: string, workbenchId: string): Session[] {
     if (!this.deps.roleOf(userId, workbenchId)) throw new NotFound();
     return [...this.sessions.values()]
-      .filter((s) => s.workbench_id === workbenchId && s.owner_id === userId)
+      .filter((s) => s.workbench_id === workbenchId && s.owner_id === userId && !s.deleted)
       .sort((a, b) => b.created_at.localeCompare(a.created_at))
       .map((s) => this.toSession(s));
   }
@@ -92,6 +93,7 @@ export class ChatService {
       created_at: new Date().toISOString(),
       active_run_id: null,
       last_input_tokens: 0,
+      deleted: false,
     };
     this.sessions.set(s.id, s);
     this.transcripts.set(s.id, []);
@@ -110,8 +112,24 @@ export class ChatService {
   /** Sessions are private: anyone but the creator (still a member) gets not_found. */
   private ownSession(userId: string, sessionId: string): StoredSession {
     const s = this.sessions.get(sessionId);
-    if (!s || s.owner_id !== userId || !this.deps.roleOf(userId, s.workbench_id)) throw new NotFound();
+    if (!s || s.deleted || s.owner_id !== userId || !this.deps.roleOf(userId, s.workbench_id)) throw new NotFound();
     return s;
+  }
+
+  /** renameSession (ticket 37): creator only. */
+  renameSession(userId: string, sessionId: string, title: string): Session {
+    const s = this.ownSession(userId, sessionId);
+    const trimmed = title.trim();
+    if (!trimmed || trimmed.length > 200) throw new ValidationFailed("title must be 1..200 characters");
+    s.title = trimmed;
+    return this.toSession(s);
+  }
+
+  /** deleteSession (ticket 37): soft delete. Transcript and runs stay for lineage; refused while a run is active. */
+  deleteSession(userId: string, sessionId: string): void {
+    const s = this.ownSession(userId, sessionId);
+    if (s.active_run_id) throw new Conflict("run_active", "cancel the active run before deleting this chat");
+    s.deleted = true;
   }
 
   // ---------------------------------------------------------------- runs

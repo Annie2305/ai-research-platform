@@ -595,3 +595,36 @@ describe("Mock AI Chat: sessions, streaming, cancel, resume, admission (ticket 0
     expect(res.status).toBe(403);
   });
 });
+
+describe("chat thread rename and delete (ticket 37)", () => {
+  const send = (method: string, path: string, body?: unknown, user?: string) =>
+    fetch(apiBase + path, {
+      method,
+      body: body === undefined ? undefined : JSON.stringify(body),
+      headers: { "content-type": "application/json", ...(user ? { "x-mock-user": user } : {}) },
+    });
+
+  it("renames a session; validates the title; only the creator can", async () => {
+    const s = (await (await send("POST", "/api/v1/sessions", { workbench_id: ids.ap6 })).json()) as Session;
+    const res = await send("PATCH", `/api/v1/sessions/${s.id}`, { title: "  Reflow study  " });
+    expect(res.status).toBe(200);
+    expect(((await res.json()) as Session).title).toBe("Reflow study");
+    expect((await send("PATCH", `/api/v1/sessions/${s.id}`, { title: " " })).status).toBe(422);
+    expect((await send("PATCH", `/api/v1/sessions/${s.id}`, { title: "x" }, ids.outsider)).status).toBe(404);
+  });
+
+  it("soft-deletes a session: gone from the list and unreachable; refused while a run is active", async () => {
+    const s = (await (await send("POST", "/api/v1/sessions", { workbench_id: ids.ap6 })).json()) as Session;
+    const run = (await (await send("POST", `/api/v1/sessions/${s.id}/messages`, { text: "hi" })).json()) as AgentRun;
+    const busy = await send("DELETE", `/api/v1/sessions/${s.id}`);
+    expect(busy.status).toBe(409);
+    expect(((await busy.json()) as ApiError).code).toBe("run_active");
+    await send("POST", `/api/v1/agent-runs/${run.id}/cancel`);
+
+    expect((await send("DELETE", `/api/v1/sessions/${s.id}`)).status).toBe(204);
+    const list = (await (await get(`/api/v1/workbenches/${ids.ap6}/sessions`)).json()) as Session[];
+    expect(list.some((x) => x.id === s.id)).toBe(false);
+    expect((await get(`/api/v1/sessions/${s.id}`)).status).toBe(404);
+    expect((await send("POST", `/api/v1/sessions/${s.id}/messages`, { text: "again" })).status).toBe(404);
+  });
+});

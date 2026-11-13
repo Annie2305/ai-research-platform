@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: AI Research Platform API
-  version: 0.4.1
+  version: 0.4.2
   summary: Public REST and SSE API of the AI Research Platform (v1 routes).
   description: |
     Phase 0 contract for spec v0.4. The frontend (Phase 1 mocks included) and all integration tests use only this API.
@@ -511,6 +511,27 @@ paths:
       responses:
         "200": { description: Session, content: { application/json: { schema: { $ref: "#/components/schemas/Session" } } } }
         "404": { $ref: "#/components/responses/Error" }
+    patch:
+      tags: [sessions]
+      operationId: renameSession
+      description: Creator only (sessions are private, PR-3.2). Added in 0.4.2 (ticket 37).
+      requestBody:
+        required: true
+        content: { application/json: { schema: { type: object, required: [title], additionalProperties: false, properties: { title: { type: string, minLength: 1, maxLength: 200 } } } } }
+      responses:
+        "200": { description: Renamed, content: { application/json: { schema: { $ref: "#/components/schemas/Session" } } } }
+        "404": { $ref: "#/components/responses/Error" }
+        "422": { $ref: "#/components/responses/Error" }
+    delete:
+      tags: [sessions]
+      operationId: deleteSession
+      description: |
+        Creator only. Soft delete: the session leaves the session list and can't be continued, but its transcript and
+        agent runs are kept for lineage and audit. Refused with `run_active` while a run is active. Added in 0.4.2 (ticket 37).
+      responses:
+        "204": { description: Deleted }
+        "404": { $ref: "#/components/responses/Error" }
+        "409": { description: "`run_active`", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
   /api/v1/sessions/{sessionId}/transcript:
     parameters: [ { $ref: "#/components/parameters/SessionId" }, { $ref: "#/components/parameters/Cursor" }, { $ref: "#/components/parameters/Limit" } ]
     get:

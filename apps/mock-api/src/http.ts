@@ -250,6 +250,15 @@ export function createApiServer(store: Store, config: MockConfig): Server {
     sendJson(res, 201, store.chat.createSession(userId, body.workbench_id, optionalString(body, "title")));
   });
   r.on("GET", "/api/v1/sessions/{sessionId}", ({ res, params, userId }) => sendJson(res, 200, store.chat.getSession(userId, params.sessionId!)));
+  r.on("PATCH", "/api/v1/sessions/{sessionId}", async ({ req, res, params, userId }) => {
+    const body = (await readJson(req)) as { title?: unknown };
+    if (typeof body.title !== "string") throw new ValidationFailed("title is required");
+    sendJson(res, 200, store.chat.renameSession(userId, params.sessionId!, body.title));
+  });
+  r.on("DELETE", "/api/v1/sessions/{sessionId}", ({ res, params, userId }) => {
+    store.chat.deleteSession(userId, params.sessionId!);
+    res.writeHead(204).end();
+  });
   r.on("GET", "/api/v1/sessions/{sessionId}/transcript", ({ res, params, userId }) =>
     sendJson(res, 200, store.chat.transcript(userId, params.sessionId!)),
   );
