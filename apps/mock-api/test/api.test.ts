@@ -256,7 +256,7 @@ describe("File Explorer: browse, upload, create folders (ticket 01)", () => {
 
   it("forbids a viewer from uploading or creating folders, while still letting them browse", async () => {
     const root = await listing(ids.methods);
-    expect(root.folders).toEqual([]);
+    expect(root.folders!.map((f) => f.name)).toEqual(["protocols"]);
 
     const up = await upload(ids.methods, "/notes.txt", "x");
     expect(up.status).toBe(403);
@@ -265,7 +265,7 @@ describe("File Explorer: browse, upload, create folders (ticket 01)", () => {
     const mk = await createFolder({ workbench_id: ids.methods, name: "mine" });
     expect(mk.status).toBe(403);
     expect(await errorCode(mk)).toBe("forbidden");
-    expect((await listing(ids.methods)).folders).toEqual([]);
+    expect((await listing(ids.methods)).folders!.map((f) => f.name)).toEqual(["protocols"]);
   });
 
   it("returns not_found (never forbidden) to non-members for upload and create folder", async () => {
@@ -339,18 +339,145 @@ describe("File Explorer: move files and folders (ticket 02, PR-5.3)", () => {
     const res = await json("PATCH", `/api/v1/files/${own.file_id}`, { folder_id: foreign.folders![0]!.id });
     expect(res.status).toBe(404);
 
-    const methodsRoot = (await (await get(`/api/v1/workbenches/${ids.methods}/files`, ids.outsider)).json()) as FolderListing;
-    expect(methodsRoot.folders).toEqual([]);
-    const outsiderFile = await (async () => {
-      const form = new FormData();
-      form.set("path", "/shared/doc.txt");
-      form.set("file", new Blob(["x"]), "doc.txt");
-      return (await (
-        await fetch(apiBase + `/api/v1/workbenches/${ids.methods}/files`, { method: "POST", body: form, headers: { "x-mock-user": ids.outsider } })
-      ).json()) as FileVersion;
-    })();
-    const root = (await (await get(`/api/v1/workbenches/${ids.methods}/files`)).json()) as FolderListing;
-    const forbidden = await json("PATCH", `/api/v1/files/${outsiderFile.file_id}`, { folder_id: root.folders![0]!.parent_id });
+    const methodsRoot = (await (await get(`/api/v1/workbenches/${ids.methods}/files`)).json()) as FolderListing;
+    const protocols = methodsRoot.folders![0]!;
+    const seeded = (await (await get(`/api/v1/workbenches/${ids.methods}/files?folder_id=${protocols.id}`)).json()) as FolderListing;
+    const forbidden = await json("PATCH", `/api/v1/files/${seeded.files![0]!.id}`, { folder_id: protocols.parent_id });
     expect(forbidden.status).toBe(403);
+  });
+});
+
+describe("File Explorer: rename, copy, delete, history, restore, shared (ticket 02)", () => {
+  const send = (method: string, path: string, body?: unknown, user?: string) =>
+    fetch(apiBase + path, {
+      method,
+      body: body === undefined ? undefined : JSON.stringify(body),
+      headers: { "content-type": "application/json", ...(user ? { "x-mock-user": user } : {}) },
+    });
+  const put = async (path: string, text: string) => {
+    const form = new FormData();
+    form.set("path", path);
+    form.set("file", new Blob([text]), "f");
+    const res = await fetch(apiBase + `/api/v1/workbenches/${ids.ap6}/files`, { method: "POST", body: form });
+    expect(res.status).toBe(201);
+    return (await res.json()) as FileVersion;
+  };
+  const bytesOf = async (fileId: string, versionId: string) => (await get(`/api/v1/files/${fileId}/versions/${versionId}/content`)).text();
+
+  it("renames a file and a folder without changing IDs or versions", async () => {
+    const v = await put("/rename-me/before.txt", "x");
+    const file = (await (await send("PATCH", `/api/v1/files/${v.file_id}`, { name: "after.txt" })).json()) as { id: string; path: string; latest_version: number };
+    expect(file).toMatchObject({ id: v.file_id, path: "/rename-me/after.txt", latest_version: 1 });
+
+    const folderId = ((await (await get(`/api/v1/files/${v.file_id}`)).json()) as { folder_id: string }).folder_id;
+    const folder = (await (await send("PATCH", `/api/v1/folders/${folderId}`, { name: "renamed" })).json()) as Folder;
+    expect(folder).toMatchObject({ id: folderId, path: "/renamed" });
+    expect(((await (await get(`/api/v1/files/${v.file_id}`)).json()) as { path: string }).path).toBe("/renamed/after.txt");
+    expect((await send("PATCH", `/api/v1/files/${v.file_id}`, { name: "a/b" })).status).toBe(422);
+  });
+
+  it("copies a file: a new file whose version 1 has the same bytes and a copy provenance edge", async () => {
+    const v = await put("/copy-src/data.csv", "a,b\n1,2\n");
+    const res = await send("POST", `/api/v1/files/${v.file_id}/copy`, { destination_workbench_id: ids.ap6, path: "/copy-src/data copy.csv" });
+    expect(res.status).toBe(201);
+    const copy = (await res.json()) as FileVersion;
+    expect(copy.file_id).not.toBe(v.file_id);
+    expect(copy).toMatchObject({ version: 1, sha256: v.sha256, media_type: "text/csv", provenance: { kind: "copy", ref: v.id } });
+    const again = await send("POST", `/api/v1/files/${v.file_id}/copy`, { destination_workbench_id: ids.ap6, path: "/copy-src/data copy.csv" });
+    expect(again.status).toBe(409);
+    const noAccess = await send("POST", `/api/v1/files/${v.file_id}/copy`, { destination_workbench_id: ids.ap3, path: "/x.csv" });
+    expect(noAccess.status).toBe(404);
+  });
+
+  it("soft-deletes a file: gone from listings and metadata, versions still readable by version ID", async () => {
+    const v = await put("/delete-me/gone.txt", "keep my bytes");
+    expect((await send("DELETE", `/api/v1/files/${v.file_id}`)).status).toBe(204);
+    expect((await get(`/api/v1/files/${v.file_id}`)).status).toBe(404);
+    expect((await get(`/api/v1/files/${v.file_id}/content`)).status).toBe(404);
+    expect(await bytesOf(v.file_id!, v.id!)).toBe("keep my bytes");
+    expect((await get(`/api/v1/files/${v.file_id}/versions/${v.id}/content`, ids.outsider)).status).toBe(404);
+    // The name is free again (unique among non-deleted siblings, PR-5.6).
+    expect((await put("/delete-me/gone.txt", "new")).version).toBe(1);
+  });
+
+  it("soft-deletes a folder with everything below it", async () => {
+    const v = await put("/doomed/inner/deep.txt", "x");
+    const root = (await (await get(`/api/v1/workbenches/${ids.ap6}/files`)).json()) as FolderListing;
+    const doomed = root.folders!.find((f) => f.name === "doomed")!;
+    expect((await send("DELETE", `/api/v1/folders/${doomed.id}`)).status).toBe(204);
+    const after = (await (await get(`/api/v1/workbenches/${ids.ap6}/files`)).json()) as FolderListing;
+    expect(after.folders!.some((f) => f.name === "doomed")).toBe(false);
+    expect((await get(`/api/v1/files/${v.file_id}`)).status).toBe(404);
+    expect((await get(`/api/v1/workbenches/${ids.ap6}/files?folder_id=${doomed.id}`)).status).toBe(404);
+  });
+
+  it("lists every version newest first with size, time and provenance; restore creates version N+1", async () => {
+    const v1 = await put("/history/notes.txt", "first");
+    await put("/history/notes.txt", "second!");
+    const versions = (await (await get(`/api/v1/files/${v1.file_id}/versions`)).json()) as FileVersion[];
+    expect(versions.map((v) => [v.version, v.size, v.provenance?.kind])).toEqual([
+      [2, 7, "user"],
+      [1, 5, "user"],
+    ]);
+    expect(Number.isNaN(Date.parse(versions[0]!.created_at!))).toBe(false);
+
+    const res = await send("POST", `/api/v1/files/${v1.file_id}/versions/${v1.id}/restore`);
+    expect(res.status).toBe(201);
+    const v3 = (await res.json()) as FileVersion;
+    expect(v3).toMatchObject({ version: 3, sha256: v1.sha256, provenance: { kind: "restore", ref: v1.id } });
+    expect(await bytesOf(v1.file_id!, v3.id!)).toBe("first");
+  });
+
+  it("saves content with If-Match; a stale base version is a version_conflict", async () => {
+    const v1 = await put("/save/doc.txt", "one");
+    const ok = await fetch(apiBase + `/api/v1/files/${v1.file_id}/content`, { method: "PUT", body: "two", headers: { "if-match": "1" } });
+    expect(ok.status).toBe(201);
+    expect(((await ok.json()) as FileVersion).version).toBe(2);
+    const stale = await fetch(apiBase + `/api/v1/files/${v1.file_id}/content`, { method: "PUT", body: "three", headers: { "if-match": "1" } });
+    expect(stale.status).toBe(409);
+    expect(((await stale.json()) as ApiError).code).toBe("version_conflict");
+    const missing = await fetch(apiBase + `/api/v1/files/${v1.file_id}/content`, { method: "PUT", body: "x" });
+    expect(missing.status).toBe(422);
+  });
+
+  it("lists resources shared with the workbench as read-only; writes to them are forbidden", async () => {
+    const shared = (await (await get(`/api/v1/workbenches/${ids.ap6}/shared`)).json()) as FolderListing;
+    expect(shared.files!.map((f) => [f.name, f.shared])).toEqual([["material-properties.csv", true]]);
+    expect(shared.folders!.map((f) => f.path)).toEqual(["/standards"]);
+
+    const inside = (await (await get(`/api/v1/workbenches/${ids.ap3}/files?folder_id=${shared.folders![0]!.id}`)).json()) as FolderListing;
+    expect(inside.files!.map((f) => [f.name, f.shared])).toEqual([["jedec-notes.txt", true]]);
+    // The grant covers that folder only, not the rest of the owner's workbench.
+    expect((await get(`/api/v1/workbenches/${ids.ap3}/files`)).status).toBe(404);
+
+    const file = shared.files![0]!;
+    expect((await get(`/api/v1/files/${file.id}/content`)).status).toBe(200);
+    for (const res of [
+      await send("PATCH", `/api/v1/files/${file.id}`, { name: "mine.csv" }),
+      await send("DELETE", `/api/v1/files/${file.id}`),
+      await fetch(apiBase + `/api/v1/files/${file.id}/content`, { method: "PUT", body: "x", headers: { "if-match": "1" } }),
+    ]) {
+      expect(res.status).toBe(403);
+    }
+    // A shared file can be copied into a workbench the caller edits (PR-5.4).
+    const copy = await send("POST", `/api/v1/files/${file.id}/copy`, { destination_workbench_id: ids.ap6, path: "/imported/materials.csv" });
+    expect(copy.status).toBe(201);
+  });
+
+  it("forbids viewers from rename, delete, copy-into and restore", async () => {
+    const root = (await (await get(`/api/v1/workbenches/${ids.methods}/files`)).json()) as FolderListing;
+    const protocols = root.folders![0]!;
+    const file = ((await (await get(`/api/v1/workbenches/${ids.methods}/files?folder_id=${protocols.id}`)).json()) as FolderListing).files![0]!;
+    const version = ((await (await get(`/api/v1/files/${file.id}/versions`)).json()) as FileVersion[])[0]!;
+    for (const res of [
+      await send("PATCH", `/api/v1/files/${file.id}`, { name: "x.md" }),
+      await send("PATCH", `/api/v1/folders/${protocols.id}`, { name: "x" }),
+      await send("DELETE", `/api/v1/files/${file.id}`),
+      await send("DELETE", `/api/v1/folders/${protocols.id}`),
+      await send("POST", `/api/v1/files/${file.id}/copy`, { destination_workbench_id: ids.methods, path: "/copy.md" }),
+      await send("POST", `/api/v1/files/${file.id}/versions/${version.id}/restore`),
+    ]) {
+      expect(res.status).toBe(403);
+    }
   });
 });

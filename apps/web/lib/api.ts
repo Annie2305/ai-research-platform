@@ -18,6 +18,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     const body = (await res.json().catch(() => null)) as ApiError | null;
     throw new ApiRequestError(res.status, body ?? { code: "internal", message: `HTTP ${res.status}`, request_id: "" });
   }
+  if (res.status === 204) return undefined as T;
   return (await res.json()) as T;
 }
 
@@ -44,6 +45,27 @@ export const api = {
     request<File>(`/api/v1/files/${encodeURIComponent(fileId)}`, { method: "PATCH", body: JSON.stringify({ folder_id: folderId }) }),
   moveFolder: (folderId: string, parentId: string) =>
     request<Folder>(`/api/v1/folders/${encodeURIComponent(folderId)}`, { method: "PATCH", body: JSON.stringify({ parent_id: parentId }) }),
+  renameFile: (fileId: string, name: string) =>
+    request<File>(`/api/v1/files/${encodeURIComponent(fileId)}`, { method: "PATCH", body: JSON.stringify({ name }) }),
+  renameFolder: (folderId: string, name: string) =>
+    request<Folder>(`/api/v1/folders/${encodeURIComponent(folderId)}`, { method: "PATCH", body: JSON.stringify({ name }) }),
+  /** Soft delete (PR-5.5): versions are kept. */
+  deleteFile: (fileId: string) => request<void>(`/api/v1/files/${encodeURIComponent(fileId)}`, { method: "DELETE" }),
+  deleteFolder: (folderId: string) => request<void>(`/api/v1/folders/${encodeURIComponent(folderId)}`, { method: "DELETE" }),
+  copyFile: (fileId: string, destinationWorkbenchId: string, path: string) =>
+    request<FileVersion>(`/api/v1/files/${encodeURIComponent(fileId)}/copy`, {
+      method: "POST",
+      body: JSON.stringify({ destination_workbench_id: destinationWorkbenchId, path }),
+    }),
+  getFile: (fileId: string) => request<File>(`/api/v1/files/${encodeURIComponent(fileId)}`),
+  listVersions: (fileId: string) => request<FileVersion[]>(`/api/v1/files/${encodeURIComponent(fileId)}/versions`),
+  restoreVersion: (fileId: string, versionId: string) =>
+    request<FileVersion>(`/api/v1/files/${encodeURIComponent(fileId)}/versions/${encodeURIComponent(versionId)}/restore`, { method: "POST" }),
+  /** Read-only resources granted to this workbench or the caller (PR-5.9). */
+  listShared: (workbenchId: string) => request<FolderListing>(`/api/v1/workbenches/${encodeURIComponent(workbenchId)}/shared`),
+  /** Lists a folder of another workbench reached through a folder grant. */
+  listSharedFolder: (ownerWorkbenchId: string, folderId: string) =>
+    request<FolderListing>(`/api/v1/workbenches/${encodeURIComponent(ownerWorkbenchId)}/files?folder_id=${encodeURIComponent(folderId)}`),
   /** Creates the file at `path`, or a new version when it exists. The server assigns the media type (ADR-017). */
   uploadFile: (workbenchId: string, path: string, file: Blob) => {
     const form = new FormData();

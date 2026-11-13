@@ -31,7 +31,7 @@ export function validateName(name: string): string {
 
 interface StoredUser { id: string; display_name: string; is_platform_admin: boolean }
 interface StoredWorkbench { id: string; name: string; settings: Record<string, unknown>; created_at: string }
-interface StoredFolder { id: string; workbench_id: string; parent_id: string | null; name: string }
+interface StoredFolder { id: string; workbench_id: string; parent_id: string | null; name: string; deleted: boolean }
 interface StoredFile { id: string; workbench_id: string; folder_id: string; name: string; latest_version: number; deleted: boolean }
 interface StoredVersion {
   id: string;
@@ -42,6 +42,18 @@ interface StoredVersion {
   sha256: string;
   created_at: string;
   created_by: string;
+  provenance: { kind: ProvenanceKind; ref: string | null };
+}
+type ProvenanceKind = "user" | "restore" | "copy";
+interface StoredGrant {
+  id: string;
+  owner_workbench_id: string;
+  resource_type: "file" | "folder";
+  resource_id: string;
+  grantee_type: "user" | "workbench";
+  grantee_id: string;
+  created_at: string;
+  revoked_at: string | null;
 }
 interface PreviewToken { user_id: string; version_id: string; expires_at: number }
 
@@ -97,6 +109,7 @@ export class Store {
   private files = new Map<string, StoredFile>();
   private versions = new Map<string, StoredVersion>();
   private previewTokens = new Map<string, PreviewToken>();
+  private grants: StoredGrant[] = [];
 
   // ---------------------------------------------------------------- users
   addUser(display_name: string, is_platform_admin = false): string {
@@ -177,7 +190,7 @@ export class Store {
 
   private createFolderInternal(workbenchId: string, parentId: string | null, name: string): string {
     const id = randomUUID();
-    this.folders.set(id, { id, workbench_id: workbenchId, parent_id: parentId, name });
+    this.folders.set(id, { id, workbench_id: workbenchId, parent_id: parentId, name, deleted: false });
     return id;
   }
 
@@ -193,7 +206,7 @@ export class Store {
   }
 
   private childFolder(parentId: string, name: string): StoredFolder | undefined {
-    return [...this.folders.values()].find((f) => f.parent_id === parentId && f.name === name);
+    return [...this.folders.values()].find((f) => f.parent_id === parentId && f.name === name && !f.deleted);
   }
 
   private childFile(folderId: string, name: string): StoredFile | undefined {
@@ -229,6 +242,73 @@ export class Store {
    */
   writeFile(userId: string, workbenchId: string, path: string, bytes: Buffer, expectedVersion?: number): FileVersion {
     this.requireRole(userId, workbenchId, ["owner", "editor"]);
+    const { folderId, name } = this.resolveFilePath(workbenchId, path);
+    let file = this.childFile(folderId, name);
+    if (expectedVersion !== undefined && (file?.latest_version ?? 0) !== expectedVersion) {
+      throw new Conflict("version_conflict", `expected version ${expectedVersion}, latest is ${file?.latest_version ?? 0}`);
+    }
+    file ??= this.newFile(workbenchId, folderId, name);
+    return this.appendVersion(file, bytes, userId, { kind: "user", ref: null });
+  }
+
+  /** saveContent (PR-4.4): a new version only when `baseVersion` is still the latest, else `version_conflict`. */
+  saveContent(userId: string, fileId: string, baseVersion: number, bytes: Buffer): FileVersion {
+    const f = this.liveFile(fileId);
+    this.requireFileWrite(userId, f);
+    if (baseVersion !== f.latest_version) {
+      throw new Conflict("version_conflict", `this file changed: you edited version ${baseVersion}, the latest is ${f.latest_version}`);
+    }
+    return this.appendVersion(f, bytes, userId, { kind: "user", ref: null });
+  }
+
+  /** copyFile (PR-5.4): a new file whose version 1 has the source bytes. The destination path must be free. */
+  copyFile(userId: string, fileId: string, destinationWorkbenchId: string, path: string, versionNumber?: number): FileVersion {
+    const f = this.liveFile(fileId);
+    this.fileReadAccess(userId, f);
+    const source = [...this.versions.values()].find((v) => v.file_id === f.id && v.version === (versionNumber ?? f.latest_version));
+    if (!source) throw new NotFound();
+    this.requireRole(userId, destinationWorkbenchId, ["owner", "editor"]);
+    const { folderId, name } = this.resolveFilePath(destinationWorkbenchId, path);
+    if (this.childFile(folderId, name)) throw new Conflict("conflict", `an item named ${name} already exists in ${this.folderPath(folderId)}`);
+    const copy = this.newFile(destinationWorkbenchId, folderId, name);
+    // Cross-workbench copies rewrite the bytes into the destination (ADR-004): a fresh buffer, never shared storage.
+    return this.appendVersion(copy, Buffer.from(source.bytes), userId, { kind: "copy", ref: source.id });
+  }
+
+  /** restoreVersion: the old bytes become version N+1 with a `restore` provenance edge. History is never rewritten. */
+  restoreVersion(userId: string, fileId: string, versionId: string): FileVersion {
+    const f = this.liveFile(fileId);
+    this.requireFileWrite(userId, f);
+    const source = this.versions.get(versionId);
+    if (!source || source.file_id !== f.id) throw new NotFound();
+    return this.appendVersion(f, Buffer.from(source.bytes), userId, { kind: "restore", ref: source.id });
+  }
+
+  /** deleteFile (PR-5.5): soft delete. The file leaves listings; its versions stay readable by version ID. */
+  deleteFile(userId: string, fileId: string): void {
+    const f = this.liveFile(fileId);
+    this.requireFileWrite(userId, f);
+    f.deleted = true;
+  }
+
+  /** deleteFolder (PR-5.5): soft delete of the folder, its subfolders and their files. */
+  deleteFolder(userId: string, folderId: string): void {
+    const f = this.folders.get(folderId);
+    if (!f || f.deleted) throw new NotFound();
+    this.requireRole(userId, f.workbench_id, ["owner", "editor"]);
+    if (f.parent_id === null) throw new ValidationFailed("the root folder can't be deleted");
+    const doomed = new Set([f.id]);
+    for (let grew = true; grew; ) {
+      grew = false;
+      for (const c of this.folders.values()) {
+        if (c.parent_id && doomed.has(c.parent_id) && !doomed.has(c.id)) (doomed.add(c.id), (grew = true));
+      }
+    }
+    for (const id of doomed) this.folders.get(id)!.deleted = true;
+    for (const file of this.files.values()) if (doomed.has(file.folder_id)) file.deleted = true;
+  }
+
+  private resolveFilePath(workbenchId: string, path: string): { folderId: string; name: string } {
     if (!path.startsWith("/") || path.length > 4096) throw new ValidationFailed("path must start with / (max 4096 characters)");
     const segments = path.split("/").filter(Boolean);
     segments.forEach(validateName);
@@ -236,24 +316,27 @@ export class Store {
     if (!name) throw new ValidationFailed("path must name a file");
     const folderId = this.ensureFolderPath(workbenchId, segments.join("/"));
     if (this.childFolder(folderId, name)) throw new Conflict("conflict", `a folder named ${name} already exists here`);
-    let file = [...this.files.values()].find((f) => f.folder_id === folderId && f.name === name && !f.deleted);
-    if (expectedVersion !== undefined && (file?.latest_version ?? 0) !== expectedVersion) {
-      throw new Conflict("version_conflict", `expected version ${expectedVersion}, latest is ${file?.latest_version ?? 0}`);
-    }
-    if (!file) {
-      file = { id: randomUUID(), workbench_id: workbenchId, folder_id: folderId, name, latest_version: 0, deleted: false };
-      this.files.set(file.id, file);
-    }
+    return { folderId, name };
+  }
+
+  private newFile(workbenchId: string, folderId: string, name: string): StoredFile {
+    const file: StoredFile = { id: randomUUID(), workbench_id: workbenchId, folder_id: folderId, name, latest_version: 0, deleted: false };
+    this.files.set(file.id, file);
+    return file;
+  }
+
+  private appendVersion(file: StoredFile, bytes: Buffer, userId: string, provenance: StoredVersion["provenance"]): FileVersion {
     file.latest_version += 1;
     const v: StoredVersion = {
       id: randomUUID(),
       file_id: file.id,
       version: file.latest_version,
       bytes,
-      media_type: sniffMediaType(name, bytes),
+      media_type: sniffMediaType(file.name, bytes),
       sha256: createHash("sha256").update(bytes).digest("hex"),
       created_at: new Date().toISOString(),
       created_by: userId,
+      provenance,
     };
     this.versions.set(v.id, v);
     return this.toFileVersion(v);
@@ -262,15 +345,88 @@ export class Store {
   /** Folder in `workbenchId`, or not_found (folders of other workbenches are invisible). */
   private folderIn(workbenchId: string, folderId: string): StoredFolder {
     const f = this.folders.get(folderId);
-    if (!f || f.workbench_id !== workbenchId) throw new NotFound();
+    if (!f || f.deleted || f.workbench_id !== workbenchId) throw new NotFound();
     return f;
+  }
+
+  private liveFile(fileId: string): StoredFile {
+    const f = this.files.get(fileId);
+    if (!f || f.deleted) throw new NotFound();
+    return f;
+  }
+
+  // ---------------------------------------------------------------- grants (ADR-009, PR-5.9)
+  /** Read-only grant of a file or folder (seed data; the grants API arrives with ticket 25). */
+  addGrant(ownerWorkbenchId: string, resource: { type: "file" | "folder"; id: string }, grantee: { type: "user" | "workbench"; id: string }): void {
+    this.grants.push({
+      id: randomUUID(),
+      owner_workbench_id: ownerWorkbenchId,
+      resource_type: resource.type,
+      resource_id: resource.id,
+      grantee_type: grantee.type,
+      grantee_id: grantee.id,
+      created_at: new Date().toISOString(),
+      revoked_at: null,
+    });
+  }
+
+  /** Live grants reaching `userId`: granted to them, or to a workbench they're a member of. */
+  private grantsFor(userId: string): StoredGrant[] {
+    return this.grants.filter(
+      (g) => !g.revoked_at && (g.grantee_type === "user" ? g.grantee_id === userId : this.roleOf(userId, g.grantee_id) !== undefined),
+    );
+  }
+
+  /** True when a live folder grant covers `folderId` or one of its ancestors. */
+  private folderGranted(userId: string, folderId: string): boolean {
+    const granted = new Set(this.grantsFor(userId).filter((g) => g.resource_type === "folder").map((g) => g.resource_id));
+    for (let f = this.folders.get(folderId); f; f = f.parent_id ? this.folders.get(f.parent_id) : undefined) {
+      if (f.deleted) return false;
+      if (granted.has(f.id)) return true;
+    }
+    return false;
+  }
+
+  /** "member" for workbench members, "grant" for read-only access through a grant; otherwise not_found. */
+  private fileReadAccess(userId: string, f: StoredFile): "member" | "grant" {
+    if (this.roleOf(userId, f.workbench_id)) return "member";
+    const direct = this.grantsFor(userId).some((g) => g.resource_type === "file" && g.resource_id === f.id);
+    if (direct || this.folderGranted(userId, f.folder_id)) return "grant";
+    throw new NotFound();
+  }
+
+  /** Writers only. Readers (viewers, or grantees: shared resources are read-only) get forbidden. */
+  private requireFileWrite(userId: string, f: StoredFile): void {
+    const role = this.roleOf(userId, f.workbench_id);
+    if (role === "owner" || role === "editor") return;
+    this.fileReadAccess(userId, f); // not_found when the caller can't even read it
+    throw new Forbidden();
+  }
+
+  /** listSharedWithWorkbench (PR-5.9): resources granted to this workbench or to the caller, from other workbenches. */
+  listShared(userId: string, workbenchId: string): FolderListing {
+    this.requireRole(userId, workbenchId, ["owner", "editor", "viewer"]);
+    const grants = this.grants.filter(
+      (g) => !g.revoked_at && g.owner_workbench_id !== workbenchId &&
+        ((g.grantee_type === "workbench" && g.grantee_id === workbenchId) || (g.grantee_type === "user" && g.grantee_id === userId)),
+    );
+    const folders = grants
+      .filter((g) => g.resource_type === "folder")
+      .map((g) => this.folders.get(g.resource_id))
+      .filter((f): f is StoredFolder => !!f && !f.deleted)
+      .map((f) => this.toFolder(f));
+    const files = grants
+      .filter((g) => g.resource_type === "file")
+      .map((g) => this.files.get(g.resource_id))
+      .filter((f): f is StoredFile => !!f && !f.deleted)
+      .map((f) => this.toFile(f, true));
+    return { folders, files, next_cursor: null };
   }
 
   /** renameOrMoveFile: metadata only, same file ID, no new version (PR-5.3); unique among siblings (PR-5.6). */
   updateFile(userId: string, fileId: string, patch: { name?: string; folder_id?: string }): File {
-    const f = this.files.get(fileId);
-    if (!f || f.deleted) throw new NotFound();
-    this.requireRole(userId, f.workbench_id, ["owner", "editor"]);
+    const f = this.liveFile(fileId);
+    this.requireFileWrite(userId, f);
     const folderId = patch.folder_id ?? f.folder_id;
     this.folderIn(f.workbench_id, folderId);
     const name = patch.name === undefined ? f.name : validateName(patch.name);
@@ -284,7 +440,7 @@ export class Store {
   /** updateFolder: rename or move. The root can't change; a folder can't move into itself or a descendant. */
   updateFolder(userId: string, folderId: string, patch: { name?: string; parent_id?: string }): Folder {
     const f = this.folders.get(folderId);
-    if (!f) throw new NotFound();
+    if (!f || f.deleted) throw new NotFound();
     this.requireRole(userId, f.workbench_id, ["owner", "editor"]);
     if (f.parent_id === null) throw new ValidationFailed("the root folder can't be renamed or moved");
     const parentId = patch.parent_id ?? f.parent_id;
@@ -300,27 +456,29 @@ export class Store {
     return this.toFolder(f);
   }
 
+  /** Members list any folder; grantees list only folders a folder grant covers, marked shared (read-only). */
   listFolder(userId: string, workbenchId: string, folderId?: string): FolderListing {
-    this.requireRole(userId, workbenchId, ["owner", "editor", "viewer"]);
+    let shared = false;
+    if (!this.roleOf(userId, workbenchId)) {
+      if (!folderId || !this.folderGranted(userId, folderId)) throw new NotFound();
+      shared = true;
+    }
     const parent = folderId ?? this.rootFolderId(workbenchId);
-    const parentFolder = this.folders.get(parent);
-    if (!parentFolder || parentFolder.workbench_id !== workbenchId) throw new NotFound();
+    this.folderIn(workbenchId, parent);
     const folders: Folder[] = [...this.folders.values()]
-      .filter((f) => f.parent_id === parent)
+      .filter((f) => f.parent_id === parent && !f.deleted)
       .sort((a, b) => a.name.localeCompare(b.name))
       .map((f) => this.toFolder(f));
     const files: File[] = [...this.files.values()]
       .filter((f) => f.folder_id === parent && !f.deleted)
       .sort((a, b) => a.name.localeCompare(b.name))
-      .map((f) => this.toFile(f));
+      .map((f) => this.toFile(f, shared));
     return { folders, files, next_cursor: null };
   }
 
   getFile(userId: string, fileId: string): File {
-    const f = this.files.get(fileId);
-    if (!f || f.deleted) throw new NotFound();
-    this.requireRole(userId, f.workbench_id, ["owner", "editor", "viewer"]);
-    return this.toFile(f);
+    const f = this.liveFile(fileId);
+    return this.toFile(f, this.fileReadAccess(userId, f) === "grant");
   }
 
   listVersions(userId: string, fileId: string): FileVersion[] {
@@ -331,10 +489,18 @@ export class Store {
       .map((v) => this.toFileVersion(v));
   }
 
-  /** Returns raw bytes after authorisation. `versionId` omitted means latest. */
+  /**
+   * Returns raw bytes after authorisation. `versionId` omitted means latest.
+   * A soft-deleted file's versions stay readable by version ID to its workbench members (PR-5.5).
+   */
   readVersion(userId: string, fileId: string, versionId?: string): { version: StoredVersion; file: StoredFile } {
-    this.getFile(userId, fileId);
-    const file = this.files.get(fileId)!;
+    const file = this.files.get(fileId);
+    if (!file) throw new NotFound();
+    if (file.deleted) {
+      if (!versionId || !this.roleOf(userId, file.workbench_id)) throw new NotFound();
+    } else {
+      this.fileReadAccess(userId, file);
+    }
     const version = versionId
       ? this.versions.get(versionId)
       : [...this.versions.values()].find((v) => v.file_id === fileId && v.version === file.latest_version);
@@ -367,7 +533,7 @@ export class Store {
     return { id: f.id, workbench_id: f.workbench_id, parent_id: f.parent_id, name: f.name, path: this.folderPath(f.id) };
   }
 
-  private toFile(f: StoredFile): File {
+  private toFile(f: StoredFile, shared = false): File {
     const latest = [...this.versions.values()].find((v) => v.file_id === f.id && v.version === f.latest_version);
     const folderPath = this.folderPath(f.folder_id);
     return {
@@ -378,7 +544,7 @@ export class Store {
       path: (folderPath === "/" ? "" : folderPath) + "/" + f.name,
       latest_version: f.latest_version,
       media_type: latest?.media_type ?? "application/octet-stream",
-      shared: false,
+      shared,
       deleted: f.deleted,
     };
   }
@@ -392,7 +558,7 @@ export class Store {
       media_type: v.media_type,
       sha256: v.sha256,
       created_at: v.created_at,
-      provenance: { kind: "user", ref: null, user_id: v.created_by },
+      provenance: { kind: v.provenance.kind, ref: v.provenance.ref, user_id: v.created_by },
     };
   }
 }

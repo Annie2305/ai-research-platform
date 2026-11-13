@@ -44,6 +44,17 @@ const SAMPLE_MD = `# Underfill notes (synthetic)
 <img src="x" onerror="document.title='${XSS_MARKER}'">
 `;
 
+const REFLOW_MD = `# Reflow profile (synthetic)
+
+1. Preheat to 150 °C over 90 s.
+2. Peak at 245 °C for 20 s.
+`;
+
+const MATERIALS_CSV = `material,cte_ppm_per_k,modulus_gpa
+underfill-A,28,9.1
+underfill-B,32,7.4
+`;
+
 /** Builds a valid PNG (solid colour) without external dependencies. */
 export function makePng(width: number, height: number, rgb: [number, number, number]): Buffer {
   const crcTable = Array.from({ length: 256 }, (_, n) => {
@@ -104,9 +115,16 @@ export function seed(store: Store): SeedIds {
   const ap3 = store.createWorkbench(outsider, "CoWoS-AP3").id;
   store.writeFile(outsider, ap3, "/data/confidential.csv", Buffer.from("id,value\n1,42\n"));
 
-  // A workbench where the researcher is only a viewer (role-matrix cases: can't rename).
+  // A workbench where the researcher is only a viewer (role-matrix cases: can't rename or write).
   const methods = store.createWorkbench(outsider, "Shared Methods").id;
   store.addMember(methods, researcher, "viewer");
+  store.writeFile(outsider, methods, "/protocols/reflow-profile.md", Buffer.from(REFLOW_MD));
+
+  // Read-only grants into CoWoS-AP6 from a workbench the researcher can't open (PR-5.9, ADR-009).
+  const sharedFile = store.writeFile(outsider, ap3, "/reference/material-properties.csv", Buffer.from(MATERIALS_CSV));
+  store.addGrant(ap3, { type: "file", id: sharedFile.file_id! }, { type: "workbench", id: ap6 });
+  store.writeFile(outsider, ap3, "/standards/jedec-notes.txt", Buffer.from("Synthetic standards notes.\n"));
+  store.addGrant(ap3, { type: "folder", id: store.ensureFolderPath(ap3, "standards") }, { type: "workbench", id: ap6 });
 
   return { researcher, outsider, ap6, ap3, methods };
 }

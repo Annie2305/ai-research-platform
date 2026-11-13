@@ -2,20 +2,50 @@
 
 import { useCallback, useEffect, useRef, useState, type DragEvent, type KeyboardEvent, type ReactNode } from "react";
 import type { File as ApiFile, Folder, FolderListing } from "@arp/shared-types";
-import { ChevronDown, ChevronRight, FileText, Folder as FolderIcon, FolderInput, FolderOpen, FolderPlus, Upload, X } from "lucide-react";
+import {
+  ChevronDown,
+  ChevronRight,
+  Copy,
+  Ellipsis,
+  FileText,
+  Folder as FolderIcon,
+  FolderInput,
+  FolderOpen,
+  FolderPlus,
+  History,
+  Pencil,
+  Trash2,
+  Upload,
+  X,
+} from "lucide-react";
 import { Button } from "@/components/ui/button";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuShortcut,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
 import { ApiRequestError, api } from "@/lib/api";
 import { cn } from "@/lib/utils";
-import { CreateFolderDialog } from "./create-folder-dialog";
+import { DeleteDialog } from "./delete-dialog";
+import { NameDialog } from "./name-dialog";
+import { VersionHistoryDialog } from "./version-history-dialog";
 
 /**
- * File Explorer (PR-5.1 to PR-5.3): the current workbench's logical folder tree, loaded one folder at a time.
- * Owners and editors upload, create folders and move items (drag and drop, or the Move button as the
- * keyboard and click alternative). Viewers browse only. Every write is re-checked by the API.
+ * File Explorer (PR-5.1 to PR-5.6, PR-5.9): the current workbench's logical folder tree, loaded one folder at a time,
+ * and a read-only "Shared with this workbench" section.
+ * Owners and editors upload, create, rename, move (drag and drop or the Move action), copy and delete.
+ * Viewers and shared items are read-only. Every write is re-checked by the API.
  */
 interface Props {
   workbenchId: string;
   canWrite: boolean;
+  /** Opens a file in the Result Viewer (Enter or double-click on a file). */
+  onOpenFile?: (file: ApiFile) => void;
+  /** Bumped by the parent when files changed elsewhere (saves in the viewer, agent output). Hook point for PR-5.7. */
+  refreshSignal?: number;
 }
 
 /** Listing key for the root folder, whose ID the listing route doesn't need. */
@@ -34,18 +64,21 @@ interface Place {
 }
 const ROOT_PLACE: Place = { key: ROOT, path: "/" };
 
-/** A selected or moving tree item. `parent` is the folder it's listed in. */
+/** A selected or moving tree item. `parent` is the folder it's listed in. Shared items are read-only. */
 interface Entry {
   kind: "file" | "folder";
   id: string;
   name: string;
   path: string;
   parent: Place;
+  shared: boolean;
+  file?: ApiFile;
 }
 
+type DialogState = { kind: "new-folder" } | { kind: "rename" | "copy" | "delete" | "history"; entry: Entry } | null;
 type Notice = { kind: "status" | "error"; text: string } | null;
 
-export function FileExplorer({ workbenchId, canWrite }: Props) {
+export function FileExplorer({ workbenchId, canWrite, onOpenFile, refreshSignal = 0 }: Props) {
   const [listings, setListings] = useState<Record<string, FolderListing>>({});
   const [loadError, setLoadError] = useState<string | null>(null);
   const [expanded, setExpanded] = useState<ReadonlySet<string>>(new Set());
@@ -55,11 +88,13 @@ export function FileExplorer({ workbenchId, canWrite }: Props) {
   const [dropKey, setDropKey] = useState<string | null>(null);
   const [notice, setNotice] = useState<Notice>(null);
   const [busy, setBusy] = useState(false);
-  const [folderDialogOpen, setFolderDialogOpen] = useState(false);
+  const [dialog, setDialog] = useState<DialogState>(null);
+  const [shared, setShared] = useState<FolderListing | null>(null);
+  const [sharedChildren, setSharedChildren] = useState<Record<string, FolderListing>>({});
   const fileInput = useRef<HTMLInputElement>(null);
   const loadedKeys = useRef<Set<string>>(new Set());
 
-  /** Re-fetches one folder. Also the hook point for automatic refresh from the workbench event stream (ticket 02). */
+  /** Re-fetches one folder of this workbench. */
   const refresh = useCallback(
     async (key: string) => {
       const listing = await api.listFolder(workbenchId, key === ROOT ? undefined : key);
@@ -69,9 +104,19 @@ export function FileExplorer({ workbenchId, canWrite }: Props) {
     [workbenchId],
   );
 
-  /** Re-fetches every loaded folder: a move changes two listings and, for folders, every path below it. */
+  /**
+   * Re-fetches every loaded folder: a move, rename or delete can change several listings and every path below a folder.
+   * Folders that no longer exist (deleted) are dropped quietly.
+   */
   const refreshLoaded = useCallback(async () => {
-    await Promise.all([...loadedKeys.current].map((k) => refresh(k).catch(() => undefined)));
+    await Promise.all(
+      [...loadedKeys.current].map((k) =>
+        refresh(k).catch(() => {
+          loadedKeys.current.delete(k);
+          setListings((prev) => Object.fromEntries(Object.entries(prev).filter(([key]) => key !== k)));
+        }),
+      ),
+    );
   }, [refresh]);
 
   useEffect(() => {
@@ -82,19 +127,29 @@ export function FileExplorer({ workbenchId, canWrite }: Props) {
     setMoving(null);
     setNotice(null);
     setLoadError(null);
+    setShared(null);
+    setSharedChildren({});
     refresh(ROOT).catch((e: unknown) => setLoadError(errorText(e)));
-  }, [refresh]);
+    api.listShared(workbenchId).then(setShared, () => setShared({ folders: [], files: [], next_cursor: null }));
+  }, [refresh, workbenchId]);
+
+  // Changes made elsewhere (for example a save in the Result Viewer) show up without a reload.
+  const firstSignal = useRef(refreshSignal);
+  useEffect(() => {
+    if (refreshSignal !== firstSignal.current) void refreshLoaded();
+  }, [refreshSignal, refreshLoaded]);
 
   // The root folder's real ID (needed to move items to the top level) comes from any root entry.
   const rootListing = listings[ROOT];
   const rootId = rootListing?.folders?.[0]?.parent_id ?? rootListing?.files?.[0]?.folder_id ?? null;
 
   /** Where uploads, new folders and moves go: the selected folder, or the selected file's folder, or the root. */
-  const target: Place = !selected ? ROOT_PLACE : selected.kind === "folder" ? { key: selected.id, path: selected.path } : selected.parent;
+  const target: Place =
+    !selected || selected.shared ? ROOT_PLACE : selected.kind === "folder" ? { key: selected.id, path: selected.path } : selected.parent;
 
   const expand = (key: string) => key !== ROOT && setExpanded((prev) => new Set(prev).add(key));
 
-  const toggleFolder = (entry: Entry) => {
+  const toggleFolder = (entry: Entry, load: () => Promise<void>, loaded: boolean) => {
     setSelected(entry);
     const isOpen = expanded.has(entry.id);
     setExpanded((prev) => {
@@ -103,9 +158,7 @@ export function FileExplorer({ workbenchId, canWrite }: Props) {
       else next.add(entry.id);
       return next;
     });
-    if (!isOpen && !listings[entry.id]) {
-      refresh(entry.id).catch((e: unknown) => setNotice({ kind: "error", text: `Couldn't open ${entry.path}: ${errorText(e)}` }));
-    }
+    if (!isOpen && !loaded) load().catch((e: unknown) => setNotice({ kind: "error", text: `Couldn't open ${entry.path}: ${errorText(e)}` }));
   };
 
   async function uploadFiles(files: readonly globalThis.File[], into: Place) {
@@ -149,12 +202,11 @@ export function FileExplorer({ workbenchId, canWrite }: Props) {
     try {
       if (entry.kind === "file") await api.moveFile(entry.id, destId);
       else await api.moveFolder(entry.id, destId);
-      const path = joinPath(dest.path, entry.name);
-      setSelected({ ...entry, path, parent: dest });
+      setSelected({ ...entry, path: joinPath(dest.path, entry.name), parent: dest });
       setMoving(null);
       setNotice({ kind: "status", text: `Moved ${entry.name} to ${dest.path}.` });
       expand(dest.key);
-      if (dest.key !== ROOT && !loadedKeys.current.has(dest.key)) loadedKeys.current.add(dest.key);
+      if (dest.key !== ROOT) loadedKeys.current.add(dest.key);
     } catch (e) {
       const conflict = e instanceof ApiRequestError && e.error.code === "conflict";
       setNotice({
@@ -167,9 +219,36 @@ export function FileExplorer({ workbenchId, canWrite }: Props) {
     }
   }
 
+  /** Names in `place` other than `except`, for uniqueness checks in dialogs. */
+  const namesIn = (place: Place, except?: string) =>
+    [...(listings[place.key]?.folders ?? []), ...(listings[place.key]?.files ?? [])]
+      .map((e) => e.name)
+      .filter((n): n is string => typeof n === "string" && n !== except);
+
+  const writable = (entry: Entry | null): entry is Entry => !!entry && canWrite && !entry.shared;
+
+  /** Keyboard shortcuts on a focused tree item: F2 renames, Delete removes (both with a dialog). */
+  const itemKeys = (entry: Entry) => (e: KeyboardEvent) => {
+    if (e.target !== e.currentTarget || !writable(entry)) return;
+    if (e.key === "F2") {
+      e.preventDefault();
+      setSelected(entry);
+      setDialog({ kind: "rename", entry });
+    } else if (e.key === "Delete" || (e.key === "Backspace" && e.metaKey)) {
+      e.preventDefault();
+      setSelected(entry);
+      setDialog({ kind: "delete", entry });
+    }
+  };
+
+  const openFile = (entry: Entry) => {
+    setSelected(entry);
+    if (entry.file) onOpenFile?.(entry.file);
+  };
+
   // ---------------------------------------------------------------- drag and drop
   const dragHandlers = (entry: Entry) =>
-    canWrite
+    writable(entry)
       ? {
           draggable: true,
           onDragStart: (e: DragEvent) => {
@@ -215,28 +294,24 @@ export function FileExplorer({ workbenchId, canWrite }: Props) {
       : {};
 
   // ---------------------------------------------------------------- rendering
-  const targetListing = listings[target.key];
-  const siblingNames = [...(targetListing?.folders ?? []), ...(targetListing?.files ?? [])]
-    .map((entry) => entry.name)
-    .filter((name): name is string => typeof name === "string");
+  interface ListingOpts {
+    shared: boolean;
+    emptyText: string;
+    childListing: (folder: Identified<Folder>) => FolderListing | undefined;
+    load: (folder: Identified<Folder>) => () => Promise<void>;
+  }
 
-  const renderEntries = (place: Place, level: number): ReactNode => {
-    const listing = listings[place.key];
+  const renderListing = (listing: FolderListing | undefined, place: Place, level: number, opts: ListingOpts): ReactNode => {
     if (!listing) return <TreeNote level={level}>Loading…</TreeNote>;
     const folders = (listing.folders ?? []).filter(hasId);
     const files = (listing.files ?? []).filter(hasId);
-    if (folders.length === 0 && files.length === 0) {
-      return (
-        <TreeNote level={level}>
-          {level === 1 ? (canWrite ? "No files yet. Upload a file or drop one here." : "This workbench has no files yet.") : "Empty folder"}
-        </TreeNote>
-      );
-    }
+    if (folders.length === 0 && files.length === 0) return <TreeNote level={level}>{opts.emptyText}</TreeNote>;
     return (
       <>
         {folders.map((folder) => {
-          const entry: Entry = { kind: "folder", id: folder.id, name: folder.name ?? "", path: folder.path ?? "/", parent: place };
+          const entry: Entry = { kind: "folder", id: folder.id, name: folder.name ?? "", path: folder.path ?? "/", parent: place, shared: opts.shared };
           const self: Place = { key: folder.id, path: entry.path };
+          const child = opts.childListing(folder);
           return (
             <FolderItem
               key={folder.id}
@@ -246,16 +321,17 @@ export function FileExplorer({ workbenchId, canWrite }: Props) {
               selected={selected?.id === folder.id}
               dimmed={dragging?.id === folder.id || moving?.id === folder.id}
               dropTarget={dropKey === folder.id}
-              onToggle={() => toggleFolder(entry)}
+              onToggle={() => toggleFolder(entry, opts.load(folder), !!child)}
+              onKeys={itemKeys(entry)}
               {...dragHandlers(entry)}
-              {...dropHandlers(self)}
+              {...(opts.shared ? {} : dropHandlers(self))}
             >
-              {renderEntries(self, level + 1)}
+              {renderListing(child, self, level + 1, { ...opts, emptyText: "Empty folder" })}
             </FolderItem>
           );
         })}
         {files.map((file) => {
-          const entry: Entry = { kind: "file", id: file.id, name: file.name ?? "", path: file.path ?? "", parent: place };
+          const entry: Entry = { kind: "file", id: file.id, name: file.name ?? "", path: file.path ?? "", parent: place, shared: opts.shared, file };
           return (
             <FileItem
               key={file.id}
@@ -264,6 +340,8 @@ export function FileExplorer({ workbenchId, canWrite }: Props) {
               selected={selected?.id === file.id}
               dimmed={dragging?.id === file.id || moving?.id === file.id}
               onSelect={() => setSelected(entry)}
+              onOpen={() => openFile(entry)}
+              onKeys={itemKeys(entry)}
               {...dragHandlers(entry)}
             />
           );
@@ -274,7 +352,7 @@ export function FileExplorer({ workbenchId, canWrite }: Props) {
 
   const moveHereProblem = moving ? moveProblem(moving, target) : null;
 
-  // Move mode: the Move button disables itself, so focus goes to the instructions, and Escape works from anywhere.
+  // Move mode: the Move action closes its menu, so focus goes to the instructions, and Escape works from anywhere.
   const movePanel = useRef<HTMLDivElement>(null);
   const isMoving = moving !== null;
   useEffect(() => {
@@ -285,42 +363,92 @@ export function FileExplorer({ workbenchId, canWrite }: Props) {
     return () => window.removeEventListener("keydown", onKey);
   }, [isMoving]);
 
+  const hasShared = (shared?.folders?.length ?? 0) + (shared?.files?.length ?? 0) > 0;
+  const canEditSelected = writable(selected);
+  const showHistory = selected?.kind === "file";
+
   return (
     <div className="flex h-full flex-col text-sm">
-      {canWrite && (
-        <div className="flex flex-col gap-1 border-b px-2 py-1.5">
-          <div className="flex flex-wrap items-center gap-1">
-            <Button variant="ghost" size="sm" disabled={busy} onClick={() => fileInput.current?.click()}>
-              <Upload aria-hidden />
-              Upload file
-            </Button>
-            <Button variant="ghost" size="sm" disabled={busy} onClick={() => setFolderDialogOpen(true)}>
-              <FolderPlus aria-hidden />
-              New folder
-            </Button>
-            <Button
-              variant="ghost"
-              size="sm"
-              disabled={busy || !selected || !!moving}
-              title={selected ? `Move ${selected.name} to another folder` : "Select a file or folder to move"}
-              onClick={() => selected && (setMoving(selected), setNotice(null))}
-            >
-              <FolderInput aria-hidden />
-              Move
-            </Button>
-            <input
-              ref={fileInput}
-              type="file"
-              multiple
-              hidden
-              tabIndex={-1}
-              aria-hidden
-              onChange={(e) => e.target.files?.length && void uploadFiles(Array.from(e.target.files), target)}
-            />
-          </div>
+      <div className="flex flex-col gap-1 border-b px-2 py-1.5">
+        <div className="flex flex-wrap items-center gap-1">
+          {canWrite && (
+            <>
+              <Button variant="ghost" size="sm" disabled={busy} onClick={() => fileInput.current?.click()}>
+                <Upload aria-hidden />
+                Upload file
+              </Button>
+              <Button variant="ghost" size="sm" disabled={busy} onClick={() => setDialog({ kind: "new-folder" })}>
+                <FolderPlus aria-hidden />
+                New folder
+              </Button>
+            </>
+          )}
+          <DropdownMenu>
+            <DropdownMenuTrigger asChild>
+              <Button
+                variant="ghost"
+                size="sm"
+                disabled={busy || !selected || !!moving || (!canEditSelected && !showHistory)}
+                aria-label={selected ? `Actions for ${selected.name}` : "Actions (select a file or folder first)"}
+              >
+                <Ellipsis aria-hidden />
+                Actions
+              </Button>
+            </DropdownMenuTrigger>
+            {selected && (
+              <DropdownMenuContent align="start" className="w-52">
+                {canEditSelected && (
+                  <>
+                    <DropdownMenuItem onSelect={() => setDialog({ kind: "rename", entry: selected })}>
+                      <Pencil aria-hidden /> Rename…
+                      <DropdownMenuShortcut>F2</DropdownMenuShortcut>
+                    </DropdownMenuItem>
+                    <DropdownMenuItem
+                      onSelect={() => {
+                        setMoving(selected);
+                        setNotice(null);
+                      }}
+                    >
+                      <FolderInput aria-hidden /> Move…
+                    </DropdownMenuItem>
+                    {selected.kind === "file" && (
+                      <DropdownMenuItem onSelect={() => setDialog({ kind: "copy", entry: selected })}>
+                        <Copy aria-hidden /> Make a copy…
+                      </DropdownMenuItem>
+                    )}
+                  </>
+                )}
+                {showHistory && (
+                  <DropdownMenuItem onSelect={() => setDialog({ kind: "history", entry: selected })}>
+                    <History aria-hidden /> Version history
+                  </DropdownMenuItem>
+                )}
+                {canEditSelected && (
+                  <>
+                    <DropdownMenuSeparator />
+                    <DropdownMenuItem variant="destructive" onSelect={() => setDialog({ kind: "delete", entry: selected })}>
+                      <Trash2 aria-hidden /> Delete…
+                      <DropdownMenuShortcut>Del</DropdownMenuShortcut>
+                    </DropdownMenuItem>
+                  </>
+                )}
+              </DropdownMenuContent>
+            )}
+          </DropdownMenu>
+          <input
+            ref={fileInput}
+            type="file"
+            multiple
+            hidden
+            tabIndex={-1}
+            aria-hidden
+            onChange={(e) => e.target.files?.length && void uploadFiles(Array.from(e.target.files), target)}
+          />
+        </div>
+        {(canWrite || selected) && (
           <div className="flex min-w-0 items-center gap-1 px-1 text-xs text-muted-foreground">
-            <span className="truncate" data-testid="explorer-target" title={target.path}>
-              Into: {target.path}
+            <span className="truncate" data-testid="explorer-target" title={selected?.shared ? selected.path : target.path}>
+              {selected?.shared ? `Shared: ${selected.name} (read-only)` : canWrite ? `Into: ${target.path}` : `Selected: ${selected?.path}`}
             </span>
             {selected && !moving && (
               <Button variant="ghost" size="icon-xs" aria-label="Clear selection" onClick={() => setSelected(null)}>
@@ -328,11 +456,17 @@ export function FileExplorer({ workbenchId, canWrite }: Props) {
               </Button>
             )}
           </div>
-        </div>
-      )}
+        )}
+      </div>
 
       {moving && (
-        <div ref={movePanel} tabIndex={-1} role="region" aria-label="Move item" className="outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/50 flex flex-col gap-1.5 border-b bg-muted/60 px-3 py-2 text-xs">
+        <div
+          ref={movePanel}
+          tabIndex={-1}
+          role="region"
+          aria-label="Move item"
+          className="flex flex-col gap-1.5 border-b bg-muted/60 px-3 py-2 text-xs outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/50"
+        >
           <p className="min-w-0 break-words">
             Moving <span className="font-medium">{moving.name}</span>. Select a destination folder, then choose Move here.
           </p>
@@ -361,29 +495,60 @@ export function FileExplorer({ workbenchId, canWrite }: Props) {
         )}
       </div>
 
-      <div
-        data-testid="explorer-root-drop"
-        className={cn("min-h-0 flex-1 overflow-auto py-1", dragging && "select-none", dropKey === ROOT && "bg-accent/50 ring-1 ring-inset ring-ring/40")}
-        {...dropHandlers(ROOT_PLACE)}
-      >
-        {loadError ? (
-          <p role="alert" className="px-3 py-2 text-xs text-destructive">
-            Couldn't load files: {loadError}. Reload the page to try again.
-          </p>
-        ) : (
-          // Bottom padding keeps empty space to drop on, which moves items to the top level.
-          <ul role="tree" aria-label="Workbench files" className="pb-8">
-            {renderEntries(ROOT_PLACE, 1)}
-          </ul>
+      <div className="min-h-0 flex-1 overflow-auto">
+        <div
+          data-testid="explorer-root-drop"
+          className={cn("py-1", dragging && "select-none", dropKey === ROOT && "bg-accent/50 ring-1 ring-inset ring-ring/40")}
+          {...dropHandlers(ROOT_PLACE)}
+        >
+          {loadError ? (
+            <p role="alert" className="px-3 py-2 text-xs text-destructive">
+              Couldn't load files: {loadError}. Reload the page to try again.
+            </p>
+          ) : (
+            // Bottom padding keeps empty space to drop on, which moves items to the top level.
+            <ul role="tree" aria-label="Workbench files" className="pb-6">
+              {renderListing(listings[ROOT], ROOT_PLACE, 1, {
+                shared: false,
+                emptyText: canWrite ? "No files yet. Upload a file or drop one here." : "This workbench has no files yet.",
+                childListing: (f) => listings[f.id],
+                load: (f) => () => refresh(f.id),
+              })}
+            </ul>
+          )}
+        </div>
+
+        {hasShared && (
+          <section aria-labelledby="shared-heading" className="border-t pt-1.5 pb-2">
+            <h3 id="shared-heading" className="flex items-center justify-between px-3 pb-1 text-xs font-medium text-muted-foreground">
+              Shared with this workbench
+              <span className="font-normal">Read-only</span>
+            </h3>
+            <ul role="tree" aria-label="Shared with this workbench">
+              {renderListing(shared ?? undefined, ROOT_PLACE, 1, {
+                shared: true,
+                emptyText: "",
+                childListing: (f) => sharedChildren[f.id],
+                load: (f) => async () => {
+                  const listing = await api.listSharedFolder(f.workbench_id ?? "", f.id);
+                  setSharedChildren((prev) => ({ ...prev, [f.id]: listing }));
+                },
+              })}
+            </ul>
+          </section>
         )}
       </div>
 
       {canWrite && (
-        <CreateFolderDialog
-          open={folderDialogOpen}
-          onOpenChange={setFolderDialogOpen}
+        <NameDialog
+          open={dialog?.kind === "new-folder"}
+          onOpenChange={(o) => !o && setDialog(null)}
+          noun="folder"
+          title="New folder"
+          description={`Create a folder in ${target.path}.`}
+          submitLabel="Create folder"
           parentPath={target.path}
-          siblingNames={siblingNames}
+          siblingNames={namesIn(target)}
           onSubmit={async (name) => {
             const t = target;
             await api.createFolder(workbenchId, t.key === ROOT ? undefined : t.key, name);
@@ -391,6 +556,74 @@ export function FileExplorer({ workbenchId, canWrite }: Props) {
             await refresh(t.key);
             expand(t.key);
           }}
+        />
+      )}
+      {dialog?.kind === "rename" && (
+        <NameDialog
+          open
+          onOpenChange={(o) => !o && setDialog(null)}
+          noun={dialog.entry.kind}
+          title={`Rename ${dialog.entry.kind}`}
+          description={`Renaming keeps the ${dialog.entry.kind === "file" ? "file's versions and history" : "folder's contents"}.`}
+          submitLabel="Rename"
+          closeIfUnchanged
+          initialName={dialog.entry.name}
+          parentPath={dialog.entry.parent.path}
+          siblingNames={namesIn(dialog.entry.parent, dialog.entry.name)}
+          onSubmit={async (name) => {
+            const { entry } = dialog;
+            if (entry.kind === "file") await api.renameFile(entry.id, name);
+            else await api.renameFolder(entry.id, name);
+            setSelected({ ...entry, name, path: joinPath(entry.parent.path, name) });
+            setNotice({ kind: "status", text: `Renamed ${entry.name} to ${name}.` });
+            await refreshLoaded();
+          }}
+        />
+      )}
+      {dialog?.kind === "copy" && (
+        <NameDialog
+          open
+          onOpenChange={(o) => !o && setDialog(null)}
+          noun="file"
+          title="Make a copy"
+          description={`The copy is a new file in ${dialog.entry.parent.path} with the latest version's contents.`}
+          submitLabel="Make copy"
+          initialName={copyName(dialog.entry.name, namesIn(dialog.entry.parent))}
+          parentPath={dialog.entry.parent.path}
+          siblingNames={namesIn(dialog.entry.parent)}
+          onSubmit={async (name) => {
+            const { entry } = dialog;
+            await api.copyFile(entry.id, workbenchId, joinPath(entry.parent.path, name));
+            setNotice({ kind: "status", text: `Copied ${entry.name} to ${name}.` });
+            await refresh(entry.parent.key);
+          }}
+        />
+      )}
+      {dialog?.kind === "delete" && (
+        <DeleteDialog
+          open
+          onOpenChange={(o) => !o && setDialog(null)}
+          kind={dialog.entry.kind}
+          name={dialog.entry.name}
+          onConfirm={async () => {
+            const { entry } = dialog;
+            if (entry.kind === "file") await api.deleteFile(entry.id);
+            else await api.deleteFolder(entry.id);
+            setSelected(null);
+            setExpanded((prev) => new Set([...prev].filter((k) => k !== entry.id)));
+            setNotice({ kind: "status", text: `Deleted ${entry.name}.` });
+            await refreshLoaded();
+          }}
+        />
+      )}
+      {dialog?.kind === "history" && (
+        <VersionHistoryDialog
+          open
+          onOpenChange={(o) => !o && setDialog(null)}
+          fileId={dialog.entry.id}
+          name={dialog.entry.name}
+          canRestore={writable(dialog.entry)}
+          onRestored={() => void refreshLoaded()}
         />
       )}
     </div>
@@ -407,11 +640,7 @@ type DragProps = Partial<{
 }>;
 
 const rowClass = (selected: boolean, dimmed: boolean) =>
-  cn(
-    "flex cursor-pointer items-center gap-1 rounded-md py-1 pr-2 hover:bg-muted",
-    selected && "bg-muted font-medium",
-    dimmed && "opacity-50",
-  );
+  cn("flex cursor-pointer items-center gap-1 rounded-md py-1 pr-2 hover:bg-muted", selected && "bg-muted font-medium", dimmed && "opacity-50");
 
 /** Tree rows: the ARIA tree pattern puts focus and keys on the treeitem; the inner row only adds pointer handling. */
 const itemClass = "outline-none focus-visible:[&>div]:ring-2 focus-visible:[&>div]:ring-ring/50";
@@ -424,6 +653,7 @@ function FolderItem({
   dimmed,
   dropTarget,
   onToggle,
+  onKeys,
   children,
   ...drag
 }: {
@@ -434,10 +664,12 @@ function FolderItem({
   dimmed: boolean;
   dropTarget: boolean;
   onToggle: () => void;
+  onKeys: (e: KeyboardEvent) => void;
   children: ReactNode;
 } & DragProps) {
   const onKeyDown = (e: KeyboardEvent) => {
-    if (e.target !== e.currentTarget) return;
+    onKeys(e);
+    if (e.defaultPrevented || e.target !== e.currentTarget) return;
     if (e.key === "Enter" || e.key === " " || (e.key === "ArrowRight" && !open) || (e.key === "ArrowLeft" && open)) {
       e.preventDefault();
       onToggle();
@@ -446,22 +678,8 @@ function FolderItem({
   const Chevron = open ? ChevronDown : ChevronRight;
   const Icon = open ? FolderOpen : FolderIcon;
   return (
-    <li
-      role="treeitem"
-      aria-label={name}
-      aria-level={level}
-      aria-expanded={open}
-      aria-selected={selected}
-      tabIndex={0}
-      onKeyDown={onKeyDown}
-      className={itemClass}
-      {...drag}
-    >
-      <div
-        onClick={onToggle}
-        style={indent(level)}
-        className={cn(rowClass(selected, dimmed), dropTarget && "bg-accent ring-1 ring-ring/60")}
-      >
+    <li role="treeitem" aria-label={name} aria-level={level} aria-expanded={open} aria-selected={selected} tabIndex={0} onKeyDown={onKeyDown} className={itemClass} {...drag}>
+      <div onClick={onToggle} style={indent(level)} className={cn(rowClass(selected, dimmed), dropTarget && "bg-accent ring-1 ring-ring/60")}>
         <Chevron className="size-3.5 shrink-0 text-muted-foreground" aria-hidden />
         <Icon className="size-4 shrink-0 text-muted-foreground" aria-hidden />
         <span className="min-w-0 truncate" title={name}>
@@ -479,26 +697,32 @@ function FileItem({
   selected,
   dimmed,
   onSelect,
+  onOpen,
+  onKeys,
   ...drag
-}: { file: ApiFile; level: number; selected: boolean; dimmed: boolean; onSelect: () => void } & DragProps) {
+}: {
+  file: ApiFile;
+  level: number;
+  selected: boolean;
+  dimmed: boolean;
+  onSelect: () => void;
+  onOpen: () => void;
+  onKeys: (e: KeyboardEvent) => void;
+} & DragProps) {
   const onKeyDown = (e: KeyboardEvent) => {
-    if (e.target === e.currentTarget && (e.key === "Enter" || e.key === " ")) {
+    onKeys(e);
+    if (e.defaultPrevented || e.target !== e.currentTarget) return;
+    if (e.key === "Enter") {
+      e.preventDefault();
+      onOpen();
+    } else if (e.key === " ") {
       e.preventDefault();
       onSelect();
     }
   };
   return (
-    <li
-      role="treeitem"
-      aria-label={file.name}
-      aria-level={level}
-      aria-selected={selected}
-      tabIndex={0}
-      onKeyDown={onKeyDown}
-      className={itemClass}
-      {...drag}
-    >
-      <div onClick={onSelect} style={indent(level, 18)} className={rowClass(selected, dimmed)}>
+    <li role="treeitem" aria-label={file.name} aria-level={level} aria-selected={selected} tabIndex={0} onKeyDown={onKeyDown} className={itemClass} {...drag}>
+      <div onClick={onSelect} onDoubleClick={onOpen} style={indent(level, 18)} className={rowClass(selected, dimmed)}>
         <FileText className="size-4 shrink-0 text-muted-foreground" aria-hidden />
         <span className="min-w-0 flex-1 truncate" title={file.name}>
           {file.name}
@@ -522,6 +746,16 @@ function TreeNote({ level, children }: { level: number; children: ReactNode }) {
 const indent = (level: number, extra = 0) => ({ paddingLeft: `${(level - 1) * 14 + 6 + extra}px` });
 
 const joinPath = (folderPath: string, name: string) => (folderPath === "/" ? "" : folderPath) + "/" + name;
+
+/** "data.csv" → "data copy.csv", then "data copy 2.csv", … avoiding names already taken. */
+function copyName(name: string, taken: readonly string[]): string {
+  const dot = name.lastIndexOf(".");
+  const [base, ext] = dot > 0 ? [name.slice(0, dot), name.slice(dot)] : [name, ""];
+  for (let n = 1; ; n++) {
+    const candidate = `${base} copy${n === 1 ? "" : ` ${n}`}${ext}`;
+    if (!taken.includes(candidate)) return candidate;
+  }
+}
 
 function errorText(e: unknown): string {
   if (e instanceof ApiRequestError) return e.error.code === "forbidden" ? "you don't have permission to do that." : e.message;

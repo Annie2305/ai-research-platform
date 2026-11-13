@@ -77,6 +77,17 @@ async function readMultipart(req: IncomingMessage): Promise<FormData> {
 
 class PayloadTooLarge extends Error {}
 
+async function readBytes(req: IncomingMessage): Promise<Buffer> {
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for await (const c of req) {
+    total += (c as Buffer).length;
+    if (total > MAX_UPLOAD_BYTES) throw new PayloadTooLarge();
+    chunks.push(c as Buffer);
+  }
+  return Buffer.concat(chunks);
+}
+
 function optionalString(body: Record<string, unknown>, key: string): string | undefined {
   const v = body[key];
   if (v === undefined) return undefined;
@@ -201,6 +212,36 @@ export function createApiServer(store: Store, config: MockConfig): Server {
     const body = (await readJson(req)) as { name?: unknown; folder_id?: unknown };
     sendJson(res, 200, store.updateFile(userId, params.fileId!, { name: optionalString(body, "name"), folder_id: optionalString(body, "folder_id") }));
   });
+
+  r.on("DELETE", "/api/v1/folders/{folderId}", ({ res, params, userId }) => {
+    store.deleteFolder(userId, params.folderId!);
+    res.writeHead(204).end();
+  });
+  r.on("DELETE", "/api/v1/files/{fileId}", ({ res, params, userId }) => {
+    store.deleteFile(userId, params.fileId!);
+    res.writeHead(204).end();
+  });
+  r.on("POST", "/api/v1/files/{fileId}/copy", async ({ req, res, params, userId }) => {
+    const body = (await readJson(req)) as { destination_workbench_id?: unknown; path?: unknown; version?: unknown };
+    if (typeof body.destination_workbench_id !== "string") throw new ValidationFailed("destination_workbench_id is required");
+    if (typeof body.path !== "string") throw new ValidationFailed("path is required");
+    if (body.version !== undefined && (!Number.isInteger(body.version) || (body.version as number) < 1)) {
+      throw new ValidationFailed("version must be an integer >= 1");
+    }
+    sendJson(res, 201, store.copyFile(userId, params.fileId!, body.destination_workbench_id, body.path, body.version as number | undefined));
+  });
+  r.on("POST", "/api/v1/files/{fileId}/versions/{versionId}/restore", ({ res, params, userId }) =>
+    sendJson(res, 201, store.restoreVersion(userId, params.fileId!, params.versionId!)),
+  );
+  r.on("PUT", "/api/v1/files/{fileId}/content", async ({ req, res, params, userId }) => {
+    const ifMatch = String(req.headers["if-match"] ?? "").replace(/^W\//, "").replace(/"/g, "");
+    const base = Number(ifMatch);
+    if (!ifMatch || !Number.isInteger(base) || base < 1) throw new ValidationFailed("If-Match must carry the base version number");
+    sendJson(res, 201, store.saveContent(userId, params.fileId!, base, await readBytes(req)));
+  });
+  r.on("GET", "/api/v1/workbenches/{workbenchId}/shared", ({ res, params, userId }) =>
+    sendJson(res, 200, store.listShared(userId, params.workbenchId!)),
+  );
 
   r.on("GET", "/api/v1/files/{fileId}", ({ res, params, userId }) => sendJson(res, 200, store.getFile(userId, params.fileId!)));
   r.on("GET", "/api/v1/files/{fileId}/versions", ({ res, params, userId }) =>

@@ -1,0 +1,68 @@
+"use client";
+
+import { useState } from "react";
+import { Button } from "@/components/ui/button";
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { ApiRequestError } from "@/lib/api";
+
+interface Props {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  kind: "file" | "folder";
+  name: string;
+  /** Resolves on success; a thrown error is shown inline. */
+  onConfirm: () => Promise<void>;
+}
+
+/** Confirmation for a soft delete (PR-5.5). Destructive actions never run without one. */
+export function DeleteDialog({ open, onOpenChange, kind, name, onConfirm }: Props) {
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  async function confirm() {
+    setBusy(true);
+    setError(null);
+    try {
+      await onConfirm();
+      onOpenChange(false);
+    } catch (e) {
+      setError(e instanceof ApiRequestError ? `${e.message}. Try again.` : "Something went wrong. Try again.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <Dialog
+      open={open}
+      onOpenChange={(o) => {
+        if (o) setError(null);
+        onOpenChange(o);
+      }}
+    >
+      <DialogContent>
+        <DialogHeader>
+          <DialogTitle>Delete {kind}?</DialogTitle>
+          <DialogDescription className="break-words">
+            {kind === "folder"
+              ? `“${name}” and everything in it will disappear from the File Explorer. File versions are kept for history and lineage.`
+              : `“${name}” will disappear from the File Explorer. Its versions are kept for history and lineage.`}
+          </DialogDescription>
+        </DialogHeader>
+        {error && (
+          <p role="alert" className="text-sm text-destructive">
+            {error}
+          </p>
+        )}
+        <DialogFooter>
+          <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>
+            Cancel
+          </Button>
+          <Button type="button" variant="destructive" disabled={busy} onClick={() => void confirm()}>
+            {busy ? "Deleting…" : `Delete ${kind}`}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}

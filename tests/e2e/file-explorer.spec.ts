@@ -30,6 +30,12 @@ async function uploadInto(page: Page, folder: string, fileName: string, contents
   await (await chooser).setFiles({ name: fileName, mimeType: "text/plain", buffer: Buffer.from(contents) });
 }
 
+/** Opens the Actions menu for the selected item and picks an action. */
+async function runAction(page: Page, action: string) {
+  await page.getByRole("button", { name: /^Actions for / }).click();
+  await page.getByRole("menuitem", { name: action }).click();
+}
+
 test.beforeEach(async ({ page }) => {
   await page.addInitScript(() => {
     if (!sessionStorage.getItem("arp:e2e-cleared")) {
@@ -121,7 +127,7 @@ test("creates a root folder when no folder is selected", async ({ page }) => {
 test("a viewer sees the tree but no upload or create-folder controls; the API rejects their writes", async ({ page }) => {
   await openWorkbench(page, "Shared Methods");
   await expect(page.getByTestId("current-role")).toHaveText("viewer");
-  await expect(tree(page)).toContainText("This workbench has no files yet.");
+  await expect(item(page, "protocols")).toBeVisible();
   await expect(page.getByRole("button", { name: "Upload file", exact: true })).toHaveCount(0);
   await expect(page.getByRole("button", { name: "New folder", exact: true })).toHaveCount(0);
 
@@ -184,7 +190,7 @@ test.describe("moving items (ticket 02, PR-5.3)", () => {
     await page.keyboard.press("Enter");
     await expect(item(page, file)).toHaveAttribute("aria-selected", "true");
 
-    await page.getByRole("button", { name: "Move", exact: true }).click();
+    await runAction(page, "Move…");
     const panel = page.getByRole("region", { name: "Move item" });
     await expect(panel).toContainText(`Moving ${file}.`);
     await expect(panel.getByRole("button", { name: "Move here" })).toBeDisabled();
@@ -200,7 +206,7 @@ test.describe("moving items (ticket 02, PR-5.3)", () => {
   test("won't move a folder into itself, and Escape cancels a move", async ({ page }) => {
     const { src } = await seedMoveCase(page);
     await item(page, src).click();
-    await page.getByRole("button", { name: "Move", exact: true }).click();
+    await runAction(page, "Move…");
     const panel = page.getByRole("region", { name: "Move item" });
     await expect(panel.getByRole("button", { name: "Move here" })).toBeDisabled();
     await expect(panel).toContainText("A folder can't be moved into itself or one of its subfolders.");
@@ -210,7 +216,8 @@ test.describe("moving items (ticket 02, PR-5.3)", () => {
 
   test("a viewer can't move: no Move button and nothing is draggable", async ({ page }) => {
     await openWorkbench(page, "Shared Methods");
-    await expect(page.getByRole("button", { name: "Move", exact: true })).toHaveCount(0);
+    await item(page, "protocols").click();
+    await expect(page.getByRole("button", { name: "Actions for protocols" })).toBeDisabled();
     await expect(tree(page).locator("[draggable=true]")).toHaveCount(0);
   });
 });
@@ -230,5 +237,144 @@ test.describe("chat threads area", () => {
     await expect.poll(async () => (await threads.boundingBox())!.height).toBeLessThan(40);
     await page.getByRole("button", { name: "Expand Chat threads" }).click();
     await expect(threads).toContainText("No chat threads yet");
+  });
+});
+
+/** Uploads `contents` to `path` in CoWoS-AP6 through the API and reloads, returning the workbench ID. */
+async function seedFile(page: Page, path: string, contents: string) {
+  await openWorkbench(page, "CoWoS-AP6");
+  const workbenchId = new URL(page.url()).pathname.split("/").pop()!;
+  const name = path.split("/").pop()!;
+  const res = await page.request.post(`/api/v1/workbenches/${workbenchId}/files`, {
+    multipart: { path, file: { name, mimeType: "text/plain", buffer: Buffer.from(contents) } },
+  });
+  expect(res.status()).toBe(201);
+  await page.reload();
+  await expect(tree(page)).toBeVisible();
+  return workbenchId;
+}
+
+test.describe("managing files (ticket 02)", () => {
+  test("renames a file and a folder; F2 opens rename on the focused item", async ({ page }) => {
+    const dir = unique("ren");
+    await seedFile(page, `/${dir}/before.txt`, "x");
+    await item(page, dir).click();
+    await item(page, "before.txt").click();
+
+    await runAction(page, "Rename…");
+    const dialog = page.getByRole("dialog", { name: "Rename file" });
+    await expect(dialog.getByLabel("File name", { exact: true })).toHaveValue("before.txt");
+    await dialog.getByLabel("File name", { exact: true }).fill("after.txt");
+    await dialog.getByRole("button", { name: "Rename" }).click();
+    await expect(item(page, "after.txt")).toBeVisible();
+    await expect(item(page, "after.txt")).toContainText(/v1$/);
+    await expect(item(page, "before.txt")).toHaveCount(0);
+
+    await item(page, dir).focus();
+    await page.keyboard.press("F2");
+    const folderDialog = page.getByRole("dialog", { name: "Rename folder" });
+    await folderDialog.getByLabel("Folder name", { exact: true }).fill(`${dir}-renamed`);
+    await folderDialog.getByRole("button", { name: "Rename" }).click();
+    await expect(item(page, `${dir}-renamed`)).toBeVisible();
+    await expect(item(page, `${dir}-renamed`).getByRole("treeitem", { name: "after.txt", exact: true })).toBeVisible();
+  });
+
+  test("rejects a rename that clashes with a sibling", async ({ page }) => {
+    await openWorkbench(page, "CoWoS-AP6");
+    await item(page, "notes").click();
+    await runAction(page, "Rename…");
+    await page.getByLabel("Folder name", { exact: true }).fill("data");
+    await page.getByRole("button", { name: "Rename" }).click();
+    await expect(page.getByRole("dialog").getByRole("alert")).toHaveText("An item named “data” already exists in /. Choose another name.");
+  });
+
+  test("makes a copy next to the original with version 1", async ({ page }) => {
+    const dir = unique("cp");
+    await seedFile(page, `/${dir}/data.csv`, "a\n1\n");
+    await item(page, dir).click();
+    await item(page, "data.csv").click();
+    await runAction(page, "Make a copy…");
+    await expect(page.getByLabel("File name", { exact: true })).toHaveValue("data copy.csv");
+    await page.getByRole("button", { name: "Make copy" }).click();
+    await expect(item(page, "data copy.csv")).toContainText(/v1$/);
+    await expect(item(page, "data.csv")).toBeVisible();
+  });
+
+  test("deletes a file and a folder after confirmation; Delete key opens the confirmation", async ({ page }) => {
+    const dir = unique("del");
+    await seedFile(page, `/${dir}/gone.txt`, "x");
+    await item(page, dir).click();
+    await item(page, "gone.txt").click();
+    await runAction(page, "Delete…");
+    const confirm = page.getByRole("dialog", { name: "Delete file?" });
+    await confirm.getByRole("button", { name: "Cancel" }).click();
+    await expect(item(page, "gone.txt")).toBeVisible();
+
+    await runAction(page, "Delete…");
+    await confirm.getByRole("button", { name: "Delete file" }).click();
+    await expect(item(page, "gone.txt")).toHaveCount(0);
+    await expect(item(page, dir)).toContainText("Empty folder");
+
+    await item(page, dir).focus();
+    await page.keyboard.press("Delete");
+    await page.getByRole("dialog", { name: "Delete folder?" }).getByRole("button", { name: "Delete folder" }).click();
+    await expect(item(page, dir)).toHaveCount(0);
+  });
+
+  test("shows version history with size, time and source, and restores an old version as a new one", async ({ page }) => {
+    const dir = unique("hist");
+    const workbenchId = await seedFile(page, `/${dir}/notes.txt`, "first");
+    await page.request.post(`/api/v1/workbenches/${workbenchId}/files`, {
+      multipart: { path: `/${dir}/notes.txt`, file: { name: "notes.txt", mimeType: "text/plain", buffer: Buffer.from("second!") } },
+    });
+    await page.reload();
+    await item(page, dir).click();
+    await expect(item(page, "notes.txt")).toContainText(/v2$/);
+    await item(page, "notes.txt").click();
+    await runAction(page, "Version history");
+
+    const history = page.getByRole("dialog", { name: "Version history" });
+    const rows = history.getByTestId("version-row");
+    await expect(rows).toHaveCount(2);
+    await expect(rows.nth(0)).toContainText("v2");
+    await expect(rows.nth(0)).toContainText("7 B");
+    await expect(rows.nth(1)).toContainText("5 B");
+    await expect(rows.nth(1)).toContainText("Uploaded or edited");
+
+    await history.getByRole("button", { name: "Restore v1" }).click();
+    await expect(history.getByRole("status")).toHaveText("Restored v1 as v3.");
+    await expect(rows).toHaveCount(3);
+    await expect(rows.nth(0)).toContainText("Restored from v1");
+    await page.keyboard.press("Escape");
+    await expect(item(page, "notes.txt")).toContainText(/v3$/);
+  });
+
+  test("lists shared resources in a separate read-only section", async ({ page }) => {
+    await openWorkbench(page, "CoWoS-AP6");
+    const shared = page.getByRole("tree", { name: "Shared with this workbench" });
+    await expect(shared.getByRole("treeitem", { name: "material-properties.csv", exact: true })).toBeVisible();
+    await shared.getByRole("treeitem", { name: "standards", exact: true }).click();
+    await expect(shared.getByRole("treeitem", { name: "jedec-notes.txt", exact: true })).toBeVisible();
+    await expect(shared.locator("[draggable=true]")).toHaveCount(0);
+
+    await shared.getByRole("treeitem", { name: "material-properties.csv", exact: true }).click();
+    await expect(page.getByTestId("explorer-target")).toHaveText("Shared: material-properties.csv (read-only)");
+    await page.getByRole("button", { name: "Actions for material-properties.csv" }).click();
+    await expect(page.getByRole("menuitem")).toHaveText(["Version history"]);
+    await page.getByRole("menuitem", { name: "Version history" }).click();
+    await expect(page.getByRole("dialog", { name: "Version history" }).getByRole("button", { name: /^Restore/ })).toHaveCount(0);
+  });
+
+  test("a viewer gets version history only: no rename, move, copy, delete or restore", async ({ page }) => {
+    await openWorkbench(page, "Shared Methods");
+    await item(page, "protocols").click();
+    await item(page, "reflow-profile.md").click();
+    await page.getByRole("button", { name: "Actions for reflow-profile.md" }).click();
+    await expect(page.getByRole("menuitem")).toHaveText(["Version history"]);
+    await page.keyboard.press("Escape");
+    await item(page, "reflow-profile.md").focus();
+    await page.keyboard.press("F2");
+    await page.keyboard.press("Delete");
+    await expect(page.getByRole("dialog")).toHaveCount(0);
   });
 });
