@@ -1,0 +1,94 @@
+# Implementation Plan
+
+| | |
+|---|---|
+| **Spec** | [v0.4](./specs/ai-research-platform-spec.md). The phase table there is authoritative. This document breaks it down into work. |
+| **Status** | Phase 0 deliverable, draft for owner sign-off |
+| **Date** | 2026-11-13 |
+
+**Rules** [C]: implement one phase at a time; write unit and integration tests every phase; don't start a phase until the previous exit criterion passes; get approval before architecture changes.
+
+## Phase 0 — Architecture validation
+
+| Item | Status (2026-11-13) |
+|---|---|
+| Pi SDK inspected, licence (MIT) and package pin (1.5.2) verified | Done ([pi-integration.md](./architecture/pi-integration.md)) |
+| Component boundaries | Done ([component-architecture.md](./architecture/component-architecture.md)) |
+| Database schema | Done ([data-model.md](./architecture/data-model.md)) |
+| API contracts | Done ([platform-api.openapi.yaml](./api/platform-api.openapi.yaml), [agent-tools.md](./api/agent-tools.md), [simulator-service.openapi.yaml](./api/simulator-service.openapi.yaml)) |
+| Security and storage assumptions, risk register | Done ([security-boundaries.md](./architecture/security-boundaries.md), RA-01) |
+| ADRs | Done (ADR-001 to ADR-022) |
+| Review resolution | Done ([review-resolution.md](./architecture/review-resolution.md)) |
+| **Owner sign-off of spec v0.4** | **Pending** |
+| **Decisions D-01 to D-08 recorded or deferred with an owner** | **Pending** (D-02 is needed for sign-off) |
+| CI container-runtime availability (R-22) | **Pending.** Needs a CI platform decision. |
+
+## Phase 1 — Frontend foundation
+
+Depends on: Phase 0 sign-off. Doesn't depend on any spike.
+
+1. Generate the TypeScript client and mock server from `platform-api.openapi.yaml`.
+2. Build the shell: three resizable panels and the workbench switcher.
+3. Explorer: tree, upload, rename, move, copy and delete against the mocks.
+4. Result Viewer: tabs. CSV, MD (raw HTML disabled), TXT and PDF (scripting off) rendered in the app. HTML, SVG, PNG and JPEG rendered from a **mock content origin** on a different port, using `<iframe sandbox="">` and `<img>`.
+5. Mock chat that renders transcript entries and SSE `RunEvent`s.
+6. Playwright: primary workflows, plus AC-05's hostile fixtures against the mock content origin.
+
+## Phase 2 — Backend and Pi agent
+
+1. API skeleton: request IDs, the error envelope, dev auth with the **kill switch**, membership authorisation.
+2. Migrations: identity, workbenches, catalogue, `tool_definitions`, `skills`, `agent_config_versions`, sessions, `session_transcript_entries`, `agent_runs` (with the partial unique index), `tool_executions`, `jobs`, `audit_events`, `idempotency_keys`.
+3. Redis/BullMQ and the agent-worker.
+4. `agent-runtime`: pin `pi-agent-core`, `pi-ai` and `pi-schema` 1.5.2 exactly, and add the **lint rule** restricting Pi imports. Agent construction (pi-integration §4), required `AGENT_PROVIDER_ATTRIBUTION`, the scripted `streamFn`.
+5. **Spikes S-1a to S-1d.** If one fails, stop and escalate.
+6. Transcript store: provisional and committed entries, repair, the `messages` view.
+7. Redis Streams to SSE with cursors. Cancellation (`cancel_requested_at`, pub/sub, polling).
+8. Context admission check and runtime detection.
+9. Configuration snapshot API and validation. Skill registration and rendering.
+10. A mock tool only.
+
+Exit: AC-02, AC-03, AC-18, and the mock-tool parts of AC-16.
+
+## Phase 3 — Storage and traceability
+
+1. Storage module: staged writes, standalone writes, version allocation under row lock, per-workbench packing (two-step, uncompressed), GC, recovery.
+2. Test hooks: `runPackJobNow`, fault points, the SIGKILL test.
+3. File API routes, the file tools (`list_files`, `read_file`, `write_file`, `search_files`) and attachments.
+4. Lineage edges and queries (without redaction yet).
+5. Content-origin listener, safe byte-serving headers, preview and download tokens (`access_tokens`).
+
+Exit: AC-04 to AC-08 and the file parts of AC-10.
+
+## Phase 4 — Simulator and job execution
+
+1. Generate the simulator client from `simulator-service.openapi.yaml`.
+2. Mock Simulator (Python) implementing the contract, **with service-token authentication**, on the `sim` network.
+3. Simulation jobs, tools, status streaming, output commit and lineage.
+4. Contract suite (response schema validation).
+
+Exit: AC-09, AC-10, and AC-14 (mock run).
+
+## Phase 5 — Security, sandbox and Python analysis
+
+1. Full role matrix (PR-1.4), grants (ADR-009), lineage redaction (ADR-020), audit events.
+2. The `sandbox-manager` deployable: control API, token verifier, labelled containers, janitor. **RA-01 controls C1–C6.**
+3. **Spike S-3:** volume sub-path mounts and the output-quota mechanism on the Compose runtime.
+4. Sandbox image, pinned by digest, with the package set from D-04.
+5. Job-worker sandbox client: staging, collection, content validation, atomic commit.
+6. The `run_python` tool: await, timeouts, cancellation propagation.
+7. Security suites: AC-13, AC-16 (full), AC-17. The AC-15 end-to-end test.
+
+Exit: **AC-01 to AC-18 pass on Compose. The MVP is complete.** Then review the RA-01 register.
+
+## Phase 6 — Enterprise deployment (post-MVP)
+
+These gates must close before production:
+- a production sandbox runtime ADR and IT approval;
+- a Kubernetes no-network staging mechanism;
+- re-running AC-13 and the sandbox parts of AC-15 and AC-16 on the production runtime (**RA-01 closure**);
+- the real Simulator Service AC-14 run;
+- the content-origin domain (D-08);
+- the attribution policy (D-01);
+- SSO (F-29);
+- PostgreSQL PITR (F-34);
+- the staging fallback (F-05 / F-51).

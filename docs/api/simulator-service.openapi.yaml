@@ -1,0 +1,344 @@
+openapi: 3.1.0
+info:
+  title: Simulator Service API
+  version: 1.0.0
+  summary: Contract between the AI Research Platform (job-worker / simulator-adapter) and any simulator implementation.
+  description: |
+    Source of truth for the Simulator Service contract (ADR-005, ADR-018; review findings R-17, R-20).
+
+    - Implemented by the deterministic **Mock Simulator** (MVP) and the real **Underfill Simulator Service**
+      (Python, JAX, CUDA), which delegates execution to its own GPU Simulator Worker. The platform never addresses
+      the Simulator Worker.
+    - The platform's TypeScript client types are **generated** from this file. Python implementations validate
+      requests and responses against this file. The contract test suite (AC-14) validates every response against
+      these schemas, for both implementations.
+    - Every response carries the `X-Simulator-Version` header. Every run resource also carries `simulator_version`.
+    - **Authentication is mandatory on every operation except `/v1/health`.** A bearer token is issued to the
+      platform job-worker; in production, mTLS may replace or supplement it subject to IT approval. The Mock
+      Simulator enforces the same check.
+    - **Network:** reachable only from the platform job-worker (Compose `sim` network; Kubernetes NetworkPolicy).
+    - The simulator holds **no platform credentials**. Inputs are pushed in the submit request, outputs are pulled
+      by the platform, and simulator-side storage is temporary (deleted by `DELETE /v1/runs/{run_id}` or after
+      `retention_s`).
+    - Versioning: breaking changes increment the major version and the `/vN` path prefix. Additive changes
+      increment the minor version.
+servers:
+  - url: http://mock-simulator:8080
+    description: Compose (MVP)
+security:
+  - serviceToken: []
+tags:
+  - name: runs
+  - name: meta
+
+paths:
+  /v1/health:
+    get:
+      tags: [meta]
+      operationId: getHealth
+      security: []
+      responses:
+        "200":
+          description: Service is up.
+          headers: { X-Simulator-Version: { $ref: "#/components/headers/SimulatorVersion" } }
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status]
+                properties: { status: { type: string, enum: [ok, degraded] } }
+
+  /v1/capabilities:
+    get:
+      tags: [meta]
+      operationId: getCapabilities
+      description: Simulator identity, version, accepted inputs, and the JSON Schema of `parameters`.
+      responses:
+        "200":
+          description: Capabilities.
+          headers: { X-Simulator-Version: { $ref: "#/components/headers/SimulatorVersion" } }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Capabilities" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /v1/runs:
+    post:
+      tags: [runs]
+      operationId: submitRun
+      description: |
+        Submit a run with all input bytes in one multipart request. Idempotent on `Idempotency-Key`: the same key
+        with the same manifest returns the existing run (200). The same key with a different manifest returns 409.
+      parameters:
+        - { $ref: "#/components/parameters/IdempotencyKey" }
+        - { $ref: "#/components/parameters/RequestId" }
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [manifest]
+              properties:
+                manifest:
+                  $ref: "#/components/schemas/RunManifest"
+                files:
+                  type: array
+                  description: One part per input. The part's filename must equal an `inputs[].name` in the manifest.
+                  items: { type: string, format: binary }
+            encoding:
+              manifest: { contentType: application/json }
+      responses:
+        "201":
+          description: Run accepted.
+          headers: { X-Simulator-Version: { $ref: "#/components/headers/SimulatorVersion" } }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Run" }
+        "200":
+          description: Idempotent replay; the existing run.
+          headers: { X-Simulator-Version: { $ref: "#/components/headers/SimulatorVersion" } }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Run" }
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "409": { $ref: "#/components/responses/Error" }
+        "413": { $ref: "#/components/responses/Error" }
+        "422": { $ref: "#/components/responses/Error" }
+        "503": { $ref: "#/components/responses/Error" }
+
+  /v1/runs/{run_id}:
+    parameters: [ { $ref: "#/components/parameters/RunId" } ]
+    get:
+      tags: [runs]
+      operationId: getRun
+      responses:
+        "200":
+          description: Run status.
+          headers: { X-Simulator-Version: { $ref: "#/components/headers/SimulatorVersion" } }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Run" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/Error" }
+    delete:
+      tags: [runs]
+      operationId: deleteRun
+      description: Delete simulator-side temporary data for a terminal run. Idempotent.
+      responses:
+        "204": { description: Deleted (or already absent). }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "409": { $ref: "#/components/responses/Error" }
+
+  /v1/runs/{run_id}/cancel:
+    parameters: [ { $ref: "#/components/parameters/RunId" } ]
+    post:
+      tags: [runs]
+      operationId: cancelRun
+      description: |
+        Request cancellation. `202` means accepted; the run reaches `cancelled` asynchronously. Cancelling a terminal
+        run returns `409` with code `run_terminal`. A simulator that can't cancel a running run returns `409` with
+        code `not_cancellable` (the platform's AR-6.3 maps this to "request rejected, job keeps running").
+      responses:
+        "202":
+          description: Cancellation accepted.
+          headers: { X-Simulator-Version: { $ref: "#/components/headers/SimulatorVersion" } }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Run" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/Error" }
+        "409": { $ref: "#/components/responses/Error" }
+
+  /v1/runs/{run_id}/results:
+    parameters: [ { $ref: "#/components/parameters/RunId" } ]
+    get:
+      tags: [runs]
+      operationId: getResults
+      description: Manifest of output artefacts. Only available when `status = succeeded` (otherwise 409 `run_not_succeeded`).
+      responses:
+        "200":
+          description: Result manifest.
+          headers: { X-Simulator-Version: { $ref: "#/components/headers/SimulatorVersion" } }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ResultManifest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/Error" }
+        "409": { $ref: "#/components/responses/Error" }
+
+  /v1/runs/{run_id}/artifacts/{name}:
+    parameters:
+      - { $ref: "#/components/parameters/RunId" }
+      - name: name
+        in: path
+        required: true
+        schema: { $ref: "#/components/schemas/ArtifactName" }
+    get:
+      tags: [runs]
+      operationId: getArtifact
+      responses:
+        "200":
+          description: Artefact bytes. The platform verifies `sha256` against the manifest.
+          headers:
+            X-Simulator-Version: { $ref: "#/components/headers/SimulatorVersion" }
+            Digest-SHA256: { schema: { type: string, pattern: "^[a-f0-9]{64}$" } }
+          content:
+            application/octet-stream:
+              schema: { type: string, format: binary }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/Error" }
+
+components:
+  securitySchemes:
+    serviceToken:
+      type: http
+      scheme: bearer
+      description: Service token issued to the platform job-worker from the secret store. Simulators store only a verifier.
+
+  headers:
+    SimulatorVersion:
+      description: Simulator implementation version (for example `mock-1.0.0` or `underfill-2.3.1+cuda12`).
+      required: true
+      schema: { type: string, minLength: 1, maxLength: 128 }
+
+  parameters:
+    RunId:
+      name: run_id
+      in: path
+      required: true
+      schema: { type: string, minLength: 1, maxLength: 128 }
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      schema: { type: string, minLength: 8, maxLength: 128 }
+    RequestId:
+      name: X-Request-Id
+      in: header
+      required: false
+      schema: { type: string, maxLength: 128 }
+
+  responses:
+    Error:
+      description: Structured error.
+      headers: { X-Simulator-Version: { $ref: "#/components/headers/SimulatorVersion" } }
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    Unauthorized:
+      description: Missing or invalid service credential.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+
+  schemas:
+    ArtifactName:
+      type: string
+      pattern: "^[A-Za-z0-9._-]{1,128}$"
+
+    Capabilities:
+      type: object
+      required: [simulator, simulator_version, contract_version, parameters_schema, accepted_inputs, supports_cancel]
+      properties:
+        simulator: { type: string, examples: [underfill] }
+        simulator_version: { type: string }
+        contract_version: { type: string, const: "1.0.0" }
+        parameters_schema:
+          type: object
+          description: JSON Schema (2020-12) for `RunManifest.parameters`.
+        accepted_inputs:
+          type: array
+          items:
+            type: object
+            required: [name, media_types, required]
+            properties:
+              name: { $ref: "#/components/schemas/ArtifactName" }
+              media_types: { type: array, items: { type: string } }
+              required: { type: boolean }
+              max_bytes: { type: integer, minimum: 1 }
+        supports_cancel: { type: boolean }
+        max_request_bytes: { type: integer, minimum: 1 }
+
+    RunManifest:
+      type: object
+      additionalProperties: false
+      required: [inputs, parameters]
+      properties:
+        inputs:
+          type: array
+          minItems: 1
+          items:
+            type: object
+            additionalProperties: false
+            required: [name, sha256, size, media_type]
+            properties:
+              name: { $ref: "#/components/schemas/ArtifactName" }
+              sha256: { type: string, pattern: "^[a-f0-9]{64}$" }
+              size: { type: integer, minimum: 0 }
+              media_type: { type: string }
+        parameters:
+          type: object
+          description: Validated against `Capabilities.parameters_schema`.
+        timeout_s: { type: integer, minimum: 1 }
+        retention_s: { type: integer, minimum: 60, default: 86400 }
+        platform_ref:
+          type: object
+          description: Opaque correlation data echoed back for logging only. Must not contain user data.
+          properties:
+            job_id: { type: string }
+            request_id: { type: string }
+
+    RunStatus:
+      type: string
+      enum: [queued, running, succeeded, failed, cancelled]
+
+    Run:
+      type: object
+      required: [run_id, status, simulator_version, created_at]
+      properties:
+        run_id: { type: string }
+        status: { $ref: "#/components/schemas/RunStatus" }
+        progress: { type: number, minimum: 0, maximum: 1 }
+        simulator_version: { type: string }
+        created_at: { type: string, format: date-time }
+        started_at: { type: [string, "null"], format: date-time }
+        ended_at: { type: [string, "null"], format: date-time }
+        cancel_requested: { type: boolean }
+        error:
+          oneOf:
+            - { type: "null" }
+            - { $ref: "#/components/schemas/Error" }
+
+    ResultManifest:
+      type: object
+      required: [run_id, simulator_version, artifacts]
+      properties:
+        run_id: { type: string }
+        simulator_version: { type: string }
+        artifacts:
+          type: array
+          items:
+            type: object
+            required: [name, media_type, size, sha256]
+            properties:
+              name: { $ref: "#/components/schemas/ArtifactName" }
+              media_type: { type: string }
+              size: { type: integer, minimum: 0 }
+              sha256: { type: string, pattern: "^[a-f0-9]{64}$" }
+              description: { type: string, maxLength: 500 }
+
+    Error:
+      type: object
+      required: [category, code, message]
+      properties:
+        category:
+          type: string
+          enum: [input_validation, simulator_failure, timeout, cancelled, infrastructure, authentication, conflict, not_found]
+        code:
+          type: string
+          description: Stable machine-readable code (for example `missing_input`, `checksum_mismatch`, `not_cancellable`, `run_terminal`, `run_not_succeeded`, `idempotency_key_reused`).
+        message: { type: string, maxLength: 2000 }
+        retryable: { type: boolean, default: false }
+        details: { type: object }

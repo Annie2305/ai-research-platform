@@ -1,0 +1,1034 @@
+openapi: 3.1.0
+info:
+  title: AI Research Platform API
+  version: 0.4.0
+  summary: Public REST and SSE API of the AI Research Platform (v1 routes).
+  description: |
+    Phase 0 contract for spec v0.4. The frontend (Phase 1 mocks included) and all integration tests use only this API.
+
+    **Conventions**
+    - Every route is under `/api/v1`. Every request is authenticated (session cookie in the browser) except
+      `/healthz`, `GET /downloads/{token}` and the content origin (token-authenticated).
+    - Every response carries `X-Request-Id`. Errors use the `Error` envelope (AR-11.3).
+    - Inaccessible resources return **404 `not_found`**, never 403, unless the caller can read the resource and only
+      the action is denied. That case returns **403 `forbidden`** (for example writing to a shared file; ADR-009).
+    - Creating operations accept `Idempotency-Key` (AR-11.4).
+    - **File bytes from this origin are always downloads.** They're served with `Content-Disposition: attachment`,
+      `X-Content-Type-Options: nosniff` and `Content-Security-Policy: sandbox; default-src 'none'`. Active types are
+      served as `application/octet-stream` (ADR-017). Previews come only from the content origin (`/p/{token}`).
+    - Pagination is cursor-based (`cursor`, `limit` ≤ 200, response `next_cursor`).
+    - The v0.2 confirmed routes [C] are preserved with their original paths and methods.
+servers:
+  - url: http://localhost:8080
+    description: Compose app API
+security:
+  - session: []
+tags:
+  - { name: workbenches }
+  - { name: members }
+  - { name: grants }
+  - { name: catalog }
+  - { name: agent-config }
+  - { name: files }
+  - { name: folders }
+  - { name: content }
+  - { name: sessions }
+  - { name: agent-runs }
+  - { name: jobs }
+  - { name: simulations }
+  - { name: python-executions }
+  - { name: lineage }
+  - { name: events }
+  - { name: meta }
+
+paths:
+  /healthz:
+    get:
+      tags: [meta]
+      operationId: health
+      security: []
+      responses:
+        "200": { description: OK }
+
+  /api/v1/me:
+    get:
+      tags: [meta]
+      operationId: getMe
+      responses:
+        "200": { description: Current user, content: { application/json: { schema: { $ref: "#/components/schemas/User" } } } }
+        "401": { $ref: "#/components/responses/Error" }
+
+  # ---------------------------------------------------------------- workbenches [C]
+  /api/v1/workbenches:
+    get:
+      tags: [workbenches]
+      operationId: listWorkbenches
+      parameters: [ { $ref: "#/components/parameters/Cursor" }, { $ref: "#/components/parameters/Limit" } ]
+      responses:
+        "200": { description: Workbenches the caller is a member of, content: { application/json: { schema: { $ref: "#/components/schemas/WorkbenchPage" } } } }
+    post:
+      tags: [workbenches]
+      operationId: createWorkbench
+      parameters: [ { $ref: "#/components/parameters/IdempotencyKey" } ]
+      requestBody:
+        required: true
+        content: { application/json: { schema: { type: object, required: [name], additionalProperties: false, properties: { name: { $ref: "#/components/schemas/DisplayName" } } } } }
+      responses:
+        "201": { description: Created; the caller becomes owner, content: { application/json: { schema: { $ref: "#/components/schemas/Workbench" } } } }
+        "422": { $ref: "#/components/responses/Error" }
+
+  /api/v1/workbenches/{workbenchId}:
+    parameters: [ { $ref: "#/components/parameters/WorkbenchId" } ]
+    get:
+      tags: [workbenches]
+      operationId: getWorkbench
+      responses:
+        "200": { description: Workbench, content: { application/json: { schema: { $ref: "#/components/schemas/Workbench" } } } }
+        "404": { $ref: "#/components/responses/Error" }
+    patch:
+      tags: [workbenches]
+      operationId: updateWorkbench
+      description: Rename or update settings. Owner only. The ID never changes (PR-1.2).
+      requestBody:
+        required: true
+        content: { application/json: { schema: { type: object, additionalProperties: false, properties: { name: { $ref: "#/components/schemas/DisplayName" }, settings: { type: object } } } } }
+      responses:
+        "200": { description: Updated, content: { application/json: { schema: { $ref: "#/components/schemas/Workbench" } } } }
+        "403": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+
+  # ---------------------------------------------------------------- members
+  /api/v1/workbenches/{workbenchId}/members:
+    parameters: [ { $ref: "#/components/parameters/WorkbenchId" } ]
+    get:
+      tags: [members]
+      operationId: listMembers
+      responses:
+        "200": { description: Members, content: { application/json: { schema: { type: array, items: { $ref: "#/components/schemas/Member" } } } } }
+    post:
+      tags: [members]
+      operationId: addMember
+      description: Owner only. [C] route.
+      requestBody:
+        required: true
+        content: { application/json: { schema: { type: object, required: [user_id, role], additionalProperties: false, properties: { user_id: { $ref: "#/components/schemas/Uuid" }, role: { $ref: "#/components/schemas/Role" } } } } }
+      responses:
+        "201": { description: Added, content: { application/json: { schema: { $ref: "#/components/schemas/Member" } } } }
+        "403": { $ref: "#/components/responses/Error" }
+        "409": { $ref: "#/components/responses/Error" }
+  /api/v1/workbenches/{workbenchId}/members/{userId}:
+    parameters: [ { $ref: "#/components/parameters/WorkbenchId" }, { name: userId, in: path, required: true, schema: { $ref: "#/components/schemas/Uuid" } } ]
+    patch:
+      tags: [members]
+      operationId: changeMemberRole
+      requestBody:
+        required: true
+        content: { application/json: { schema: { type: object, required: [role], properties: { role: { $ref: "#/components/schemas/Role" } } } } }
+      responses:
+        "200": { description: Updated, content: { application/json: { schema: { $ref: "#/components/schemas/Member" } } } }
+        "409": { description: "`last_owner`: would leave the workbench without an owner", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+    delete:
+      tags: [members]
+      operationId: removeMember
+      responses:
+        "204": { description: Removed }
+        "409": { $ref: "#/components/responses/Error" }
+
+  # ---------------------------------------------------------------- grants (ADR-009)
+  /api/v1/resource-grants:
+    get:
+      tags: [grants]
+      operationId: listGrants
+      parameters:
+        - { name: owner_workbench_id, in: query, schema: { $ref: "#/components/schemas/Uuid" } }
+        - { name: grantee_workbench_id, in: query, schema: { $ref: "#/components/schemas/Uuid" } }
+        - { name: include_revoked, in: query, schema: { type: boolean, default: false } }
+      responses:
+        "200": { description: Grants visible to the caller, content: { application/json: { schema: { type: array, items: { $ref: "#/components/schemas/ResourceGrant" } } } } }
+    post:
+      tags: [grants]
+      operationId: createGrant
+      description: "[C] route. Owner of the resource's workbench only. Only `file` or `folder`, and only `read`."
+      parameters: [ { $ref: "#/components/parameters/IdempotencyKey" } ]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [resource_type, resource_id, grantee_type, grantee_id, permission]
+              properties:
+                resource_type: { type: string, enum: [file, folder] }
+                resource_id: { $ref: "#/components/schemas/Uuid" }
+                grantee_type: { type: string, enum: [user, workbench] }
+                grantee_id: { $ref: "#/components/schemas/Uuid" }
+                permission: { type: string, const: read }
+      responses:
+        "201": { description: Granted, content: { application/json: { schema: { $ref: "#/components/schemas/ResourceGrant" } } } }
+        "403": { $ref: "#/components/responses/Error" }
+        "422": { $ref: "#/components/responses/Error" }
+  /api/v1/resource-grants/{grantId}:
+    parameters: [ { name: grantId, in: path, required: true, schema: { $ref: "#/components/schemas/Uuid" } } ]
+    delete:
+      tags: [grants]
+      operationId: revokeGrant
+      description: Revoke. Takes effect at the next access check. Nothing is deleted.
+      responses:
+        "204": { description: Revoked }
+        "403": { $ref: "#/components/responses/Error" }
+
+  # ---------------------------------------------------------------- catalog
+  /api/v1/catalog/models:
+    get:
+      tags: [catalog]
+      operationId: listCatalogModels
+      responses:
+        "200": { description: Approved models (secret references are never returned), content: { application/json: { schema: { type: array, items: { $ref: "#/components/schemas/CatalogModel" } } } } }
+    post:
+      tags: [catalog]
+      operationId: registerCatalogModel
+      description: Platform Admin only. `pi_model` must be a complete pi-ai 1.5.2 `Model`.
+      requestBody:
+        required: true
+        content: { application/json: { schema: { type: object, required: [provider_id, model_id, pi_model, secret_ref], properties: { provider_id: { type: string }, model_id: { type: string }, pi_model: { type: object }, secret_ref: { type: string, writeOnly: true } } } } }
+      responses:
+        "201": { description: Registered, content: { application/json: { schema: { $ref: "#/components/schemas/CatalogModel" } } } }
+        "403": { $ref: "#/components/responses/Error" }
+  /api/v1/catalog/models/{entryId}:
+    parameters: [ { name: entryId, in: path, required: true, schema: { $ref: "#/components/schemas/Uuid" } } ]
+    patch:
+      tags: [catalog]
+      operationId: updateCatalogModelStatus
+      requestBody:
+        required: true
+        content: { application/json: { schema: { type: object, required: [status], properties: { status: { type: string, enum: [approved, deprecated, revoked] } } } } }
+      responses:
+        "200": { description: Updated, content: { application/json: { schema: { $ref: "#/components/schemas/CatalogModel" } } } }
+  /api/v1/catalog/tools:
+    get:
+      tags: [catalog]
+      operationId: listCatalogTools
+      responses:
+        "200": { description: Tool definitions, content: { application/json: { schema: { type: array, items: { $ref: "#/components/schemas/ToolDefinition" } } } } }
+  /api/v1/catalog/skills:
+    get:
+      tags: [catalog]
+      operationId: listCatalogSkills
+      responses:
+        "200": { description: Skills visible to the caller, content: { application/json: { schema: { type: array, items: { $ref: "#/components/schemas/Skill" } } } } }
+    post:
+      tags: [catalog]
+      operationId: registerSkill
+      description: Platform Admin only. Registers an immutable skill version from a bundle.
+      requestBody:
+        required: true
+        content: { multipart/form-data: { schema: { type: object, required: [bundle], properties: { bundle: { type: string, format: binary, description: "tar.gz containing SKILL.md and optional text resources" } } } } }
+      responses:
+        "201": { description: Registered, content: { application/json: { schema: { $ref: "#/components/schemas/Skill" } } } }
+        "422": { $ref: "#/components/responses/Error" }
+
+  # ---------------------------------------------------------------- agent config (ADR-014)
+  /api/v1/workbenches/{workbenchId}/agent-config:
+    parameters: [ { $ref: "#/components/parameters/WorkbenchId" } ]
+    get:
+      tags: [agent-config]
+      operationId: getCurrentAgentConfig
+      responses:
+        "200": { description: Current snapshot version, headers: { ETag: { schema: { type: string } } }, content: { application/json: { schema: { $ref: "#/components/schemas/AgentConfigVersion" } } } }
+        "404": { $ref: "#/components/responses/Error" }
+    put:
+      tags: [agent-config]
+      operationId: saveAgentConfig
+      description: Owner only. Creates a new immutable version. `If-Match` must equal the current version's ETag.
+      parameters: [ { name: If-Match, in: header, required: true, schema: { type: string } } ]
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: "#/components/schemas/AgentConfigSnapshotInput" } } }
+      responses:
+        "201": { description: New version, content: { application/json: { schema: { $ref: "#/components/schemas/AgentConfigVersion" } } } }
+        "409": { description: "`version_conflict`", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+        "422": { description: "`config_invalid` (unapproved model, unknown tool version, a skill whose tools aren't enabled, or skill size cap exceeded)", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+  /api/v1/workbenches/{workbenchId}/agent-config/versions:
+    parameters: [ { $ref: "#/components/parameters/WorkbenchId" } ]
+    get:
+      tags: [agent-config]
+      operationId: listAgentConfigVersions
+      responses:
+        "200": { description: History, content: { application/json: { schema: { type: array, items: { $ref: "#/components/schemas/AgentConfigVersion" } } } } }
+  /api/v1/agent-config-versions/{versionId}:
+    parameters: [ { name: versionId, in: path, required: true, schema: { $ref: "#/components/schemas/Uuid" } } ]
+    get:
+      tags: [agent-config]
+      operationId: getAgentConfigVersion
+      responses:
+        "200": { description: Snapshot, content: { application/json: { schema: { $ref: "#/components/schemas/AgentConfigVersion" } } } }
+        "404": { $ref: "#/components/responses/Error" }
+
+  # ---------------------------------------------------------------- files [C] + additions
+  /api/v1/workbenches/{workbenchId}/files:
+    parameters: [ { $ref: "#/components/parameters/WorkbenchId" } ]
+    get:
+      tags: [files]
+      operationId: listFolderContents
+      description: "[C] route. Lists one folder (root by default)."
+      parameters:
+        - { name: folder_id, in: query, schema: { $ref: "#/components/schemas/Uuid" } }
+        - { $ref: "#/components/parameters/Cursor" }
+        - { $ref: "#/components/parameters/Limit" }
+      responses:
+        "200": { description: Entries, content: { application/json: { schema: { $ref: "#/components/schemas/FolderListing" } } } }
+    post:
+      tags: [files]
+      operationId: uploadFile
+      description: "[C] route. Creates a file, or a new version when `path` exists. Media type is assigned by the server (sniffed), never taken from the client."
+      parameters: [ { $ref: "#/components/parameters/IdempotencyKey" } ]
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [path, file]
+              properties:
+                path: { $ref: "#/components/schemas/Path" }
+                expected_version: { type: integer, minimum: 1 }
+                file: { type: string, format: binary }
+      responses:
+        "201": { description: Committed version (durably recoverable), content: { application/json: { schema: { $ref: "#/components/schemas/FileVersion" } } } }
+        "409": { $ref: "#/components/responses/Error" }
+        "413": { $ref: "#/components/responses/Error" }
+        "503": { description: "`staging_capacity_exceeded` (retryable)", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+  /api/v1/workbenches/{workbenchId}/shared:
+    parameters: [ { $ref: "#/components/parameters/WorkbenchId" } ]
+    get:
+      tags: [files]
+      operationId: listSharedWithWorkbench
+      responses:
+        "200": { description: Read-only resources granted to this workbench or the caller (PR-5.9), content: { application/json: { schema: { $ref: "#/components/schemas/FolderListing" } } } }
+  /api/v1/workbenches/{workbenchId}/search:
+    parameters: [ { $ref: "#/components/parameters/WorkbenchId" } ]
+    get:
+      tags: [files]
+      operationId: searchFiles
+      parameters:
+        - { name: q, in: query, required: true, schema: { type: string, minLength: 1, maxLength: 200 } }
+        - { name: include_shared, in: query, schema: { type: boolean, default: false } }
+      responses:
+        "200": { description: Name and path matches, content: { application/json: { schema: { type: array, items: { $ref: "#/components/schemas/File" } } } } }
+
+  /api/v1/folders:
+    post:
+      tags: [folders]
+      operationId: createFolder
+      description: "[C] route."
+      requestBody:
+        required: true
+        content: { application/json: { schema: { type: object, required: [workbench_id, name], properties: { workbench_id: { $ref: "#/components/schemas/Uuid" }, parent_id: { $ref: "#/components/schemas/Uuid" }, name: { $ref: "#/components/schemas/Name" } } } } }
+      responses:
+        "201": { description: Created, content: { application/json: { schema: { $ref: "#/components/schemas/Folder" } } } }
+        "409": { $ref: "#/components/responses/Error" }
+  /api/v1/folders/{folderId}:
+    parameters: [ { name: folderId, in: path, required: true, schema: { $ref: "#/components/schemas/Uuid" } } ]
+    patch:
+      tags: [folders]
+      operationId: updateFolder
+      requestBody:
+        required: true
+        content: { application/json: { schema: { type: object, properties: { name: { $ref: "#/components/schemas/Name" }, parent_id: { $ref: "#/components/schemas/Uuid" } } } } }
+      responses:
+        "200": { description: Renamed or moved, content: { application/json: { schema: { $ref: "#/components/schemas/Folder" } } } }
+        "403": { $ref: "#/components/responses/Error" }
+    delete:
+      tags: [folders]
+      operationId: deleteFolder
+      description: Soft delete of the folder and its descendants (PR-5.5).
+      responses:
+        "204": { description: Deleted }
+        "403": { $ref: "#/components/responses/Error" }
+
+  /api/v1/files/{fileId}:
+    parameters: [ { $ref: "#/components/parameters/FileId" } ]
+    get:
+      tags: [files]
+      operationId: getFile
+      description: "[C] route. Metadata only."
+      responses:
+        "200": { description: File, content: { application/json: { schema: { $ref: "#/components/schemas/File" } } } }
+        "404": { $ref: "#/components/responses/Error" }
+    patch:
+      tags: [files]
+      operationId: renameOrMoveFile
+      description: Metadata-only. Same file ID, no new version (PR-5.3).
+      requestBody:
+        required: true
+        content: { application/json: { schema: { type: object, properties: { name: { $ref: "#/components/schemas/Name" }, folder_id: { $ref: "#/components/schemas/Uuid" } } } } }
+      responses:
+        "200": { description: Updated, content: { application/json: { schema: { $ref: "#/components/schemas/File" } } } }
+        "403": { $ref: "#/components/responses/Error" }
+        "409": { $ref: "#/components/responses/Error" }
+    delete:
+      tags: [files]
+      operationId: deleteFile
+      description: Soft delete. Versions and lineage are kept.
+      responses:
+        "204": { description: Deleted }
+        "403": { $ref: "#/components/responses/Error" }
+  /api/v1/files/{fileId}/content:
+    parameters: [ { $ref: "#/components/parameters/FileId" } ]
+    get:
+      tags: [content]
+      operationId: downloadLatestContent
+      description: "[C] route. Latest version bytes, **always as an attachment** (ADR-017)."
+      responses:
+        "200": { $ref: "#/components/responses/FileBytes" }
+        "404": { $ref: "#/components/responses/Error" }
+    put:
+      tags: [files]
+      operationId: saveContent
+      description: "[C] route. Saves a new version. `If-Match` carries the base version number (PR-4.4)."
+      parameters:
+        - { $ref: "#/components/parameters/IdempotencyKey" }
+        - { name: If-Match, in: header, required: true, schema: { type: string, description: "Base version number" } }
+      requestBody:
+        required: true
+        content: { application/octet-stream: { schema: { type: string, format: binary } } }
+      responses:
+        "201": { description: New version, content: { application/json: { schema: { $ref: "#/components/schemas/FileVersion" } } } }
+        "403": { $ref: "#/components/responses/Error" }
+        "409": { description: "`version_conflict`", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+  /api/v1/files/{fileId}/copy:
+    parameters: [ { $ref: "#/components/parameters/FileId" } ]
+    post:
+      tags: [files]
+      operationId: copyFile
+      description: The destination must be in a workbench where the caller can edit. A cross-workbench copy rewrites the bytes (PR-5.4).
+      parameters: [ { $ref: "#/components/parameters/IdempotencyKey" } ]
+      requestBody:
+        required: true
+        content: { application/json: { schema: { type: object, required: [destination_workbench_id, path], properties: { destination_workbench_id: { $ref: "#/components/schemas/Uuid" }, path: { $ref: "#/components/schemas/Path" }, version: { type: integer, minimum: 1 } } } } }
+      responses:
+        "201": { description: New file, version 1, content: { application/json: { schema: { $ref: "#/components/schemas/FileVersion" } } } }
+  /api/v1/files/{fileId}/versions:
+    parameters: [ { $ref: "#/components/parameters/FileId" } ]
+    get:
+      tags: [files]
+      operationId: listVersions
+      description: "[C] route."
+      responses:
+        "200": { description: Version history with provenance, content: { application/json: { schema: { type: array, items: { $ref: "#/components/schemas/FileVersion" } } } } }
+  /api/v1/files/{fileId}/versions/{versionId}/content:
+    parameters: [ { $ref: "#/components/parameters/FileId" }, { $ref: "#/components/parameters/VersionId" } ]
+    get:
+      tags: [content]
+      operationId: downloadVersionContent
+      description: Version bytes, **always as an attachment**. Supports `Range`.
+      responses:
+        "200": { $ref: "#/components/responses/FileBytes" }
+        "206": { $ref: "#/components/responses/FileBytes" }
+        "404": { $ref: "#/components/responses/Error" }
+  /api/v1/files/{fileId}/versions/{versionId}/restore:
+    parameters: [ { $ref: "#/components/parameters/FileId" }, { $ref: "#/components/parameters/VersionId" } ]
+    post:
+      tags: [files]
+      operationId: restoreVersion
+      parameters: [ { $ref: "#/components/parameters/IdempotencyKey" } ]
+      responses:
+        "201": { description: New version with a `restored_from` edge, content: { application/json: { schema: { $ref: "#/components/schemas/FileVersion" } } } }
+        "403": { $ref: "#/components/responses/Error" }
+  /api/v1/files/{fileId}/versions/{versionId}/preview-token:
+    parameters: [ { $ref: "#/components/parameters/FileId" }, { $ref: "#/components/parameters/VersionId" } ]
+    post:
+      tags: [content]
+      operationId: createPreviewToken
+      description: |
+        Issues a short-lived preview URL on the **content origin** (ADR-017). Only for previewable types that need
+        isolation (HTML, SVG, PNG, JPEG). The token is bound to (user, version, `preview`) and re-authorised on every fetch.
+      responses:
+        "201": { description: Preview URL, content: { application/json: { schema: { $ref: "#/components/schemas/ContentUrl" } } } }
+        "404": { $ref: "#/components/responses/Error" }
+        "415": { description: "`unsupported_media_type`", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+  /api/v1/files/{fileId}/versions/{versionId}/download-link:
+    parameters: [ { $ref: "#/components/parameters/FileId" }, { $ref: "#/components/parameters/VersionId" } ]
+    post:
+      tags: [content]
+      operationId: createDownloadLink
+      responses:
+        "201": { description: Single-use download URL (AR-11.6), content: { application/json: { schema: { $ref: "#/components/schemas/ContentUrl" } } } }
+  /api/v1/downloads/{token}:
+    parameters: [ { name: token, in: path, required: true, schema: { type: string } } ]
+    get:
+      tags: [content]
+      operationId: redeemDownload
+      security: []
+      description: Re-authorises the token's user at redemption (ADR-009). Single use. Always an attachment.
+      responses:
+        "200": { $ref: "#/components/responses/FileBytes" }
+        "404": { $ref: "#/components/responses/Error" }
+
+  /p/{token}:
+    servers:
+      - url: http://localhost:8081
+        description: Content origin (Compose). Production uses a separate registrable domain.
+    parameters: [ { name: token, in: path, required: true, schema: { type: string } } ]
+    get:
+      tags: [content]
+      operationId: contentOriginPreview
+      security: []
+      description: |
+        Content origin only. Serves preview bytes with `Content-Security-Policy: sandbox; default-src 'none'; img-src data:;
+        style-src 'unsafe-inline'; font-src data:; form-action 'none'; frame-ancestors <app-origin>`, plus `nosniff` and
+        `Referrer-Policy: no-referrer`. Never reads cookies. Re-authorises on every fetch.
+      responses:
+        "200": { description: Preview bytes (text/html, image/svg+xml, image/png, image/jpeg) }
+        "404": { description: Unknown, expired or unauthorised token }
+
+  # ---------------------------------------------------------------- sessions & runs
+  /api/v1/workbenches/{workbenchId}/sessions:
+    parameters: [ { $ref: "#/components/parameters/WorkbenchId" } ]
+    get:
+      tags: [sessions]
+      operationId: listMySessions
+      responses:
+        "200": { description: The caller's sessions in this workbench (PR-3.2), content: { application/json: { schema: { type: array, items: { $ref: "#/components/schemas/Session" } } } } }
+  /api/v1/sessions:
+    post:
+      tags: [sessions]
+      operationId: createSession
+      description: "[C] route. Editor or owner."
+      requestBody:
+        required: true
+        content: { application/json: { schema: { type: object, required: [workbench_id], properties: { workbench_id: { $ref: "#/components/schemas/Uuid" }, title: { type: string, maxLength: 200 } } } } }
+      responses:
+        "201": { description: Created, content: { application/json: { schema: { $ref: "#/components/schemas/Session" } } } }
+        "403": { $ref: "#/components/responses/Error" }
+  /api/v1/sessions/{sessionId}:
+    parameters: [ { $ref: "#/components/parameters/SessionId" } ]
+    get:
+      tags: [sessions]
+      operationId: getSession
+      description: "[C] route. Includes the active run (if any) and context usage."
+      responses:
+        "200": { description: Session, content: { application/json: { schema: { $ref: "#/components/schemas/Session" } } } }
+        "404": { $ref: "#/components/responses/Error" }
+  /api/v1/sessions/{sessionId}/transcript:
+    parameters: [ { $ref: "#/components/parameters/SessionId" }, { $ref: "#/components/parameters/Cursor" }, { $ref: "#/components/parameters/Limit" } ]
+    get:
+      tags: [sessions]
+      operationId: getTranscript
+      description: Persisted transcript entries (ADR-013), including tool calls, tool results and interruption entries.
+      responses:
+        "200": { description: Entries, content: { application/json: { schema: { $ref: "#/components/schemas/TranscriptPage" } } } }
+  /api/v1/sessions/{sessionId}/messages:
+    parameters: [ { $ref: "#/components/parameters/SessionId" } ]
+    post:
+      tags: [sessions]
+      operationId: sendMessage
+      description: "[C] route. Starts an agent run. Rejected if a run is already active (`run_active`) or the admission check fails (`context_exceeded`)."
+      parameters: [ { $ref: "#/components/parameters/IdempotencyKey" } ]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [text]
+              additionalProperties: false
+              properties:
+                text: { type: string, minLength: 1, maxLength: 100000 }
+                file_refs: { type: array, maxItems: 20, items: { type: object, required: [version_id], properties: { version_id: { $ref: "#/components/schemas/Uuid" } } } }
+      responses:
+        "202": { description: Run created, content: { application/json: { schema: { $ref: "#/components/schemas/AgentRun" } } } }
+        "403": { $ref: "#/components/responses/Error" }
+        "409": { description: "`run_active` or `context_exceeded`", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+        "422": { description: "`config_invalid`", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+  /api/v1/agent-runs/{runId}:
+    parameters: [ { $ref: "#/components/parameters/RunId" } ]
+    get:
+      tags: [agent-runs]
+      operationId: getAgentRun
+      description: Persisted run state. Used after `cursor_expired`.
+      responses:
+        "200": { description: Run, content: { application/json: { schema: { $ref: "#/components/schemas/AgentRunDetail" } } } }
+        "404": { $ref: "#/components/responses/Error" }
+  /api/v1/agent-runs/{runId}/events:
+    parameters: [ { $ref: "#/components/parameters/RunId" }, { name: Last-Event-ID, in: header, schema: { type: string } } ]
+    get:
+      tags: [agent-runs, events]
+      operationId: streamAgentRunEvents
+      description: |
+        [C] route. SSE. Each event's `id` is an event cursor. On an expired or unknown cursor, the first event is
+        `cursor_expired`. Closing the connection never cancels the run (ADR-008).
+      responses:
+        "200":
+          description: Event stream; each `data:` line is a RunEvent.
+          content: { text/event-stream: { schema: { $ref: "#/components/schemas/RunEvent" } } }
+  /api/v1/agent-runs/{runId}/cancel:
+    parameters: [ { $ref: "#/components/parameters/RunId" } ]
+    post:
+      tags: [agent-runs]
+      operationId: cancelAgentRun
+      description: "[C] route. Idempotent. Propagates to running `run_python` jobs (ADR-022). Doesn't cancel submitted simulations."
+      responses:
+        "202": { description: Cancellation requested, content: { application/json: { schema: { $ref: "#/components/schemas/AgentRun" } } } }
+        "409": { description: "`run_terminal`", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+
+  # ---------------------------------------------------------------- jobs
+  /api/v1/workbenches/{workbenchId}/jobs:
+    parameters: [ { $ref: "#/components/parameters/WorkbenchId" }, { name: type, in: query, schema: { $ref: "#/components/schemas/JobType" } }, { $ref: "#/components/parameters/Cursor" } ]
+    get:
+      tags: [jobs]
+      operationId: listJobs
+      responses:
+        "200": { description: Jobs, content: { application/json: { schema: { type: array, items: { $ref: "#/components/schemas/Job" } } } } }
+  /api/v1/jobs/{jobId}:
+    parameters: [ { name: jobId, in: path, required: true, schema: { $ref: "#/components/schemas/Uuid" } } ]
+    get:
+      tags: [jobs]
+      operationId: getJob
+      responses:
+        "200": { description: Job, content: { application/json: { schema: { $ref: "#/components/schemas/Job" } } } }
+  /api/v1/jobs/{jobId}/cancel:
+    parameters: [ { name: jobId, in: path, required: true, schema: { $ref: "#/components/schemas/Uuid" } } ]
+    post:
+      tags: [jobs]
+      operationId: cancelJob
+      responses:
+        "202": { description: Requested, content: { application/json: { schema: { $ref: "#/components/schemas/Job" } } } }
+        "409": { description: "`run_terminal` or `not_cancellable`", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+
+  # ---------------------------------------------------------------- simulations [C]
+  /api/v1/simulations:
+    post:
+      tags: [simulations]
+      operationId: submitSimulation
+      description: "[C] route. Inputs are immutable version IDs (PR-7.2)."
+      parameters: [ { $ref: "#/components/parameters/IdempotencyKey" } ]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [workbench_id, inputs, parameters]
+              properties:
+                workbench_id: { $ref: "#/components/schemas/Uuid" }
+                inputs: { type: array, minItems: 1, items: { type: object, required: [version_id, name], properties: { version_id: { $ref: "#/components/schemas/Uuid" }, name: { type: string } } } }
+                parameters: { type: object }
+                output_folder: { $ref: "#/components/schemas/Path" }
+      responses:
+        "202": { description: Queued, content: { application/json: { schema: { $ref: "#/components/schemas/Simulation" } } } }
+  /api/v1/simulations/{simulationId}:
+    parameters: [ { $ref: "#/components/parameters/SimulationId" } ]
+    get:
+      tags: [simulations]
+      operationId: getSimulation
+      responses:
+        "200": { description: Simulation, content: { application/json: { schema: { $ref: "#/components/schemas/Simulation" } } } }
+  /api/v1/simulations/{simulationId}/results:
+    parameters: [ { $ref: "#/components/parameters/SimulationId" } ]
+    get:
+      tags: [simulations]
+      operationId: getSimulationResults
+      responses:
+        "200": { description: Output file versions, content: { application/json: { schema: { type: object, properties: { simulation_id: { $ref: "#/components/schemas/Uuid" }, simulator_version: { type: string }, outputs: { type: array, items: { $ref: "#/components/schemas/FileVersion" } } } } } } }
+        "409": { $ref: "#/components/responses/Error" }
+  /api/v1/simulations/{simulationId}/cancel:
+    parameters: [ { $ref: "#/components/parameters/SimulationId" } ]
+    post:
+      tags: [simulations]
+      operationId: cancelSimulation
+      responses:
+        "202": { description: Requested, content: { application/json: { schema: { $ref: "#/components/schemas/Simulation" } } } }
+        "409": { $ref: "#/components/responses/Error" }
+
+  # ---------------------------------------------------------------- python executions (ADR-015)
+  /api/v1/python-executions/{executionId}:
+    parameters: [ { name: executionId, in: path, required: true, schema: { $ref: "#/components/schemas/Uuid" } } ]
+    get:
+      tags: [python-executions]
+      operationId: getPythonExecution
+      description: Execution record, including `code_text` for authorised readers (owner decision, 2026-11-13).
+      responses:
+        "200": { description: Execution, content: { application/json: { schema: { $ref: "#/components/schemas/PythonExecution" } } } }
+        "404": { $ref: "#/components/responses/Error" }
+
+  # ---------------------------------------------------------------- lineage [C] (ADR-020)
+  /api/v1/lineage/files/{versionId}:
+    parameters: [ { name: versionId, in: path, required: true, schema: { $ref: "#/components/schemas/Uuid" } }, { $ref: "#/components/parameters/Depth" } ]
+    get:
+      tags: [lineage]
+      operationId: getFileVersionLineage
+      responses:
+        "200": { description: Lineage graph, content: { application/json: { schema: { $ref: "#/components/schemas/LineageGraph" } } } }
+        "404": { $ref: "#/components/responses/Error" }
+  /api/v1/lineage/simulations/{runId}:
+    parameters: [ { $ref: "#/components/parameters/RunId" }, { $ref: "#/components/parameters/Depth" } ]
+    get:
+      tags: [lineage]
+      operationId: getSimulationLineage
+      responses:
+        "200": { description: Lineage graph, content: { application/json: { schema: { $ref: "#/components/schemas/LineageGraph" } } } }
+  /api/v1/lineage/agent-runs/{runId}:
+    parameters: [ { $ref: "#/components/parameters/RunId" }, { $ref: "#/components/parameters/Depth" } ]
+    get:
+      tags: [lineage]
+      operationId: getAgentRunLineage
+      responses:
+        "200": { description: Lineage graph, content: { application/json: { schema: { $ref: "#/components/schemas/LineageGraph" } } } }
+  /api/v1/lineage/python-executions/{executionId}:
+    parameters: [ { name: executionId, in: path, required: true, schema: { $ref: "#/components/schemas/Uuid" } }, { $ref: "#/components/parameters/Depth" } ]
+    get:
+      tags: [lineage]
+      operationId: getPythonExecutionLineage
+      responses:
+        "200": { description: Lineage graph, content: { application/json: { schema: { $ref: "#/components/schemas/LineageGraph" } } } }
+
+  # ---------------------------------------------------------------- workbench events
+  /api/v1/workbenches/{workbenchId}/events:
+    parameters: [ { $ref: "#/components/parameters/WorkbenchId" }, { name: Last-Event-ID, in: header, schema: { type: string } } ]
+    get:
+      tags: [events]
+      operationId: streamWorkbenchEvents
+      description: SSE for automatic explorer updates (PR-5.7). Events never carry content.
+      responses:
+        "200":
+          description: Event stream
+          content: { text/event-stream: { schema: { $ref: "#/components/schemas/WorkbenchEvent" } } }
+
+components:
+  securitySchemes:
+    session:
+      type: apiKey
+      in: cookie
+      name: arp_session
+      description: HttpOnly session cookie issued after SSO (production) or dev login (local/CI only).
+
+  parameters:
+    WorkbenchId: { name: workbenchId, in: path, required: true, schema: { $ref: "#/components/schemas/Uuid" } }
+    FileId: { name: fileId, in: path, required: true, schema: { $ref: "#/components/schemas/Uuid" } }
+    VersionId: { name: versionId, in: path, required: true, schema: { $ref: "#/components/schemas/Uuid" } }
+    SessionId: { name: sessionId, in: path, required: true, schema: { $ref: "#/components/schemas/Uuid" } }
+    RunId: { name: runId, in: path, required: true, schema: { $ref: "#/components/schemas/Uuid" } }
+    SimulationId: { name: simulationId, in: path, required: true, schema: { $ref: "#/components/schemas/Uuid" } }
+    Cursor: { name: cursor, in: query, schema: { type: string } }
+    Limit: { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 200, default: 50 } }
+    Depth: { name: depth, in: query, schema: { type: integer, minimum: 1, maximum: 10, default: 3 } }
+    IdempotencyKey: { name: Idempotency-Key, in: header, required: false, schema: { type: string, minLength: 8, maxLength: 128 } }
+
+  responses:
+    Error:
+      description: Structured error
+      content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+    FileBytes:
+      description: File bytes, served as an attachment.
+      headers:
+        Content-Disposition: { required: true, schema: { type: string, pattern: "^attachment" } }
+        X-Content-Type-Options: { required: true, schema: { type: string, const: nosniff } }
+        Content-Security-Policy: { required: true, schema: { type: string, const: "sandbox; default-src 'none'" } }
+        Cache-Control: { required: true, schema: { type: string, const: "private, no-store" } }
+        Digest-SHA256: { schema: { type: string } }
+      content:
+        application/octet-stream: { schema: { type: string, format: binary } }
+        "*/*": { schema: { type: string, format: binary } }
+
+  schemas:
+    Uuid: { type: string, format: uuid }
+    DisplayName: { type: string, minLength: 1, maxLength: 120 }
+    Name: { type: string, minLength: 1, maxLength: 255, pattern: "^[^/\\\\\\x00]+$" }
+    Path: { type: string, minLength: 1, maxLength: 4096, pattern: "^/" }
+    Role: { type: string, enum: [owner, editor, viewer] }
+    JobType: { type: string, enum: [agent_run, simulation, python_execution, storage_pack, storage_gc] }
+    JobStatus: { type: string, enum: [queued, running, succeeded, failed, cancelled] }
+
+    Error:
+      type: object
+      required: [code, message, request_id]
+      properties:
+        code:
+          type: string
+          enum: [unauthenticated, forbidden, not_found, validation_failed, conflict, version_conflict, run_active, run_terminal,
+                 not_cancellable, context_exceeded, config_invalid, idempotency_key_reused, staging_capacity_exceeded,
+                 access_revoked, unsupported_media_type, payload_too_large, last_owner, simulator_unavailable, internal]
+        message: { type: string }
+        request_id: { type: string }
+        retryable: { type: boolean }
+        details: { type: object }
+
+    User:
+      type: object
+      properties: { id: { $ref: "#/components/schemas/Uuid" }, display_name: { type: string }, is_platform_admin: { type: boolean } }
+    Workbench:
+      type: object
+      required: [id, name, my_role]
+      properties:
+        id: { $ref: "#/components/schemas/Uuid" }
+        name: { type: string }
+        my_role: { $ref: "#/components/schemas/Role" }
+        current_agent_config_version_id: { oneOf: [ { $ref: "#/components/schemas/Uuid" }, { type: "null" } ] }
+        settings: { type: object }
+        created_at: { type: string, format: date-time }
+    WorkbenchPage:
+      type: object
+      properties: { items: { type: array, items: { $ref: "#/components/schemas/Workbench" } }, next_cursor: { type: [string, "null"] } }
+    Member:
+      type: object
+      properties: { user_id: { $ref: "#/components/schemas/Uuid" }, display_name: { type: string }, role: { $ref: "#/components/schemas/Role" } }
+    ResourceGrant:
+      type: object
+      properties:
+        id: { $ref: "#/components/schemas/Uuid" }
+        owner_workbench_id: { $ref: "#/components/schemas/Uuid" }
+        resource_type: { type: string, enum: [file, folder] }
+        resource_id: { $ref: "#/components/schemas/Uuid" }
+        grantee_type: { type: string, enum: [user, workbench] }
+        grantee_id: { $ref: "#/components/schemas/Uuid" }
+        permission: { type: string, const: read }
+        created_at: { type: string, format: date-time }
+        revoked_at: { type: [string, "null"], format: date-time }
+
+    CatalogModel:
+      type: object
+      description: secret_ref is never returned.
+      properties:
+        id: { $ref: "#/components/schemas/Uuid" }
+        provider_id: { type: string }
+        model_id: { type: string }
+        revision: { type: integer }
+        status: { type: string, enum: [approved, deprecated, revoked] }
+        context_window: { type: integer }
+        max_tokens: { type: integer }
+    ToolDefinition:
+      type: object
+      properties:
+        tool_id: { type: string }
+        version: { type: string }
+        description: { type: string }
+        input_schema: { type: object }
+        output_schema: { type: object }
+        required_permission: { type: string }
+        status: { type: string, enum: [approved, withdrawn] }
+    Skill:
+      type: object
+      properties:
+        skill_id: { type: string }
+        version: { type: string }
+        name: { type: string }
+        description: { type: string }
+        allowed_tools: { type: array, items: { type: string } }
+        content_sha256: { type: string }
+        rendered_bytes: { type: integer }
+        status: { type: string, enum: [approved, withdrawn] }
+    AgentConfigSnapshotInput:
+      type: object
+      additionalProperties: false
+      required: [model, parameters, tools, skills]
+      properties:
+        model: { type: object, required: [catalog_entry_id], properties: { catalog_entry_id: { $ref: "#/components/schemas/Uuid" } } }
+        parameters:
+          type: object
+          properties:
+            thinking_level: { type: string, enum: [off, minimal, low, medium, high, xhigh, max] }
+            max_output_tokens: { type: integer, minimum: 1 }
+            workbench_prompt: { type: string, maxLength: 16384 }
+        tools: { type: array, items: { type: object, required: [tool_id, version], properties: { tool_id: { type: string }, version: { type: string } } } }
+        skills: { type: array, items: { type: object, required: [skill_id, version], properties: { skill_id: { type: string }, version: { type: string } } } }
+        limits: { type: object, properties: { python: { type: object, properties: { job_timeout_s: { type: integer, minimum: 1 } } } } }
+    AgentConfigVersion:
+      type: object
+      properties:
+        id: { $ref: "#/components/schemas/Uuid" }
+        workbench_id: { $ref: "#/components/schemas/Uuid" }
+        version: { type: integer }
+        snapshot: { type: object, description: "Normative shape: data-model.md §3 (schema agent-config-snapshot/1)" }
+        snapshot_sha256: { type: string }
+        created_by: { $ref: "#/components/schemas/Uuid" }
+        created_at: { type: string, format: date-time }
+
+    Folder:
+      type: object
+      properties: { id: { $ref: "#/components/schemas/Uuid" }, workbench_id: { $ref: "#/components/schemas/Uuid" }, parent_id: { type: [string, "null"] }, name: { type: string }, path: { type: string } }
+    File:
+      type: object
+      properties:
+        id: { $ref: "#/components/schemas/Uuid" }
+        workbench_id: { $ref: "#/components/schemas/Uuid" }
+        folder_id: { $ref: "#/components/schemas/Uuid" }
+        name: { type: string }
+        path: { type: string }
+        latest_version: { type: integer }
+        media_type: { type: string }
+        shared: { type: boolean, description: "True when reachable only through a grant (read-only)" }
+        deleted: { type: boolean }
+    FileVersion:
+      type: object
+      description: Storage state and keys are never exposed (AC-08).
+      properties:
+        id: { $ref: "#/components/schemas/Uuid" }
+        file_id: { $ref: "#/components/schemas/Uuid" }
+        version: { type: integer }
+        size: { type: integer }
+        media_type: { type: string }
+        sha256: { type: string }
+        created_at: { type: string, format: date-time }
+        provenance:
+          type: object
+          properties:
+            kind: { type: string, enum: [user, agent_run, simulation_run, sandbox_execution, restore, copy] }
+            ref: { type: [string, "null"] }
+            user_id: { $ref: "#/components/schemas/Uuid" }
+    FolderListing:
+      type: object
+      properties:
+        folders: { type: array, items: { $ref: "#/components/schemas/Folder" } }
+        files: { type: array, items: { $ref: "#/components/schemas/File" } }
+        next_cursor: { type: [string, "null"] }
+    ContentUrl:
+      type: object
+      required: [url, expires_at]
+      properties: { url: { type: string, format: uri }, expires_at: { type: string, format: date-time } }
+
+    Session:
+      type: object
+      properties:
+        id: { $ref: "#/components/schemas/Uuid" }
+        workbench_id: { $ref: "#/components/schemas/Uuid" }
+        title: { type: string }
+        active_run_id: { type: [string, "null"] }
+        context: { type: object, properties: { last_input_tokens: { type: integer }, context_window: { type: integer } } }
+        created_at: { type: string, format: date-time }
+    TranscriptEntry:
+      type: object
+      properties:
+        seq: { type: integer }
+        run_id: { $ref: "#/components/schemas/Uuid" }
+        turn_index: { type: integer }
+        entry_kind: { type: string, enum: [user, assistant, tool_result, platform_interruption] }
+        status: { type: string, enum: [provisional, committed, repaired] }
+        message: { type: object, description: "A pi-agent-core AgentMessage (pinned version, ADR-012)" }
+    TranscriptPage:
+      type: object
+      properties: { items: { type: array, items: { $ref: "#/components/schemas/TranscriptEntry" } }, next_cursor: { type: [string, "null"] } }
+    AgentRun:
+      type: object
+      properties:
+        id: { $ref: "#/components/schemas/Uuid" }
+        session_id: { $ref: "#/components/schemas/Uuid" }
+        status: { $ref: "#/components/schemas/JobStatus" }
+        failure_code: { type: [string, "null"], enum: [null, worker_lost, context_exceeded, config_invalid, identity_mismatch, provider_error, internal] }
+        agent_config_version_id: { $ref: "#/components/schemas/Uuid" }
+        cancel_requested: { type: boolean }
+        created_at: { type: string, format: date-time }
+        ended_at: { type: [string, "null"], format: date-time }
+    AgentRunDetail:
+      allOf:
+        - { $ref: "#/components/schemas/AgentRun" }
+        - type: object
+          properties:
+            usage: { type: object }
+            last_event_cursor: { type: [string, "null"] }
+            tool_executions:
+              type: array
+              items:
+                type: object
+                properties:
+                  id: { $ref: "#/components/schemas/Uuid" }
+                  tool_call_id: { type: string }
+                  tool_id: { type: string }
+                  tool_version: { type: string }
+                  status: { type: string, enum: [started, succeeded, failed, blocked, cancelled, interrupted] }
+                  error_code: { type: [string, "null"] }
+    RunEvent:
+      type: object
+      required: [type, run_id]
+      properties:
+        run_id: { $ref: "#/components/schemas/Uuid" }
+        type:
+          type: string
+          enum: [run_started, text_delta, tool_call_started, tool_call_finished, file_version_created, simulation_linked,
+                 python_execution_linked, run_finished, run_failed, run_cancelled, cursor_expired]
+        data: { type: object, description: "Type-specific; run_failed carries { code } (for example context_exceeded, worker_lost)" }
+    WorkbenchEvent:
+      type: object
+      properties:
+        type: { type: string, enum: [file_version_created, file_moved, file_deleted, job_status_changed, grant_changed, cursor_expired] }
+        workbench_id: { $ref: "#/components/schemas/Uuid" }
+        data: { type: object }
+
+    Job:
+      type: object
+      properties:
+        id: { $ref: "#/components/schemas/Uuid" }
+        workbench_id: { $ref: "#/components/schemas/Uuid" }
+        type: { $ref: "#/components/schemas/JobType" }
+        status: { $ref: "#/components/schemas/JobStatus" }
+        progress: { type: [number, "null"] }
+        failure_code: { type: [string, "null"] }
+        agent_run_id: { type: [string, "null"] }
+        created_at: { type: string, format: date-time }
+        ended_at: { type: [string, "null"], format: date-time }
+    Simulation:
+      type: object
+      properties:
+        id: { $ref: "#/components/schemas/Uuid" }
+        job_id: { $ref: "#/components/schemas/Uuid" }
+        status: { $ref: "#/components/schemas/JobStatus" }
+        progress: { type: [number, "null"] }
+        simulator_version: { type: [string, "null"] }
+        parameters: { type: object }
+        inputs: { type: array, items: { type: object, properties: { name: { type: string }, version_id: { $ref: "#/components/schemas/Uuid" }, sha256: { type: string } } } }
+        error: { type: [object, "null"] }
+    PythonExecution:
+      type: object
+      properties:
+        id: { $ref: "#/components/schemas/Uuid" }
+        job_id: { $ref: "#/components/schemas/Uuid" }
+        status: { $ref: "#/components/schemas/JobStatus" }
+        failure_code: { type: [string, "null"] }
+        exit_code: { type: [integer, "null"] }
+        code_text: { type: string }
+        code_sha256: { type: string }
+        environment: { type: object, properties: { image_digest: { type: string }, python_version: { type: string }, package_manifest_sha256: { type: string } } }
+        limits: { type: object }
+        inputs: { type: array, items: { type: object, properties: { mount_name: { type: string }, version_id: { $ref: "#/components/schemas/Uuid" }, sha256: { type: string } } } }
+        outputs: { type: array, items: { $ref: "#/components/schemas/FileVersion" } }
+        log_version_id: { type: [string, "null"] }
+        rejected_outputs: { type: array, items: { type: object } }
+
+    LineageGraph:
+      type: object
+      required: [root, nodes, edges]
+      properties:
+        root: { type: string }
+        nodes: { type: array, items: { $ref: "#/components/schemas/LineageNode" } }
+        edges:
+          type: array
+          items:
+            type: object
+            required: [source, relation, target]
+            properties:
+              source: { type: string }
+              relation: { type: string, enum: [used, generated_by, derived_from, copied_from, restored_from, invoked, executed_in, configured_by] }
+              target: { type: string }
+    LineageNode:
+      oneOf:
+        - $ref: "#/components/schemas/LineageNodeVisible"
+        - $ref: "#/components/schemas/LineageNodeRedacted"
+    LineageNodeVisible:
+      type: object
+      required: [node, key, entity_type, id]
+      properties:
+        node: { const: visible }
+        key: { type: string }
+        entity_type: { type: string, enum: [file_version, agent_run, tool_execution, simulation_run, sandbox_execution, agent_config_version] }
+        id: { $ref: "#/components/schemas/Uuid" }
+        attributes: { type: object, description: "For example name, path, version, sha256, simulator_version, code_sha256, image_digest, deleted" }
+    LineageNodeRedacted:
+      type: object
+      additionalProperties: false
+      required: [node, key, entity_type]
+      description: ADR-020. No ID, name, path, content, checksum, timestamp or owner. Not expanded further.
+      properties:
+        node: { const: redacted }
+        key: { type: string, pattern: "^rdx_[a-z2-7]{26}$" }
+        entity_type: { type: string }

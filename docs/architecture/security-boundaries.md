@@ -1,0 +1,267 @@
+# Security Boundaries
+
+| | |
+|---|---|
+| **Spec** | [v0.4](../specs/ai-research-platform-spec.md) |
+| **Status** | Phase 0 deliverable, draft for owner sign-off |
+| **Date** | 2026-11-13 |
+| **Resolves** | Review findings R-14, R-15, R-16, R-17, R-18 (see [review resolution](./review-resolution.md)) |
+| **Related ADRs** | ADR-007, ADR-009, ADR-010, ADR-016, ADR-017, ADR-018, ADR-020 |
+
+This document states the trust model, the boundaries that enforce it, and the one risk that has been knowingly accepted (**RA-01**). If anything in another document contradicts it, this document takes precedence until the conflict is resolved by ADR.
+
+---
+
+## 1. Trust model
+
+| Principal / input | Trust | Why |
+|---|---|---|
+| Authenticated user | Trusted to act **only within their roles and grants** | AP-03, ADR-007 |
+| **LLM output** (assistant text, tool-call names and arguments) | **Untrusted input** | Prompt injection through file content is expected, not hypothetical: the agent reads arbitrary CSV, Markdown and HTML files |
+| File content (uploads, agent writes, Python outputs, simulator outputs) | **Untrusted** | Any file may be adversarial |
+| Python code passed to `run_python` | **Untrusted** | It's written by the LLM and may be shaped by injected content |
+| Simulator Service responses | Semi-trusted | It's an authenticated internal service, but responses are still schema-validated and size-limited |
+| Platform services (API, agent-worker, job-worker) | Trusted | They hold credentials, so they must never execute untrusted code |
+| Sandbox Manager | Trusted to control the container runtime; holds **no** application credentials | ADR-016, RA-01 |
+
+## 2. Invariants
+
+These are non-negotiable. A change that would break one needs a superseding ADR and a security review.
+
+**I-1. The tool surface is the agent's security boundary.**
+- The agent can only affect the world through platform-registered tools ([agent-tools.md](../api/agent-tools.md)).
+- No tool may expose the worker's filesystem, shell, process environment, network, credentials, or the internal APIs of any platform service.
+- Pi's built-in coding tools are never loaded. Only `pi-agent-core` is used ([pi-integration.md](./pi-integration.md)), and it has none.
+- A regression test asserts that the registered tool set equals the approved allowlist, which in the MVP is exactly 8 tools.
+
+**I-2. Every tool call is authorised twice, independently of the LLM.**
+1. Pi's `beforeToolCall` hook (verified in `pi-agent-core` 1.5.2: `{ block: true }` prevents execution) calls the central authorisation module. It checks:
+   - the run's config snapshot enables the tool at that version,
+   - the acting user's role allows the action,
+   - cancellation hasn't been requested.
+2. The tool implementation then authorises every resource it touches through the same module, and validates input against its own schema.
+
+**I-3. The agent acts on behalf of a user.**
+- The user identity in the agent-run job payload is checked against `chat_sessions.user_id` and the run record when the run starts. A mismatch fails the run with `identity_mismatch`.
+- The agent has no standing identity or permissions of its own.
+
+**I-4. Untrusted code runs only in the CPU sandbox.**
+- Platform processes never `eval`, `exec` or import code from files, LLM output, skills or tool arguments.
+- The only place untrusted code runs is a sandbox container created by the Sandbox Manager.
+
+**I-5. Active content never executes with application privileges.**
+- HTML, SVG and any other content a browser could render actively are rendered only from the **content origin**, with scripts disabled.
+- The API origin always serves file bytes as downloads (§5).
+
+**I-6. Authorisation is never cached across requests.**
+- Every access is re-authorised: API calls, tool calls, content-origin fetches, download redemption and job start.
+- This is what makes revocation take effect at the next access check (ADR-009).
+
+**I-7. No secret ever reaches a browser, the LLM, a sandbox or a simulator.**
+- Provider keys are resolved per request through Pi's `getApiKey(provider)`, from the secret store.
+- They're never placed in the system prompt, tool results or job payloads.
+
+**I-8. Internal transports aren't reachable by end users or by the sandbox.**
+- PostgreSQL, Redis, object storage, the Sandbox Manager control API and the Simulator Service sit only on internal networks.
+- Redis stream keys and job IDs are never accepted from clients as authority for anything.
+
+---
+
+## 3. Network and process boundaries
+
+Each process holds only the credentials it needs, and each network carries only the traffic listed.
+
+| Process | Networks (Compose) | Holds credentials for | Must **not** hold |
+|---|---|---|---|
+| web | `edge` | — | anything |
+| api (app and content-origin listeners) | `edge`, `app` | PostgreSQL, Redis, object storage, lineage redaction key, session signing key | LLM keys, Sandbox Manager token, Simulator token |
+| agent-worker | `app` | PostgreSQL, Redis, LLM provider keys (via secret store) | object-storage write keys beyond the storage adapter's needs, Sandbox Manager token, runtime socket |
+| job-worker | `app`, `sim`, `sandbox-control` | PostgreSQL, Redis, object storage, Simulator Service token, Sandbox Manager token | LLM keys, runtime socket |
+| **sandbox-manager** | `sandbox-control` **only** | **Verifier** for the job-worker token, and the container runtime socket (RA-01) | **DB, S3, Redis, LLM or any application credential** |
+| sandbox container | **none** (`network_mode: none`) | nothing | everything |
+| mock-simulator (later: Simulator Service) | `sim` | Verifier for the job-worker token | platform credentials |
+| postgres, redis, object storage | `app` | — | — |
+
+**Compose network rules:**
+- `sandbox-control`, `sim` and `app` are declared `internal: true`, so they have no external connectivity.
+- Only `edge` publishes host ports.
+- The Phase 6 Kubernetes NetworkPolicies must implement the same matrix.
+
+## 4. CPU sandbox boundary (ADR-016)
+
+### 4.1 Sandbox container requirements
+
+| Control | Requirement |
+|---|---|
+| Placement | **CPU pool only.** In Compose, this is the single host with an optional `SANDBOX_CPUSET` reservation. In Phase 6, it's a dedicated CPU node pool with taints. Never on the GPU pool. |
+| Network | **None.** No ingress or egress (`network_mode: none`). No DNS. No allowlist mechanism exists in the MVP. |
+| Filesystem | Read-only root filesystem.<br>`/input` is read-only and holds the staged input versions plus the code file.<br>`/output` is writable with an enforced size quota.<br>`/work` and `/tmp` are size-limited tmpfs.<br>No other mounts. |
+| Identity | Non-root UID/GID (65534). `no-new-privileges`. All Linux capabilities dropped. Default seccomp profile. Not privileged. No device mounts. |
+| Resources | CPU quota, memory limit with swap equal to memory (no swap), PID limit, open-file limit, and a wall-clock timeout enforced by the Sandbox Manager (kill on expiry). |
+| Environment | A fixed, platform-defined set of variables only (`HOME=/work`, `MPLBACKEND=Agg`, `PYTHONDONTWRITEBYTECODE=1`). No secrets, no tokens, no service addresses. |
+| Image | Referenced **by digest**, built and pre-pulled by the platform. No registry pulls at execution time. No package installation at runtime, and with no network none is possible. |
+| Runtime socket | **Never** mounted into sandbox containers. |
+| Lifetime | Ephemeral: one container per execution. It's destroyed after collection, on cancellation or on timeout. A janitor reaps labelled leftovers at Sandbox Manager start and periodically. |
+
+Default limit values are in [agent-tools.md](../api/agent-tools.md) (`run_python`).
+
+### 4.2 Trusted staging and collection (no sandbox network)
+
+Files move in and out of the sandbox through **filesystem mounts controlled by the Sandbox Manager**, never through a network the sandbox can reach.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant AW as agent-worker (run_python tool)
+    participant JW as job-worker (trusted, DB/S3 creds)
+    participant SM as sandbox-manager (runtime socket, no app creds)
+    participant SB as sandbox container (network: none)
+    AW->>JW: enqueue python_execution job (pinned input version IDs, code)
+    JW->>JW: re-authorise inputs (ADR-009), read bytes via storage adapter, verify SHA-256
+    JW->>SM: POST /v1/executions (bundle: manifest, code, inputs), over sandbox-control, with bearer token
+    SM->>SM: write inputs to per-execution staging dir (inputs/, outputs/)
+    SM->>SB: create container: /input ro mount, /output quota mount, network none, limits
+    SB->>SB: python /input/.platform/main.py (writes only to /output, /work, /tmp)
+    SB-->>SM: exit (or killed: timeout, OOM, cancel)
+    SM->>SM: structural validation of /output (§4.3)
+    JW->>SM: GET /v1/executions/{id}/outputs
+    SM-->>JW: tar of accepted outputs, manifest (path, size, sha256), rejected list, stdout/stderr
+    JW->>JW: content validation (§4.3), commit outputs, log and lineage in one transaction
+    JW->>SM: DELETE /v1/executions/{id}
+    SM->>SB: remove container, wipe staging dir
+    JW-->>AW: job terminal state (DB, plus Redis notification)
+```
+
+**Compose mechanism.** The Sandbox Manager mounts a dedicated named volume, `sandbox-staging`. For each execution it creates `/<execution-id>/input` and `/<execution-id>/output`, then mounts those sub-paths into the sandbox container: input read-only, output with a quota.
+
+**[Assumption, spike S-3]** The candidate mechanism is Docker Engine volume sub-path mounts (Engine ≥ 26). How the output quota is enforced (filesystem project quota, or a size-limited per-execution mount) is chosen in the Phase 5 spike. AC-13 then proves the outcome: filling the output fails the execution with `output_quota_exceeded`, and the host and other executions are unaffected.
+
+**Phase 6 mechanism.** No-network staging on Kubernetes isn't designed yet. It's a Phase 6 ADR, and it must keep the same properties: no sandbox network, inputs read-only, outputs quota-limited, and no credentials inside the sandbox pod.
+
+### 4.3 Output validation (outside the sandbox)
+
+**Structural checks**, done by the Sandbox Manager before anything leaves its host:
+- Only regular files under `/output` are accepted. Symlinks, hard links, devices, FIFOs, sockets and entries escaping `/output` are rejected.
+- Normalised relative paths only, at most 4 levels deep, each name segment matching `[A-Za-z0-9._-]{1,128}`.
+- File count and per-file and total size caps are enforced.
+
+**Content checks**, done by the job-worker before commit:
+- The extension must be on the allowlist: `csv tsv txt md json png jpg jpeg svg html pdf`.
+- PNG, JPEG and PDF must match their magic bytes.
+- Text types must be valid UTF-8.
+- The media type is assigned by the platform, never taken from the sandbox.
+- SVG and HTML are accepted, but they're previewable only through the content origin (§5).
+
+Rejected files aren't committed. They're reported in the tool result as `rejected_outputs` with a reason.
+
+### 4.4 Sandbox Manager control API
+
+The API is internal only, on the `sandbox-control` network:
+
+| Operation | Purpose |
+|---|---|
+| `POST /v1/executions` | Create and start. Idempotent on `execution_id`. |
+| `GET /v1/executions/{id}` | `created \| running \| exited \| killed \| failed_to_start`, exit code, kill reason, timings |
+| `POST /v1/executions/{id}/cancel` | Kill the container |
+| `GET /v1/executions/{id}/outputs` | Validated outputs as a tar, plus a manifest |
+| `DELETE /v1/executions/{id}` | Destroy the container and wipe staging |
+| `GET /healthz` | Liveness |
+
+**Authentication.** A bearer token is issued to the job-worker. The Sandbox Manager stores only its hash.
+
+**State.** The Sandbox Manager keeps no durable state. On restart it reaps every labelled container and wipes staging. The job-worker treats a lost execution as the terminal failure `sandbox_lost`, which isn't retried automatically.
+
+---
+
+## 5. Browser content boundary (ADR-017, resolves R-14)
+
+### 5.1 Origins
+
+| Origin | Serves | Cookies or credentials |
+|---|---|---|
+| **App origin** | The web UI | Session cookie (`HttpOnly`, `Secure` in production, `SameSite=Lax`) |
+| **API origin** | `/api/v1` (may be same-origin with the app through a reverse-proxy path) | The same session |
+| **Content origin** | Preview bytes only, at `GET /p/{token}` | **None.** It authenticates only through the short-lived preview token in the URL, and re-authorises the token's user against the version on every fetch (I-6). |
+
+**Rules for the content origin:**
+- It must differ from the app and API origins in scheme, host or port.
+- In production it must be a **separate registrable domain** [P]. It must not be a subdomain of the app domain, because a subdomain can share cookies and same-site context.
+- In Compose it's a different port on `localhost`. That's acceptable only because content responses are CSP-sandboxed (opaque origin) and the content listener never reads cookies. Browsers don't isolate cookies by port.
+- The content origin is a **second listener of the `api` deployable**, not a new service.
+
+### 5.2 Response headers
+
+| Response | Mandatory headers |
+|---|---|
+| **Any file bytes from the API origin**: version content, `GET /files/{id}/content`, download redemption | `Content-Disposition: attachment; filename*=…`<br>`X-Content-Type-Options: nosniff`<br>`Content-Security-Policy: sandbox; default-src 'none'`<br>`Cache-Control: private, no-store`<br>`Cross-Origin-Resource-Policy: same-origin`<br>**Active types** (`text/html`, `image/svg+xml`, `application/xhtml+xml`, `text/xml`, `application/xml`, any script type) are served as `application/octet-stream`. |
+| **Content origin, HTML and SVG** | `Content-Security-Policy: sandbox; default-src 'none'; img-src data:; style-src 'unsafe-inline'; font-src data:; form-action 'none'; frame-ancestors <app-origin>`<br>`X-Content-Type-Options: nosniff`<br>`Referrer-Policy: no-referrer`<br>`Cache-Control: private, no-store` |
+| **Content origin, PNG and JPEG** | The same CSP and nosniff. `Content-Type` is set only after a magic-byte check; on a mismatch, preview is refused. |
+
+### 5.3 Rendering rules in the web app
+
+| Format | How it's rendered |
+|---|---|
+| HTML, SVG | `<iframe sandbox="" src="<content-origin>/p/{token}">`, with **no** sandbox allowances. Never inlined into the app DOM. |
+| PNG, JPEG | `<img src="<content-origin>/p/{token}">` |
+| PDF | Bytes are fetched through the API and rendered client-side with PDF.js, with document scripting disabled |
+| Markdown | Rendered client-side with **raw HTML disabled** and the output sanitised. Links get `rel="noopener noreferrer"`. Remote images aren't loaded. |
+| CSV, TXT | Rendered as text only |
+
+**App CSP** [P]: `default-src 'self'; img-src 'self' data: blob: <content-origin>; frame-src <content-origin>; object-src 'none'; base-uri 'none'`.
+
+### 5.4 Upload handling
+
+The platform assigns the stored media type from extension and content sniffing. The client's `Content-Type` is never trusted.
+
+---
+
+## 6. Simulator boundary (ADR-018, resolves R-17)
+
+- The Simulator Service accepts requests only with the job-worker's bearer token (`securitySchemes.serviceToken` in [simulator-service.openapi.yaml](../api/simulator-service.openapi.yaml)). In production, mTLS **or** the token, whichever IT approves.
+- Network: the Simulator Service is reachable only from the job-worker (`sim` network in Compose, NetworkPolicy in Phase 6). The Simulator Worker (GPU) is reachable only from the Simulator Service.
+- The Mock Simulator enforces the same authentication, so AC-14 covers it.
+- The simulator holds no platform credentials. Inputs are pushed to it and outputs are pulled from it (AR-12.6).
+- Simulator workloads never run in the CPU sandbox, and sandbox workloads never run on the GPU pool.
+
+## 7. Authentication hardening (resolves R-18)
+
+- **Dev auth kill switch.** The API refuses to start if `AUTH_MODE=dev` and `DEPLOYMENT_ENV` isn't `local` or `ci`.
+- **Download tokens** are bound to (user, file version, purpose `download`). They're single-use, expire within 5 minutes [P], are stored only as a hash, and are logged only by hash.
+- **Preview tokens** are bound to (user, file version, purpose `preview`). They're multi-use within a 5-minute TTL [P], so iframe reloads and images work, and they're re-authorised on every fetch.
+
+---
+
+## 8. Risk acceptance register
+
+### RA-01 — Container runtime socket held by the Sandbox Manager in the MVP development environment
+
+| Field | Value |
+|---|---|
+| **Status** | **Accepted, conditional.** Time-bounded. Applies **only** to the MVP development environment. |
+| **Accepted by** | Product Owner, 2026-11-13 |
+| **Risk owner** | Product Owner (role). **The named individual is to be recorded at Phase 0 sign-off** (open decision D-02 in the spec). |
+| **Scope** | Local Docker Compose developer environments and CI runners that run the MVP Compose stack, **with synthetic data only**. |
+| **Explicitly out of scope** | Any production, staging, pilot or shared environment; any environment holding non-synthetic data; **the production sandbox runtime, which is NOT approved**. |
+| **Risk** | The Sandbox Manager holds the container runtime socket, which is equivalent to root on the host. A compromised Sandbox Manager, or a sandbox escape followed by lateral movement to it, gives control of the host and therefore of every container on it, including those holding DB and S3 credentials. |
+| **Expiry** | The **earliest** of:<br>(a) the start of any Phase 6 deployment work;<br>(b) any use of non-synthetic data in an environment running this configuration;<br>(c) **2027-05-13** [P], a 6-month review date for the owner to confirm (decision D-02).<br>On expiry without closure, sandbox execution must be disabled (`PYTHON_EXECUTION_ENABLED=false`). |
+
+**Mitigation controls.** All of these are mandatory. Each is verified by the AC listed.
+
+| # | Control | Verified by |
+|---|---|---|
+| C1 | The Sandbox Manager runs in a **dedicated container**, separate from the agent-worker and job-worker. | AC-12 (Compose topology check) |
+| C2 | **Only** the Sandbox Manager mounts the runtime socket. | AC-13 (socket-presence check across all containers) |
+| C3 | The Sandbox Manager holds **no** DB, S3, Redis, LLM or application credentials. Its environment contains only its listen address, the token verifier hash, sandbox image digests and limit configuration. | AC-13 (environment inspection) |
+| C4 | Sandbox containers **never** receive the runtime socket, host mounts, host credentials or secrets. | AC-13 (adversarial fixtures) |
+| C5 | Sandbox execution is CPU-only, with **no network ingress or egress**. | AC-13 |
+| C6 | Least privilege (non-root, all capabilities dropped, no-new-privileges, read-only root filesystem, seccomp), filesystem isolation (§4.1), resource limits, and lifecycle cleanup (janitor, wipe on delete). | AC-13, AC-16 |
+| C7 | The sandbox security acceptance suite (AC-13) passes on the **configured Compose runtime** in CI. | AC-13 |
+| C8 | Before any Phase 6 deployment, **IT approves** the production sandbox runtime, and AC-13 plus the sandbox parts of AC-15 and AC-16 are **re-run and pass on that runtime**. | Phase 6 gate |
+
+**Closure criteria.** All must hold:
+1. A production sandbox runtime has been selected and **approved by IT**. Candidates: Kubernetes Jobs in a dedicated namespace with a hardened RuntimeClass (for example gVisor or Kata), and a Sandbox Manager with narrowly scoped RBAC instead of a host socket.
+2. In that design, no platform component holds a host-root-equivalent capability.
+3. The sandbox security acceptance tests pass on the production runtime, with evidence attached.
+4. IT sign-off and the evidence are recorded in this register, and RA-01 is marked **Closed**.
+
+**Review.** The register is reviewed at every phase exit. Any failure of controls C1–C7 suspends the acceptance immediately.

@@ -1,0 +1,136 @@
+# Data Model
+
+| | |
+|---|---|
+| **Spec** | [v0.4](../specs/ai-research-platform-spec.md), AR-9 |
+| **Status** | Phase 0 deliverable, draft for owner sign-off. Columns are normative. Exact SQL types and indexes are finalised in the Phase 2 migration. |
+| **Date** | 2026-11-13 |
+| **Resolves** | R-02, R-05, R-07, R-12, R-13, R-19 |
+| **Related ADRs** | ADR-004, ADR-013, ADR-014, ADR-020, ADR-022 |
+
+PostgreSQL is authoritative for all metadata, lineage, job state, transcripts and staged bytes (AR-2.4). IDs are UUIDv7 [P]: they're stable and their creation order is sortable. All timestamps are `timestamptz`. "WB" means the column references `workbenches.id`.
+
+## 1. Changes to the v0.2 core tables
+
+| v0.2 table | v0.4 status | Authority |
+|---|---|---|
+| `agent_configs`, `tool_configs`, `skill_configs` | **Replaced** by `agent_config_versions` | Owner decision B, ADR-014 (R-19) |
+| `messages` | **Replaced** by a read-model **view** over `session_transcript_entries` | ADR-013 (R-02) |
+| All other v0.2 core tables | Kept, with columns extended below | v0.2 §7.1 [C] |
+
+## 2. Identity, workbenches and grants
+
+| Table | Columns | Constraints |
+|---|---|---|
+| `users` | id, identity_provider_id, display_name, status (`active\|disabled`), is_platform_admin, created_at | UNIQUE(identity_provider_id) |
+| `workbenches` | id, name, created_by, **current_agent_config_version_id** (FK, nullable until the first config is saved), settings JSONB, created_at, updated_at | — |
+| `workbench_members` | workbench_id, user_id, role, added_by, created_at | PK(workbench_id, user_id); CHECK role ∈ (`owner`,`editor`,`viewer`). At least one owner per workbench, enforced in a transaction (PR-1.5 [P]). |
+| `resource_grants` | id, owner_workbench_id (WB), resource_type, resource_id, grantee_type (`user\|workbench`), grantee_id, permission, granted_by, created_at, revoked_at, revoked_by | CHECK resource_type ∈ (`file`,`folder`); CHECK permission = `read`; partial UNIQUE(resource_type, resource_id, grantee_type, grantee_id) WHERE revoked_at IS NULL |
+
+## 3. Catalogue and agent configuration (ADR-014)
+
+| Table | Columns | Constraints |
+|---|---|---|
+| `model_catalog_entries` | id, provider_id, model_id, **pi_model JSONB** (a complete pi-ai `Model`: id, name, api, provider, baseUrl, input, cost, reasoning, contextWindow, maxTokens, plus optional thinkingLevelMap, promptCache, compat; R-07), secret_ref, status (`approved\|deprecated\|revoked`), revision, created_by, created_at | UNIQUE(provider_id, model_id, revision). `pi_model` is validated against pi-ai 1.5.2's `Model` type on insert. |
+| `tool_definitions` | tool_id, version, name, description, input_schema JSONB, output_schema JSONB, required_permission, execution_mode, replay (`never\|safe`), timeout_ms, status (`approved\|withdrawn`) | PK(tool_id, version). Seeded from code on deploy (AR-4.4). |
+| `skills` | skill_id, version, name, description, body_md, text_resources JSONB, allowed_tools text[], content_sha256, rendered_bytes, status (`approved\|withdrawn`), visibility (`all\|listed`), created_by, created_at | PK(skill_id, version). Immutable after insert. |
+| `skill_visibility` | skill_id, workbench_id | Present only for `visibility = listed` |
+| **`agent_config_versions`** | id, workbench_id (WB), version (int), **snapshot JSONB**, snapshot_sha256, created_by, created_at | UNIQUE(workbench_id, version). Immutable: no UPDATE or DELETE grants for the application role. |
+
+**Snapshot shape** (normative; validated on insert by `agent-runtime.validateConfigSnapshot`):
+
+```json
+{
+  "schema": "agent-config-snapshot/1",
+  "model": { "catalog_entry_id": "…", "provider_id": "anthropic", "model_id": "…", "revision": 3 },
+  "parameters": { "thinking_level": "medium", "max_output_tokens": 8192, "workbench_prompt": "…" },
+  "tools": [ { "tool_id": "read_file", "version": "1.0.0" }, { "tool_id": "run_python", "version": "1.0.0" } ],
+  "skills": [ { "skill_id": "underfill-basics", "version": "1.2.0", "content_sha256": "…" } ],
+  "limits": { "python": { "job_timeout_s": 120 } }
+}
+```
+
+**Rules:**
+- An update writes a new version, conditional on the caller's `If-Match` matching the current version, and moves `workbenches.current_agent_config_version_id` in the same transaction.
+- If a catalogue entry, tool or skill in the current snapshot is later withdrawn, **new runs** fail with `config_invalid` until an owner saves a valid snapshot. Historical snapshots stay readable.
+
+## 4. Sessions, transcripts and runs (ADR-013, ADR-022)
+
+| Table | Columns | Constraints |
+|---|---|---|
+| `chat_sessions` | id, workbench_id (WB), user_id, title, created_at, archived_at | — |
+| **`session_transcript_entries`** | id, session_id, **seq** bigint, run_id, turn_index, entry_kind (`user\|assistant\|tool_result\|platform_interruption`), status (`provisional\|committed\|repaired`), **message JSONB** (one pi-agent-core `AgentMessage`), created_at | UNIQUE(session_id, seq). Append-only; the only update allowed is a status transition `provisional → committed\|repaired`. |
+| `messages` (view) | session_id, seq, role, text, run_id, created_at | Projects user entries and committed or repaired assistant text |
+| `agent_runs` | id, session_id, workbench_id (WB), user_id, **agent_config_version_id** (NOT NULL FK), status (`queued\|running\|succeeded\|failed\|cancelled`), failure_code (`worker_lost\|context_exceeded\|config_invalid\|identity_mismatch\|provider_error\|…`), **cancel_requested_at**, lease_until, usage JSONB, last_event_cursor, request_id, created_at, started_at, ended_at | **Partial UNIQUE(session_id) WHERE status IN ('queued','running')**: at most one active run per session (R-05). |
+| `tool_executions` | id, agent_run_id, **tool_call_id**, tool_id, tool_version, turn_index, input JSONB (validated; large fields replaced by references), status (`started\|succeeded\|failed\|blocked\|cancelled\|interrupted`), error_code, result_summary JSONB, job_id (nullable), started_at, ended_at | UNIQUE(agent_run_id, tool_call_id) |
+
+## 5. Files and storage (ADR-003, ADR-004)
+
+| Table | Columns | Constraints |
+|---|---|---|
+| `folders` | id, workbench_id (WB), parent_id, name, is_system, created_at, deleted_at, deleted_by | Partial UNIQUE(workbench_id, parent_id, name) WHERE deleted_at IS NULL |
+| `files` | id, workbench_id (WB), folder_id, name, **latest_version** int, created_at, deleted_at, deleted_by | Partial UNIQUE(folder_id, name) WHERE deleted_at IS NULL |
+| `file_versions` | id, file_id, workbench_id (WB), version, size, media_type, sha256, storage_state (`staged\|packed\|standalone`), created_by_user, created_by_kind (`user\|agent_run\|simulation_run\|sandbox_execution\|restore\|copy`), created_by_ref, idempotency_key, created_at | **UNIQUE(file_id, version)**; UNIQUE(id, workbench_id), the target of composite FKs |
+| `staged_blobs` | file_version_id, workbench_id, bytes BYTEA, size, staged_at | PK(file_version_id); FK(file_version_id, workbench_id) → file_versions(id, workbench_id) |
+| `storage_objects` | id, **workbench_id (NOT NULL for every object; R-13)**, kind (`pack\|standalone`), object_key, size, sha256, compression (`none` in the MVP; R-11), status (`uploading\|verified\|orphaned\|deleted`), created_at | UNIQUE(id, workbench_id) |
+| `pack_entries` | pack_id, file_version_id, workbench_id, offset, length, sha256 | PK(pack_id, file_version_id); FK(pack_id, workbench_id) → storage_objects(id, workbench_id); FK(file_version_id, workbench_id) → file_versions(id, workbench_id). **These make cross-workbench packs impossible** (ADR-004). |
+| `standalone_entries` | file_version_id, object_id, workbench_id | Composite FKs as for `pack_entries` |
+
+**Version allocation (R-12).** A new version is created with `SELECT … FROM files WHERE id = $1 FOR UPDATE`, then `latest_version + 1` is inserted. Two concurrent writers to the same file get N+1 and N+2. `write_file` without a base version never gets a conflict. A UI save with a stale base version gets `version_conflict`.
+
+## 6. Jobs, simulations and Python executions
+
+| Table | Columns | Constraints |
+|---|---|---|
+| `jobs` | id, workbench_id (WB), type (`agent_run\|simulation\|python_execution\|storage_pack\|storage_gc`), status, idempotency_key, payload JSONB, attempt, max_attempts, progress, timeout_at, lease_until, **cancel_requested_at**, failure_code, error JSONB, created_by_user, agent_run_id, tool_execution_id, request_id, created_at, started_at, ended_at | UNIQUE(workbench_id, type, idempotency_key) |
+| `simulation_runs` | id, job_id, workbench_id (WB), tool_execution_id (nullable for direct API runs), initiated_by_user, simulator_version, simulator_run_id, parameters JSONB, status, error JSONB, created_at, started_at, ended_at | — |
+| `simulation_run_inputs` | simulation_run_id, file_version_id, input_name, sha256 | PK(simulation_run_id, input_name) |
+| **`sandbox_executions`** | id, job_id, workbench_id (WB), tool_execution_id, runtime (`python`), **image_digest**, python_version, package_manifest_sha256, **code_text**, **code_sha256**, limits JSONB, status, exit_code, failure_code (`timeout\|oom\|output_quota_exceeded\|cancelled\|sandbox_lost\|worker_lost\|access_revoked\|nonzero_exit`), stdout_bytes, stderr_bytes, log_file_version_id, output_folder_id, rejected_outputs JSONB, created_at, started_at, ended_at | Code is stored on this internal record, not as a workbench file (owner decision, 2026-11-13) |
+| `sandbox_execution_inputs` | sandbox_execution_id, file_version_id, mount_name, sha256 | PK(sandbox_execution_id, mount_name) |
+
+## 7. Lineage (ADR-020)
+
+| Table | Columns | Constraints |
+|---|---|---|
+| `lineage_edges` | id, source_type, source_id, relation, target_type, target_id, workbench_id (the workbench of the *source* entity), created_at | Insert-only. CHECK relation ∈ closed set (below). |
+
+Edge direction is **effect → cause**: the source is the newer entity, the target is what it came from or used.
+
+| Relation | Source → Target |
+|---|---|
+| `used` | simulation_run or sandbox_execution or agent_run → file_version (inputs; agent-run reads) |
+| `generated_by` | file_version → agent_run, simulation_run or sandbox_execution |
+| `derived_from` | file_version → file_version (agent writes: every version read earlier in the run; AR-10.3 [P]) |
+| `copied_from` / `restored_from` | file_version → file_version |
+| `invoked` | tool_execution → simulation_run or sandbox_execution |
+| `executed_in` | tool_execution → agent_run |
+| `configured_by` | agent_run → agent_config_version |
+
+Python code and environment aren't separate nodes. They're attributes of the `sandbox_execution` node (`code_sha256`, `image_digest`, `python_version`, `package_manifest_sha256`), and the code text is returned only to authorised readers.
+
+**Redaction (ADR-020).**
+- A lineage node is **visible** if the caller can read the underlying entity, through membership or an active grant. Otherwise it's returned as a **redacted reference**:
+  ```json
+  { "node": "redacted", "entity_type": "file_version", "ref": "rdx_…" }
+  ```
+- `ref` is HMAC-SHA256(`LINEAGE_REDACTION_KEY`, viewer_workbench_id ‖ entity_type ‖ entity_id), truncated to 128 bits and base32-encoded. It's stable per viewer workbench and not reversible.
+- No ID, name, path, content, checksum, timestamp or owner workbench is exposed for a redacted node.
+- Traversal doesn't expand past a redacted node.
+
+## 8. Platform tables
+
+| Table | Columns | Notes |
+|---|---|---|
+| `idempotency_keys` | key, actor_user_id, endpoint, request_sha256, response_ref JSONB, expires_at | PK(actor_user_id, endpoint, key) |
+| `access_tokens` | token_sha256, user_id, file_version_id, purpose (`preview\|download`), expires_at, used_at | Download: single use. Preview: multi-use within the TTL. Re-authorised on every use. |
+| `audit_events` | id, actor_user_id, actor_kind (`user\|agent_run\|system`), action, workbench_id, resource_type, resource_id, outcome, request_id, details JSONB, created_at | Append-only |
+
+## 9. Transactions that must be atomic
+
+| Operation | Single transaction covers |
+|---|---|
+| Small-file write | `file_versions` row, `staged_blobs` row, `files.latest_version`, lineage edges |
+| Pack commit | storage state `staged → packed` for every entry, plus `pack_entries`. Deleting staged bytes is a **separate, idempotent cleanup step** (R-11). |
+| Turn commit | `tool_result` entries, status update to `committed` for the turn |
+| Python execution commit | All output `file_versions` (with staged bytes, or standalone references uploaded beforehand), the log file version, lineage edges, and the terminal `sandbox_executions` and `jobs` status |
+| Config update | New `agent_config_versions` row, moving `workbenches.current_agent_config_version_id` |
