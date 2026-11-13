@@ -11,6 +11,23 @@ import type { File, FileVersion, Folder, FolderListing, Role, User, Workbench } 
 export class NotFound extends Error {}
 export class Forbidden extends Error {}
 export class ValidationFailed extends Error {}
+/** 409. `version_conflict` for stale `expected_version`, `conflict` for name clashes (PR-5.6). */
+export class Conflict extends Error {
+  constructor(
+    readonly code: "conflict" | "version_conflict",
+    message: string,
+  ) {
+    super(message);
+  }
+}
+
+/** Contract `Name` schema: 1..255 characters, no slash, backslash or NUL. */
+export function validateName(name: string): string {
+  if (name.length < 1 || name.length > 255) throw new ValidationFailed("name must be 1..255 characters");
+  if (/[/\\\x00]/.test(name)) throw new ValidationFailed("name must not contain a slash, backslash or NUL");
+  if (name === "." || name === "..") throw new ValidationFailed("name must not be . or ..");
+  return name;
+}
 
 interface StoredUser { id: string; display_name: string; is_platform_admin: boolean }
 interface StoredWorkbench { id: string; name: string; settings: Record<string, unknown>; created_at: string }
@@ -168,10 +185,32 @@ export class Store {
   ensureFolderPath(workbenchId: string, path: string): string {
     let current = this.rootFolderId(workbenchId);
     for (const segment of path.split("/").filter(Boolean)) {
-      const existing = [...this.folders.values()].find((f) => f.parent_id === current && f.name === segment);
+      const existing = this.childFolder(current, segment);
+      if (!existing && this.childFile(current, segment)) throw new Conflict("conflict", `a file named ${segment} already exists here`);
       current = existing ? existing.id : this.createFolderInternal(workbenchId, current, segment);
     }
     return current;
+  }
+
+  private childFolder(parentId: string, name: string): StoredFolder | undefined {
+    return [...this.folders.values()].find((f) => f.parent_id === parentId && f.name === name);
+  }
+
+  private childFile(folderId: string, name: string): StoredFile | undefined {
+    return [...this.files.values()].find((f) => f.folder_id === folderId && f.name === name && !f.deleted);
+  }
+
+  /** createFolder: owner or editor; names are unique among non-deleted siblings, files included (PR-5.6). */
+  createFolder(userId: string, workbenchId: string, parentId: string | undefined, name: string): Folder {
+    this.requireRole(userId, workbenchId, ["owner", "editor"]);
+    const parent = parentId ?? this.rootFolderId(workbenchId);
+    const parentFolder = this.folders.get(parent);
+    if (!parentFolder || parentFolder.workbench_id !== workbenchId) throw new NotFound();
+    validateName(name);
+    if (this.childFolder(parent, name) || this.childFile(parent, name)) {
+      throw new Conflict("conflict", `an item named ${name} already exists here`);
+    }
+    return this.toFolder(this.folders.get(this.createFolderInternal(workbenchId, parent, name))!);
   }
 
   folderPath(folderId: string): string {
@@ -184,14 +223,23 @@ export class Store {
     return "/" + parts.join("/");
   }
 
-  /** Seeds or saves a file at `path`, creating a new version if it exists. Used by seed data and later by uploads. */
-  writeFile(userId: string, workbenchId: string, path: string, bytes: Buffer): FileVersion {
+  /**
+   * Saves a file at `path` (uploadFile, seed data): creates the file, or a new version when the path exists.
+   * Missing folders along the path are created. Media type is sniffed, never taken from the client (ADR-017).
+   */
+  writeFile(userId: string, workbenchId: string, path: string, bytes: Buffer, expectedVersion?: number): FileVersion {
     this.requireRole(userId, workbenchId, ["owner", "editor"]);
+    if (!path.startsWith("/") || path.length > 4096) throw new ValidationFailed("path must start with / (max 4096 characters)");
     const segments = path.split("/").filter(Boolean);
+    segments.forEach(validateName);
     const name = segments.pop();
     if (!name) throw new ValidationFailed("path must name a file");
     const folderId = this.ensureFolderPath(workbenchId, segments.join("/"));
+    if (this.childFolder(folderId, name)) throw new Conflict("conflict", `a folder named ${name} already exists here`);
     let file = [...this.files.values()].find((f) => f.folder_id === folderId && f.name === name && !f.deleted);
+    if (expectedVersion !== undefined && (file?.latest_version ?? 0) !== expectedVersion) {
+      throw new Conflict("version_conflict", `expected version ${expectedVersion}, latest is ${file?.latest_version ?? 0}`);
+    }
     if (!file) {
       file = { id: randomUUID(), workbench_id: workbenchId, folder_id: folderId, name, latest_version: 0, deleted: false };
       this.files.set(file.id, file);
@@ -211,6 +259,47 @@ export class Store {
     return this.toFileVersion(v);
   }
 
+  /** Folder in `workbenchId`, or not_found (folders of other workbenches are invisible). */
+  private folderIn(workbenchId: string, folderId: string): StoredFolder {
+    const f = this.folders.get(folderId);
+    if (!f || f.workbench_id !== workbenchId) throw new NotFound();
+    return f;
+  }
+
+  /** renameOrMoveFile: metadata only, same file ID, no new version (PR-5.3); unique among siblings (PR-5.6). */
+  updateFile(userId: string, fileId: string, patch: { name?: string; folder_id?: string }): File {
+    const f = this.files.get(fileId);
+    if (!f || f.deleted) throw new NotFound();
+    this.requireRole(userId, f.workbench_id, ["owner", "editor"]);
+    const folderId = patch.folder_id ?? f.folder_id;
+    this.folderIn(f.workbench_id, folderId);
+    const name = patch.name === undefined ? f.name : validateName(patch.name);
+    const clash = this.childFolder(folderId, name) ?? this.childFile(folderId, name);
+    if (clash && clash.id !== f.id) throw new Conflict("conflict", `an item named ${name} already exists in ${this.folderPath(folderId)}`);
+    f.folder_id = folderId;
+    f.name = name;
+    return this.toFile(f);
+  }
+
+  /** updateFolder: rename or move. The root can't change; a folder can't move into itself or a descendant. */
+  updateFolder(userId: string, folderId: string, patch: { name?: string; parent_id?: string }): Folder {
+    const f = this.folders.get(folderId);
+    if (!f) throw new NotFound();
+    this.requireRole(userId, f.workbench_id, ["owner", "editor"]);
+    if (f.parent_id === null) throw new ValidationFailed("the root folder can't be renamed or moved");
+    const parentId = patch.parent_id ?? f.parent_id;
+    this.folderIn(f.workbench_id, parentId);
+    for (let p: StoredFolder | undefined = this.folders.get(parentId); p; p = p.parent_id ? this.folders.get(p.parent_id) : undefined) {
+      if (p.id === f.id) throw new ValidationFailed("a folder can't be moved into itself or one of its subfolders");
+    }
+    const name = patch.name === undefined ? f.name : validateName(patch.name);
+    const clash = this.childFolder(parentId, name) ?? this.childFile(parentId, name);
+    if (clash && clash.id !== f.id) throw new Conflict("conflict", `an item named ${name} already exists in ${this.folderPath(parentId)}`);
+    f.parent_id = parentId;
+    f.name = name;
+    return this.toFolder(f);
+  }
+
   listFolder(userId: string, workbenchId: string, folderId?: string): FolderListing {
     this.requireRole(userId, workbenchId, ["owner", "editor", "viewer"]);
     const parent = folderId ?? this.rootFolderId(workbenchId);
@@ -219,7 +308,7 @@ export class Store {
     const folders: Folder[] = [...this.folders.values()]
       .filter((f) => f.parent_id === parent)
       .sort((a, b) => a.name.localeCompare(b.name))
-      .map((f) => ({ id: f.id, workbench_id: f.workbench_id, parent_id: f.parent_id, name: f.name, path: this.folderPath(f.id) }));
+      .map((f) => this.toFolder(f));
     const files: File[] = [...this.files.values()]
       .filter((f) => f.folder_id === parent && !f.deleted)
       .sort((a, b) => a.name.localeCompare(b.name))
@@ -274,6 +363,10 @@ export class Store {
   }
 
   // ---------------------------------------------------------------- mapping
+  private toFolder(f: StoredFolder): Folder {
+    return { id: f.id, workbench_id: f.workbench_id, parent_id: f.parent_id, name: f.name, path: this.folderPath(f.id) };
+  }
+
   private toFile(f: StoredFile): File {
     const latest = [...this.versions.values()].find((v) => v.file_id === f.id && v.version === f.latest_version);
     const folderPath = this.folderPath(f.folder_id);

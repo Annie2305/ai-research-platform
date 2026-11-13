@@ -1,4 +1,4 @@
-import type { ApiError, User, Workbench, WorkbenchPage } from "@arp/shared-types";
+import type { ApiError, File, FileVersion, Folder, FolderListing, User, Workbench, WorkbenchPage } from "@arp/shared-types";
 
 /** Typed client for the platform API. Types are generated from platform-api.openapi.yaml (AR-11.5). */
 export class ApiRequestError extends Error {
@@ -11,7 +11,9 @@ export class ApiRequestError extends Error {
 }
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(path, { ...init, headers: { "content-type": "application/json", ...init?.headers } });
+  // FormData bodies set their own multipart boundary; everything else is JSON.
+  const jsonHeaders: Record<string, string> = init?.body instanceof FormData ? {} : { "content-type": "application/json" };
+  const res = await fetch(path, { ...init, headers: { ...jsonHeaders, ...init?.headers } });
   if (!res.ok) {
     const body = (await res.json().catch(() => null)) as ApiError | null;
     throw new ApiRequestError(res.status, body ?? { code: "internal", message: `HTTP ${res.status}`, request_id: "" });
@@ -26,4 +28,27 @@ export const api = {
   createWorkbench: (name: string) => request<Workbench>("/api/v1/workbenches", { method: "POST", body: JSON.stringify({ name }) }),
   renameWorkbench: (id: string, name: string) =>
     request<Workbench>(`/api/v1/workbenches/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify({ name }) }),
+
+  /** One folder's entries; the root when `folderId` is omitted. */
+  listFolder: (workbenchId: string, folderId?: string) =>
+    request<FolderListing>(
+      `/api/v1/workbenches/${encodeURIComponent(workbenchId)}/files` + (folderId ? `?folder_id=${encodeURIComponent(folderId)}` : ""),
+    ),
+  createFolder: (workbenchId: string, parentId: string | undefined, name: string) =>
+    request<Folder>("/api/v1/folders", {
+      method: "POST",
+      body: JSON.stringify({ workbench_id: workbenchId, parent_id: parentId, name }),
+    }),
+  /** Metadata-only move: same file ID, no new version (PR-5.3). */
+  moveFile: (fileId: string, folderId: string) =>
+    request<File>(`/api/v1/files/${encodeURIComponent(fileId)}`, { method: "PATCH", body: JSON.stringify({ folder_id: folderId }) }),
+  moveFolder: (folderId: string, parentId: string) =>
+    request<Folder>(`/api/v1/folders/${encodeURIComponent(folderId)}`, { method: "PATCH", body: JSON.stringify({ parent_id: parentId }) }),
+  /** Creates the file at `path`, or a new version when it exists. The server assigns the media type (ADR-017). */
+  uploadFile: (workbenchId: string, path: string, file: Blob) => {
+    const form = new FormData();
+    form.set("path", path);
+    form.set("file", file);
+    return request<FileVersion>(`/api/v1/workbenches/${encodeURIComponent(workbenchId)}/files`, { method: "POST", body: form });
+  },
 };

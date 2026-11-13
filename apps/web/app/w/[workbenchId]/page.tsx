@@ -4,6 +4,8 @@ import { useCallback, useEffect, useState } from "react";
 import Link from "next/link";
 import { useParams, useRouter } from "next/navigation";
 import type { User, Workbench } from "@arp/shared-types";
+import { ChatThreads } from "@/components/chat/chat-threads";
+import { FileExplorer } from "@/components/explorer/file-explorer";
 import { AppShell } from "@/components/shell/app-shell";
 import { WorkbenchSwitcher } from "@/components/workbench/workbench-switcher";
 import { ApiRequestError, api } from "@/lib/api";
@@ -75,7 +77,8 @@ export default function WorkbenchPage() {
           <span className="text-xs text-muted-foreground" data-testid="current-role">{current.my_role}</span>
         </>
       }
-      explorer={<Placeholder>Files for {current.name} appear here (slice 3).</Placeholder>}
+      explorer={<FileExplorer workbenchId={current.id} canWrite={current.my_role === "owner" || current.my_role === "editor"} />}
+      threads={<ChatThreads />}
       viewer={<Placeholder>Open a file to view it here (slice 4).</Placeholder>}
       chat={<Placeholder>Chat with the agent here (slice 5).</Placeholder>}
     />

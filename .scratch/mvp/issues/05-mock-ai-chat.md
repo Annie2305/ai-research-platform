@@ -13,3 +13,7 @@
 - [ ] A second message while a run is active shows the `run_active` error; an oversized message shows `context_exceeded`
 - [ ] A viewer has no chat composer (PR-1.4)
 - [ ] E2E tests cover streaming, cancel, resume and both errors
+
+## Comments
+
+**2026-11-14 (layout decision by the Product Owner):** The session list ("Chat threads") lives in the **left column, under the File Explorer**, in a vertically resizable split. The thread list collapses to its header, and the split is remembered per user (`arp:layout-sidebar:<userId>`). The three-column layout of PR-6.1 is unchanged. The region exists as `apps/web/components/chat/chat-threads.tsx` with an empty state only. This ticket fills it: list, create and reopen sessions. The transcript and composer stay in the AI Chat column.

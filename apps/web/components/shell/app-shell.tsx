@@ -2,13 +2,14 @@
 
 import { useEffect, useState, type ReactNode } from "react";
 import { Group, Panel, Separator, useDefaultLayout, usePanelRef, type PanelImperativeHandle } from "react-resizable-panels";
-import { FolderTree, Maximize2, MessageSquare, Minimize2, PanelLeftClose, PanelRightClose } from "lucide-react";
+import { ChevronDown, ChevronUp, FolderTree, Maximize2, MessageSquare, Minimize2, PanelLeftClose, PanelRightClose } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { safeStorage, storageKeys } from "@/lib/browser-storage";
 
 /**
  * Three-column resizable layout (PR-6.1): File Explorer 20% · Result Viewer 45% · AI Chat 35%.
  * All panels resize; Explorer and Chat collapse; the Result Viewer has a fullscreen mode.
+ * The left column stacks the file tree over the chat thread list (resizable; the thread list collapses to its header).
  * Layout is remembered per user in this browser (PR-6.2).
  * Sizes are strings: in react-resizable-panels v4 bare numbers mean pixels.
  */
@@ -16,15 +17,22 @@ interface Props {
   userId: string;
   topBar: ReactNode;
   explorer: ReactNode;
+  /** Chat thread list, shown under the file tree in the left column. */
+  threads: ReactNode;
   viewer: ReactNode;
   chat: ReactNode;
 }
 
 const PANEL_IDS = ["explorer", "viewer", "chat"];
+const SIDEBAR_PANEL_IDS = ["files", "threads"];
+/** Height of a panel header (h-9); the thread list collapses to exactly this. Numbers are pixels in v4. */
+const HEADER_PX = 36;
 
-export function AppShell({ userId, topBar, explorer, viewer, chat }: Props) {
+export function AppShell({ userId, topBar, explorer, threads, viewer, chat }: Props) {
   const explorerRef = usePanelRef();
   const chatRef = usePanelRef();
+  const threadsRef = usePanelRef();
+  const [threadsCollapsed, setThreadsCollapsed] = useState(false);
   const [explorerCollapsed, setExplorerCollapsed] = useState(false);
   const [chatCollapsed, setChatCollapsed] = useState(false);
   const [viewerFullscreen, setViewerFullscreen] = useState(false);
@@ -32,6 +40,11 @@ export function AppShell({ userId, topBar, explorer, viewer, chat }: Props) {
   const { defaultLayout, onLayoutChanged } = useDefaultLayout({
     id: storageKeys.layout(userId),
     panelIds: PANEL_IDS,
+    storage: safeStorage,
+  });
+  const sidebarLayout = useDefaultLayout({
+    id: storageKeys.sidebarLayout(userId),
+    panelIds: SIDEBAR_PANEL_IDS,
     storage: safeStorage,
   });
 
@@ -90,9 +103,46 @@ export function AppShell({ userId, topBar, explorer, viewer, chat }: Props) {
           collapsedSize="0%"
           onResize={(size) => setExplorerCollapsed(size.asPercentage === 0)}
         >
-          <PanelFrame title="File Explorer" testId="panel-explorer" onCollapse={() => explorerRef.current?.collapse()} collapseIcon="left">
-            {explorer}
-          </PanelFrame>
+          <div data-testid="panel-explorer" className="h-full">
+            <Group
+              id="sidebar-layout"
+              orientation="vertical"
+              className="h-full"
+              defaultLayout={sidebarLayout.defaultLayout}
+              onLayoutChanged={sidebarLayout.onLayoutChanged}
+            >
+              <Panel id="files" defaultSize="62%" minSize="25%">
+                <PanelFrame title="File Explorer" onCollapse={() => explorerRef.current?.collapse()} collapseIcon="left">
+                  {explorer}
+                </PanelFrame>
+              </Panel>
+              <Separator className="h-px bg-border transition-colors hover:bg-ring data-[separator=active]:bg-ring" aria-label="Resize Chat threads" />
+              <Panel
+                id="threads"
+                panelRef={threadsRef}
+                defaultSize="38%"
+                minSize="15%"
+                collapsible
+                collapsedSize={HEADER_PX}
+                onResize={(size) => setThreadsCollapsed(size.inPixels <= HEADER_PX + 1)}
+              >
+                <section aria-label="Chat threads" data-testid="panel-threads" className="flex h-full flex-col">
+                  <PanelHeader title="Chat threads">
+                    <Button
+                      variant="ghost"
+                      size="icon-sm"
+                      aria-label={threadsCollapsed ? "Expand Chat threads" : "Collapse Chat threads"}
+                      aria-expanded={!threadsCollapsed}
+                      onClick={() => toggle(threadsRef)}
+                    >
+                      {threadsCollapsed ? <ChevronUp className="size-4" aria-hidden /> : <ChevronDown className="size-4" aria-hidden />}
+                    </Button>
+                  </PanelHeader>
+                  {!threadsCollapsed && <div className="min-h-0 flex-1 overflow-auto">{threads}</div>}
+                </section>
+              </Panel>
+            </Group>
+          </div>
         </Panel>
         <Separator className="w-px bg-border transition-colors hover:bg-ring data-[separator=active]:bg-ring" aria-label="Resize File Explorer" />
         <Panel id="viewer" defaultSize="45%" minSize="25%">
@@ -155,7 +205,7 @@ function PanelFrame({
   children,
 }: {
   title: string;
-  testId: string;
+  testId?: string;
   onCollapse: () => void;
   collapseIcon: "left" | "right";
   children: ReactNode;

@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
+import { Readable } from "node:stream";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { ApiError, ErrorCode } from "@arp/shared-types";
-import { ACTIVE_MEDIA_TYPES, Forbidden, NotFound, Store, ValidationFailed } from "./store.ts";
+import { ACTIVE_MEDIA_TYPES, Conflict, Forbidden, NotFound, Store, ValidationFailed } from "./store.ts";
 
 export interface MockConfig {
   /** Origin of the web app, allowed to frame content-origin previews. */
@@ -53,6 +54,36 @@ async function readJson(req: IncomingMessage): Promise<unknown> {
   }
 }
 
+/** Upload size cap for the mock (contract: 413 `payload_too_large`). */
+export const MAX_UPLOAD_BYTES = 50 * 1024 * 1024;
+
+/** Parses a multipart/form-data body with the platform's own Fetch implementation (no extra dependency). */
+async function readMultipart(req: IncomingMessage): Promise<FormData> {
+  const type = req.headers["content-type"] ?? "";
+  if (!type.startsWith("multipart/form-data")) throw new ValidationFailed("body must be multipart/form-data");
+  const length = Number(req.headers["content-length"] ?? 0);
+  if (length > MAX_UPLOAD_BYTES) throw new PayloadTooLarge();
+  try {
+    return await new Request("http://mock.local/", {
+      method: "POST",
+      headers: { "content-type": type },
+      body: Readable.toWeb(req) as ReadableStream,
+      duplex: "half",
+    } as RequestInit).formData();
+  } catch {
+    throw new ValidationFailed("malformed multipart body");
+  }
+}
+
+class PayloadTooLarge extends Error {}
+
+function optionalString(body: Record<string, unknown>, key: string): string | undefined {
+  const v = body[key];
+  if (v === undefined) return undefined;
+  if (typeof v !== "string") throw new ValidationFailed(`${key} must be a string`);
+  return v;
+}
+
 /**
  * API-origin byte serving (ADR-017, security-boundaries §5.2): always an attachment,
  * nosniff, CSP sandbox, and active types downgraded to application/octet-stream.
@@ -97,6 +128,8 @@ function wrap(router: Router, store: Store, config: MockConfig) {
     } catch (e) {
       if (e instanceof NotFound) return sendError(res, 404, "not_found", "Not found", requestId);
       if (e instanceof Forbidden) return sendError(res, 403, "forbidden", "Not allowed", requestId);
+      if (e instanceof Conflict) return sendError(res, 409, e.code, e.message, requestId);
+      if (e instanceof PayloadTooLarge) return sendError(res, 413, "payload_too_large", "File is too large", requestId);
       if (e instanceof ValidationFailed) {
         if (e.message === "unsupported_media_type") return sendError(res, 415, "unsupported_media_type", "Preview not supported for this type", requestId);
         return sendError(res, 422, "validation_failed", e.message, requestId);
@@ -133,6 +166,42 @@ export function createApiServer(store: Store, config: MockConfig): Server {
   r.on("GET", "/api/v1/workbenches/{workbenchId}/files", ({ res, params, url, userId }) =>
     sendJson(res, 200, store.listFolder(userId, params.workbenchId!, url.searchParams.get("folder_id") ?? undefined)),
   );
+  r.on("POST", "/api/v1/workbenches/{workbenchId}/files", async ({ req, res, params, userId }) => {
+    const form = await readMultipart(req);
+    const path = form.get("path");
+    const file = form.get("file");
+    const expected = form.get("expected_version");
+    if (typeof path !== "string") throw new ValidationFailed("path is required");
+    if (!(file instanceof Blob)) throw new ValidationFailed("file is required");
+    if (file.size > MAX_UPLOAD_BYTES) throw new PayloadTooLarge();
+    let expectedVersion: number | undefined;
+    if (expected !== null) {
+      expectedVersion = Number(expected);
+      if (typeof expected !== "string" || !Number.isInteger(expectedVersion) || expectedVersion < 1) {
+        throw new ValidationFailed("expected_version must be an integer >= 1");
+      }
+    }
+    // The part's Content-Type is ignored: the server assigns the media type (ADR-017).
+    const bytes = Buffer.from(await file.arrayBuffer());
+    sendJson(res, 201, store.writeFile(userId, params.workbenchId!, path, bytes, expectedVersion));
+  });
+  r.on("POST", "/api/v1/folders", async ({ req, res, userId }) => {
+    const body = (await readJson(req)) as { workbench_id?: unknown; parent_id?: unknown; name?: unknown };
+    if (typeof body.workbench_id !== "string") throw new ValidationFailed("workbench_id is required");
+    if (typeof body.name !== "string") throw new ValidationFailed("name is required");
+    if (body.parent_id !== undefined && typeof body.parent_id !== "string") throw new ValidationFailed("parent_id must be a string");
+    sendJson(res, 201, store.createFolder(userId, body.workbench_id, body.parent_id, body.name));
+  });
+
+  r.on("PATCH", "/api/v1/folders/{folderId}", async ({ req, res, params, userId }) => {
+    const body = (await readJson(req)) as { name?: unknown; parent_id?: unknown };
+    sendJson(res, 200, store.updateFolder(userId, params.folderId!, { name: optionalString(body, "name"), parent_id: optionalString(body, "parent_id") }));
+  });
+  r.on("PATCH", "/api/v1/files/{fileId}", async ({ req, res, params, userId }) => {
+    const body = (await readJson(req)) as { name?: unknown; folder_id?: unknown };
+    sendJson(res, 200, store.updateFile(userId, params.fileId!, { name: optionalString(body, "name"), folder_id: optionalString(body, "folder_id") }));
+  });
+
   r.on("GET", "/api/v1/files/{fileId}", ({ res, params, userId }) => sendJson(res, 200, store.getFile(userId, params.fileId!)));
   r.on("GET", "/api/v1/files/{fileId}/versions", ({ res, params, userId }) =>
     sendJson(res, 200, store.listVersions(userId, params.fileId!)),
