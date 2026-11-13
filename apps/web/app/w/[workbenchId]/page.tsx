@@ -7,6 +7,7 @@ import type { User, Workbench } from "@arp/shared-types";
 import { ChatThreads } from "@/components/chat/chat-threads";
 import { FileExplorer } from "@/components/explorer/file-explorer";
 import { AppShell } from "@/components/shell/app-shell";
+import { ResultViewer, useViewerTabs } from "@/components/viewer/result-viewer";
 import { WorkbenchSwitcher } from "@/components/workbench/workbench-switcher";
 import { ApiRequestError, api } from "@/lib/api";
 import { safeStorage, storageKeys } from "@/lib/browser-storage";
@@ -21,6 +22,8 @@ export default function WorkbenchPage() {
   const { workbenchId } = useParams<{ workbenchId: string }>();
   const router = useRouter();
   const [state, setState] = useState<State>({ kind: "loading" });
+  const viewerTabs = useViewerTabs(workbenchId);
+  const [filesChanged, setFilesChanged] = useState(0);
 
   const load = useCallback(async () => {
     try {
@@ -55,6 +58,7 @@ export default function WorkbenchPage() {
   }
 
   const { me, workbenches, current } = state;
+  const canWrite = current.my_role === "owner" || current.my_role === "editor";
   return (
     <AppShell
       userId={me.id ?? "anonymous"}
@@ -77,9 +81,9 @@ export default function WorkbenchPage() {
           <span className="text-xs text-muted-foreground" data-testid="current-role">{current.my_role}</span>
         </>
       }
-      explorer={<FileExplorer workbenchId={current.id} canWrite={current.my_role === "owner" || current.my_role === "editor"} />}
+      explorer={<FileExplorer workbenchId={current.id} canWrite={canWrite} onOpenFile={viewerTabs.open} refreshSignal={filesChanged} />}
       threads={<ChatThreads />}
-      viewer={<Placeholder>Open a file to view it here (slice 4).</Placeholder>}
+      viewer={<ResultViewer workbenchId={current.id} canWrite={canWrite} tabs={viewerTabs} onSaved={() => setFilesChanged((n) => n + 1)} />}
       chat={<Placeholder>Chat with the agent here (slice 5).</Placeholder>}
     />
   );

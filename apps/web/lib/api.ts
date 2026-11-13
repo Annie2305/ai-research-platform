@@ -66,6 +66,22 @@ export const api = {
   /** Lists a folder of another workbench reached through a folder grant. */
   listSharedFolder: (ownerWorkbenchId: string, folderId: string) =>
     request<FolderListing>(`/api/v1/workbenches/${encodeURIComponent(ownerWorkbenchId)}/files?folder_id=${encodeURIComponent(folderId)}`),
+  /** Reads a version's bytes as text (the API serves them as an attachment; fetch still reads the body). */
+  readVersionText: async (fileId: string, versionId: string) => {
+    const res = await fetch(`/api/v1/files/${encodeURIComponent(fileId)}/versions/${encodeURIComponent(versionId)}/content`);
+    if (!res.ok) {
+      const body = (await res.json().catch(() => null)) as ApiError | null;
+      throw new ApiRequestError(res.status, body ?? { code: "internal", message: `HTTP ${res.status}`, request_id: "" });
+    }
+    return new TextDecoder().decode(await res.arrayBuffer());
+  },
+  /** Saves a new version; `baseVersion` goes in If-Match, so a stale base fails with `version_conflict` (PR-4.4). */
+  saveContent: (fileId: string, baseVersion: number, body: string) =>
+    request<FileVersion>(`/api/v1/files/${encodeURIComponent(fileId)}/content`, {
+      method: "PUT",
+      body,
+      headers: { "content-type": "application/octet-stream", "if-match": String(baseVersion) },
+    }),
   /** Creates the file at `path`, or a new version when it exists. The server assigns the media type (ADR-017). */
   uploadFile: (workbenchId: string, path: string, file: Blob) => {
     const form = new FormData();

@@ -1,26 +1,12 @@
 import { expect, test, type Page } from "@playwright/test";
+import { clearPreferencesEachTest, item, openWorkbench, runAction, seedFile, tree, unique } from "./helpers";
 
 /**
  * Phase 1 slice 3, ticket 01: File Explorer browse, upload and create folder (PR-5.1, PR-5.2, PR-5.6),
  * plus the viewer role case. The mock store is shared across tests, so every write uses a unique name.
  */
 
-const unique = (prefix: string) => `${prefix}-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
-
-const tree = (page: Page) => page.getByRole("tree", { name: "Workbench files" });
-const item = (page: Page, name: string) => tree(page).getByRole("treeitem", { name, exact: true });
-
-async function openWorkbench(page: Page, name: string) {
-  await page.goto("/");
-  await page.waitForURL(/\/w\/[0-9a-f-]+$/);
-  const switcher = page.getByRole("button", { name: /^Workbench: / });
-  await expect(switcher).toBeVisible();
-  if ((await switcher.getAttribute("aria-label")) !== `Workbench: ${name}`) {
-    await switcher.click();
-    await page.getByRole("menuitem").filter({ hasText: new RegExp(`^${name}`) }).click();
-    await expect(page.getByRole("button", { name: `Workbench: ${name}` })).toBeVisible();
-  }
-}
+clearPreferencesEachTest();
 
 async function uploadInto(page: Page, folder: string, fileName: string, contents: string) {
   await item(page, folder).click();
@@ -29,21 +15,6 @@ async function uploadInto(page: Page, folder: string, fileName: string, contents
   await page.getByRole("button", { name: "Upload file", exact: true }).click();
   await (await chooser).setFiles({ name: fileName, mimeType: "text/plain", buffer: Buffer.from(contents) });
 }
-
-/** Opens the Actions menu for the selected item and picks an action. */
-async function runAction(page: Page, action: string) {
-  await page.getByRole("button", { name: /^Actions for / }).click();
-  await page.getByRole("menuitem", { name: action }).click();
-}
-
-test.beforeEach(async ({ page }) => {
-  await page.addInitScript(() => {
-    if (!sessionStorage.getItem("arp:e2e-cleared")) {
-      localStorage.clear();
-      sessionStorage.setItem("arp:e2e-cleared", "1");
-    }
-  });
-});
 
 test("shows the workbench's root folders, and expands a folder to show its files with versions", async ({ page }) => {
   await openWorkbench(page, "CoWoS-AP6");
@@ -239,20 +210,6 @@ test.describe("chat threads area", () => {
     await expect(threads).toContainText("No chat threads yet");
   });
 });
-
-/** Uploads `contents` to `path` in CoWoS-AP6 through the API and reloads, returning the workbench ID. */
-async function seedFile(page: Page, path: string, contents: string) {
-  await openWorkbench(page, "CoWoS-AP6");
-  const workbenchId = new URL(page.url()).pathname.split("/").pop()!;
-  const name = path.split("/").pop()!;
-  const res = await page.request.post(`/api/v1/workbenches/${workbenchId}/files`, {
-    multipart: { path, file: { name, mimeType: "text/plain", buffer: Buffer.from(contents) } },
-  });
-  expect(res.status()).toBe(201);
-  await page.reload();
-  await expect(tree(page)).toBeVisible();
-  return workbenchId;
-}
 
 test.describe("managing files (ticket 02)", () => {
   test("renames a file and a folder; F2 opens rename on the focused item", async ({ page }) => {
