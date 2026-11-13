@@ -119,3 +119,36 @@ test("a viewer has no composer and can't start a chat (PR-1.4)", async ({ page }
   await expect(chat(page).getByRole("button", { name: "New chat", exact: true })).toHaveCount(0);
   await expect(chat(page).getByRole("textbox", { name: "Message" })).toHaveCount(0);
 });
+
+test("renames and deletes a chat thread from its right-click menu", async ({ page }) => {
+  await newChat(page);
+  await send(page, "Rename me later");
+  await expectFinished(page);
+  const thread = threads(page).getByRole("button", { name: /^Rename me later/ });
+
+  await thread.click({ button: "right" });
+  await page.getByRole("menu").getByRole("menuitem", { name: /^Rename…/ }).click();
+  await page.getByLabel("Chat name", { exact: true }).fill("Underfill flow questions");
+  await page.getByRole("button", { name: "Rename" }).click();
+  const renamed = threads(page).getByRole("button", { name: /^Underfill flow questions/ });
+  await expect(renamed).toBeVisible();
+  await expect(chat(page).getByText("Underfill flow questions", { exact: true })).toBeVisible(); // the open chat's header
+
+  await renamed.focus();
+  await page.keyboard.press("Delete");
+  const confirm = page.getByRole("dialog", { name: "Delete chat?" });
+  await expect(confirm).toContainText("the run history is kept for traceability");
+  await confirm.getByRole("button", { name: "Delete chat" }).click();
+  await expect(renamed).toHaveCount(0);
+  await expect(chat(page)).toContainText("No chat open");
+});
+
+test("won't delete a chat while the agent is replying", async ({ page }) => {
+  await newChat(page);
+  await send(page, "Long question");
+  await expect(chat(page).getByTestId("live-run")).toBeVisible();
+  await threads(page).getByRole("button", { name: /^Long question/ }).click({ button: "right" });
+  await page.getByRole("menu").getByRole("menuitem", { name: /^Delete…/ }).click();
+  await page.getByRole("button", { name: "Delete chat" }).click();
+  await expect(page.getByRole("dialog").getByRole("alert")).toHaveText("The agent is still replying in this chat. Cancel the reply first, then delete the chat.");
+});

@@ -19,6 +19,8 @@ interface Props {
   onCreate: () => void;
   /** Something about the session changed (title, active run): the thread list refreshes. */
   onSessionChanged: () => void;
+  /** Bumped when the session changed elsewhere (renamed in Chat threads): the header refreshes. */
+  refreshSignal?: number;
 }
 
 /** Live view of a streaming run, built from RunEvents. */
@@ -31,7 +33,7 @@ interface LiveRun {
 
 const numberFormat = new Intl.NumberFormat();
 
-export function ChatPanel({ sessionId, canWrite, onCreate, onSessionChanged }: Props) {
+export function ChatPanel({ sessionId, canWrite, onCreate, onSessionChanged, refreshSignal = 0 }: Props) {
   const [session, setSession] = useState<Session | null>(null);
   const [entries, setEntries] = useState<TranscriptEntry[]>([]);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -145,6 +147,11 @@ export function ChatPanel({ sessionId, canWrite, onCreate, onSessionChanged }: P
     );
     return stopStream;
   }, [sessionId, refresh, follow]);
+
+  // Pick up a new title after a rename in Chat threads.
+  useEffect(() => {
+    if (sessionId && refreshSignal) void api.getSession(sessionId).then(setSession, () => undefined);
+  }, [refreshSignal, sessionId]);
 
   useEffect(() => {
     if (pinned.current) bottom.current?.scrollIntoView({ block: "end" });

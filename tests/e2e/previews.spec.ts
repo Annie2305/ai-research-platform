@@ -135,9 +135,9 @@ test("edits HTML source and saves a new version; the preview stays static", asyn
   await expect(frame.getByRole("heading", { name: "First" })).toBeVisible();
   const firstSrc = await panel.getByTestId("isolated-preview").getAttribute("src");
 
-  await panel.getByRole("button", { name: "Edit source" }).click();
+  await panel.getByRole("button", { name: "Edit", exact: true }).click();
   await panel.getByRole("textbox", { name: "Source of page.html" }).fill("<h1>Second</h1><img src=x onerror=\"parent.postMessage('ARP_XSS_EXECUTED','*')\">");
-  await panel.getByRole("button", { name: "Preview" }).click();
+  await panel.getByRole("button", { name: "Preview", exact: true }).click();
   await expect(panel).toContainText("The preview shows the saved version (v1). Save to preview your edits.");
   await panel.getByRole("button", { name: "Save" }).click();
   await expect(panel.getByRole("status").filter({ hasText: /^Saved/ })).toHaveText("Saved as v2.");

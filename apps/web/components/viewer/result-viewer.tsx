@@ -12,6 +12,8 @@ interface Tab {
   fileId: string;
   name: string;
   dirty: boolean;
+  /** Bumped to open the tab's version picker. */
+  versionsSignal: number;
 }
 
 /** Open tabs for one workbench. Opening an already open file switches to its tab. */
@@ -27,9 +29,18 @@ export function useViewerTabs(workbenchId: string) {
   const open = useCallback((file: ApiFile) => {
     if (!file.id) return;
     const id = file.id;
-    setTabs((prev) => (prev.some((t) => t.fileId === id) ? prev : [...prev, { fileId: id, name: file.name ?? "Untitled", dirty: false }]));
+    setTabs((prev) => (prev.some((t) => t.fileId === id) ? prev : [...prev, { fileId: id, name: file.name ?? "Untitled", dirty: false, versionsSignal: 0 }]));
     setActiveId(id);
   }, []);
+
+  /** Opens the file (if needed) and its version picker. */
+  const openVersions = useCallback(
+    (file: ApiFile) => {
+      open(file);
+      setTabs((prev) => prev.map((t) => (t.fileId === file.id ? { ...t, versionsSignal: t.versionsSignal + 1 } : t)));
+    },
+    [open],
+  );
 
   const update = useCallback((fileId: string, patch: Partial<Tab>) => {
     setTabs((prev) => prev.map((t) => (t.fileId === fileId ? { ...t, ...patch } : t)));
@@ -44,7 +55,7 @@ export function useViewerTabs(workbenchId: string) {
     });
   }, []);
 
-  return { tabs, activeId, setActiveId, open, update, close };
+  return { tabs, activeId, setActiveId, open, openVersions, update, close };
 }
 
 type ViewerTabs = ReturnType<typeof useViewerTabs>;
@@ -161,6 +172,7 @@ export function ResultViewer({ workbenchId, canWrite, tabs: t, onSaved }: Props)
             workbenchId={workbenchId}
             canWrite={canWrite}
             active={tab.fileId === t.activeId}
+            versionsSignal={tab.versionsSignal}
             onDirtyChange={(dirty) => t.update(tab.fileId, { dirty })}
             onSaved={onSaved}
             onOpenFile={t.open}

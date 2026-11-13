@@ -2,8 +2,16 @@
 
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import type { File as ApiFile, FileVersion } from "@arp/shared-types";
-import { Download, Eye, Pencil, Save } from "lucide-react";
+import { Check, ChevronDown, Download, Eye, History, Pencil, Save } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuLabel,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
 import { ApiRequestError, api } from "@/lib/api";
 import { parseCsv, serializeCsv, type CsvDocument } from "@/lib/csv";
 import { formatBytes, formatDateTime, provenanceLabel } from "@/lib/format";
@@ -18,6 +26,8 @@ interface Props {
   workbenchId: string;
   canWrite: boolean;
   active: boolean;
+  /** Bumped to open the version picker (the explorer's "Version history" action). */
+  versionsSignal?: number;
   onDirtyChange: (dirty: boolean) => void;
   /** A new version or file was saved: the explorer refreshes. */
   onSaved: () => void;
@@ -32,10 +42,21 @@ type Load =
   | { kind: "error"; message: string; gone: boolean }
   | { kind: "ready"; file: ApiFile; version: FileVersion; history: FileVersion[]; format: ViewerFormat; tooLarge: boolean };
 
+/** An older version opened from the version picker: always read-only. */
+type Viewed =
+  | { kind: "loading"; version: FileVersion }
+  | { kind: "ready"; version: FileVersion; format: ViewerFormat; tooLarge: boolean; text: string; csv: CsvDocument | null }
+  | { kind: "error"; version: FileVersion; message: string };
+
 const TEXT_FORMATS: ReadonlySet<ViewerFormat> = new Set(["csv", "markdown", "txt", "html"]);
 
-/** One open file: loads the latest version, renders it by format, and saves edits as new versions (PR-4.2, PR-4.4). */
-export function FilePanel({ fileId, workbenchId, canWrite, active, onDirtyChange, onSaved, onOpenFile, onMeta }: Props) {
+const tooLargeFor = (format: ViewerFormat, size: number) => format !== "unsupported" && size > PREVIEW_LIMIT_BYTES[format];
+
+/**
+ * One open file (PR-4.2, PR-4.4). Opens in Preview; Edit is an explicit switch so a stray click never changes a file.
+ * Edits save as a new version. The version picker opens any older version read-only, with restore for writers.
+ */
+export function FilePanel({ fileId, workbenchId, canWrite, active, versionsSignal = 0, onDirtyChange, onSaved, onOpenFile, onMeta }: Props) {
   const [load, setLoad] = useState<Load>({ kind: "loading" });
   const [text, setText] = useState<string>("");
   const [csv, setCsv] = useState<CsvDocument | null>(null);
@@ -44,6 +65,8 @@ export function FilePanel({ fileId, workbenchId, canWrite, active, onDirtyChange
   const [saving, setSaving] = useState(false);
   const [conflict, setConflict] = useState<{ base: number } | null>(null);
   const [notice, setNotice] = useState<{ kind: "status" | "error"; text: string } | null>(null);
+  const [viewed, setViewed] = useState<Viewed | null>(null);
+  const [pickerOpen, setPickerOpen] = useState(false);
 
   const markDirty = (d: boolean) => {
     setDirty(d);
@@ -53,12 +76,13 @@ export function FilePanel({ fileId, workbenchId, canWrite, active, onDirtyChange
   const reload = useCallback(async () => {
     setLoad({ kind: "loading" });
     setConflict(null);
+    setViewed(null);
+    setMode("preview");
     try {
       const [file, history] = await Promise.all([api.getFile(fileId), api.listVersions(fileId)]);
       const version = history[0]!;
       const format = viewerFormat(version.media_type);
-      const limit = format === "unsupported" ? 0 : PREVIEW_LIMIT_BYTES[format];
-      const tooLarge = format !== "unsupported" && (version.size ?? 0) > limit;
+      const tooLarge = tooLargeFor(format, version.size ?? 0);
       if (TEXT_FORMATS.has(format) && !tooLarge) {
         const body = await api.readVersionText(fileId, version.id!);
         setText(body);
@@ -80,10 +104,52 @@ export function FilePanel({ fileId, workbenchId, canWrite, active, onDirtyChange
     void reload();
   }, [reload]);
 
+  // The explorer's "Version history" action opens the picker, once the file has loaded.
+  const handledSignal = useRef(0);
+  const isReady = load.kind === "ready";
+  useEffect(() => {
+    if (isReady && versionsSignal > handledSignal.current) {
+      handledSignal.current = versionsSignal;
+      setPickerOpen(true);
+    }
+  }, [versionsSignal, isReady]);
+
   const ready = load.kind === "ready" ? load : null;
-  const editable = !!ready && canWrite && !ready.file.shared && !ready.tooLarge && EDITABLE_FORMATS.has(ready.format);
+  const writable = !!ready && canWrite && !ready.file.shared;
+  const editable = writable && !ready!.tooLarge && EDITABLE_FORMATS.has(ready!.format) && !viewed;
+  const editing = editable && mode === "edit";
 
   const currentBody = () => (ready?.format === "csv" && csv ? serializeCsv(csv) : text);
+
+  async function viewVersion(v: FileVersion) {
+    if (!ready) return;
+    setNotice(null);
+    if (v.id === ready.version.id) return setViewed(null);
+    setMode("preview");
+    setViewed({ kind: "loading", version: v });
+    const format = viewerFormat(v.media_type);
+    const tooLarge = tooLargeFor(format, v.size ?? 0);
+    try {
+      const body = TEXT_FORMATS.has(format) && !tooLarge ? await api.readVersionText(fileId, v.id!) : "";
+      setViewed({ kind: "ready", version: v, format, tooLarge, text: body, csv: format === "csv" ? parseCsv(body) : null });
+    } catch (e) {
+      setViewed({ kind: "error", version: v, message: errorText(e) });
+    }
+  }
+
+  async function restore(v: FileVersion) {
+    setSaving(true);
+    try {
+      const created = await api.restoreVersion(fileId, v.id!);
+      await reload();
+      setNotice({ kind: "status", text: `Restored v${v.version} as v${created.version}.` });
+      onSaved();
+    } catch (e) {
+      setNotice({ kind: "error", text: `Couldn't restore v${v.version}: ${errorText(e)}. Try again.` });
+    } finally {
+      setSaving(false);
+    }
+  }
 
   async function save() {
     if (!ready || !dirty || saving) return;
@@ -94,6 +160,7 @@ export function FilePanel({ fileId, workbenchId, canWrite, active, onDirtyChange
       const version = await api.saveContent(fileId, ready.version.version!, body);
       setLoad({ ...ready, version, history: [version, ...ready.history] });
       markDirty(false);
+      setMode("preview");
       setNotice({ kind: "status", text: `Saved as v${version.version}.` });
       onSaved();
     } catch (e) {
@@ -154,53 +221,59 @@ export function FilePanel({ fileId, workbenchId, canWrite, active, onDirtyChange
     );
   }
 
-  const { file, version, history, format, tooLarge } = load;
-  const hasModes = editable && (format === "markdown" || format === "html");
-  const downloadHref = versionContentUrl(file, version.id!);
+  const { file, version: latest, history } = load;
+  const shown = viewed?.version ?? latest;
+  const downloadHref = versionContentUrl(file, shown.id!);
+
+  /** Renders one version of the file. Only the latest version, in edit mode, gets editors. */
+  const renderBody = (v: FileVersion, format: ViewerFormat, tooLarge: boolean, bodyText: string, bodyCsv: CsvDocument | null, edit: boolean): ReactNode => {
+    const href = versionContentUrl(file, v.id!);
+    if (tooLarge) {
+      return (
+        <Centered>
+          <p>
+            This file is {formatBytes(v.size ?? 0)}, above the {formatBytes(PREVIEW_LIMIT_BYTES[format as Exclude<ViewerFormat, "unsupported">])} preview limit for
+            this format.
+          </p>
+          <DownloadButton href={href} />
+        </Centered>
+      );
+    }
+    if (format === "csv" && bodyCsv) {
+      return (
+        <CsvGrid
+          key={v.id}
+          name={file.name ?? ""}
+          rows={bodyCsv.rows}
+          editable={edit}
+          onChange={(rows) => {
+            setCsv({ ...bodyCsv, rows });
+            markDirty(true);
+          }}
+        />
+      );
+    }
+    if ((format === "markdown" || format === "html" || format === "txt") && edit) {
+      return <SourceEditor label={`${format === "txt" ? "Contents" : "Source"} of ${file.name}`} value={bodyText} onChange={(t) => (setText(t), markDirty(true))} />;
+    }
+    if (format === "markdown") return <MarkdownView source={bodyText} />;
+    if (format === "txt") return <pre className="px-6 py-5 font-mono text-sm whitespace-pre-wrap break-words" data-testid="text-preview">{bodyText}</pre>;
+    if (format === "unsupported") {
+      return (
+        <Centered>
+          <p>Files of this type ({v.media_type}) can be stored and downloaded, but not previewed.</p>
+          <DownloadButton href={href} />
+        </Centered>
+      );
+    }
+    return <PreviewBody file={file} version={v} format={format} dirtySource={dirty && v.id === latest.id ? text : null} />;
+  };
 
   let body: ReactNode;
-  if (tooLarge) {
-    body = (
-      <Centered>
-        <p>
-          This file is {formatBytes(version.size ?? 0)}, above the {formatBytes(PREVIEW_LIMIT_BYTES[format as Exclude<ViewerFormat, "unsupported">])}{" "}
-          preview limit for this format.
-        </p>
-        <DownloadButton href={downloadHref} />
-      </Centered>
-    );
-  } else if (format === "csv" && csv) {
-    body = (
-      <CsvGrid
-        name={file.name ?? ""}
-        rows={csv.rows}
-        editable={editable}
-        onChange={(rows) => {
-          setCsv({ ...csv, rows });
-          markDirty(true);
-        }}
-      />
-    );
-  } else if ((format === "markdown" || format === "html") && editable && mode === "edit") {
-    body = <SourceEditor label={`Source of ${file.name}`} value={text} onChange={(v) => (setText(v), markDirty(true))} />;
-  } else if (format === "markdown") {
-    body = <MarkdownView source={text} />;
-  } else if (format === "txt") {
-    body = editable ? (
-      <SourceEditor label={`Contents of ${file.name}`} value={text} onChange={(v) => (setText(v), markDirty(true))} />
-    ) : (
-      <pre className="px-6 py-5 font-mono text-sm whitespace-pre-wrap break-words">{text}</pre>
-    );
-  } else if (format === "unsupported") {
-    body = (
-      <Centered>
-        <p>Files of this type ({version.media_type}) can be stored and downloaded, but not previewed.</p>
-        <DownloadButton href={downloadHref} />
-      </Centered>
-    );
-  } else {
-    body = <PreviewBody file={file} version={version} format={format} dirtySource={dirty ? text : null} />;
-  }
+  if (!viewed) body = renderBody(latest, load.format, load.tooLarge, text, csv, editing);
+  else if (viewed.kind === "loading") body = <Centered><p role="status">Loading v{viewed.version.version}…</p></Centered>;
+  else if (viewed.kind === "error") body = <Centered><p role="alert">Couldn&apos;t load v{viewed.version.version}: {viewed.message}. Pick it again to retry.</p></Centered>;
+  else body = renderBody(viewed.version, viewed.format, viewed.tooLarge, viewed.text, viewed.csv, false);
 
   return (
     <div className="flex h-full flex-col">
@@ -210,43 +283,95 @@ export function FilePanel({ fileId, workbenchId, canWrite, active, onDirtyChange
             {file.path}
           </p>
           <p className="truncate text-xs text-muted-foreground" data-testid="version-info">
-            <span className="tabular-nums">v{version.version}</span>
+            <span className="tabular-nums">v{shown.version}</span>
             {", "}
-            {provenanceLabel(version, history)}
-            {version.created_at ? `, ${formatDateTime(version.created_at)}` : ""}
+            {provenanceLabel(shown, history)}
+            {shown.created_at ? `, ${formatDateTime(shown.created_at)}` : ""}
             {file.shared ? ", shared with this workbench (read-only)" : ""}
           </p>
         </div>
-        <div className="flex items-center gap-1">
+        <div className="flex flex-wrap items-center gap-1">
           {dirty && <span className="text-xs text-muted-foreground">Unsaved changes</span>}
-          {hasModes && (
-            <div role="group" aria-label="View mode" className="flex rounded-md border p-0.5">
+
+          <DropdownMenu open={pickerOpen} onOpenChange={setPickerOpen}>
+            <DropdownMenuTrigger asChild>
+              <Button variant="ghost" size="xs" aria-label={`Version: v${shown.version}${viewed ? "" : " (latest)"}. Choose a version`}>
+                <History aria-hidden />
+                <span className="tabular-nums">v{shown.version}</span>
+                <ChevronDown aria-hidden />
+              </Button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="end" className="max-h-80 w-72 overflow-auto">
+              <DropdownMenuLabel>Versions of {file.name}</DropdownMenuLabel>
+              <DropdownMenuSeparator />
+              {history.map((v) => (
+                <DropdownMenuItem key={v.id} onSelect={() => void viewVersion(v)} className="items-start" data-testid="version-option">
+                  <Check className={cn("mt-0.5", v.id === shown.id ? "opacity-100" : "opacity-0")} aria-hidden />
+                  <span className="flex min-w-0 flex-col">
+                    <span className="tabular-nums">
+                      v{v.version}
+                      {v.id === latest.id && <span className="ml-1.5 text-xs text-muted-foreground">latest</span>}
+                    </span>
+                    <span className="text-xs text-muted-foreground">
+                      {provenanceLabel(v, history)}
+                      {v.created_at ? `, ${formatDateTime(v.created_at)}` : ""}, {formatBytes(v.size ?? 0)}
+                    </span>
+                  </span>
+                </DropdownMenuItem>
+              ))}
+            </DropdownMenuContent>
+          </DropdownMenu>
+
+          {editable && (
+            <div role="group" aria-label="Mode" className="flex rounded-md border p-0.5">
               <Button variant={mode === "preview" ? "secondary" : "ghost"} size="xs" aria-pressed={mode === "preview"} onClick={() => setMode("preview")}>
                 <Eye aria-hidden /> Preview
               </Button>
               <Button variant={mode === "edit" ? "secondary" : "ghost"} size="xs" aria-pressed={mode === "edit"} onClick={() => setMode("edit")}>
-                <Pencil aria-hidden /> Edit source
+                <Pencil aria-hidden /> Edit
               </Button>
             </div>
           )}
-          {editable && (
-            <Button size="xs" disabled={!dirty || saving} onClick={() => void save()} title={`Save as a new version (${isMac() ? "⌘\u00a0S" : "Ctrl+S"})`}>
+          {editable && (editing || dirty) && (
+            <Button size="xs" disabled={!dirty || saving} onClick={() => void save()} title={`Save as a new version (${isMac() ? "⌘ S" : "Ctrl+S"})`}>
               <Save aria-hidden />
               {saving ? "Saving…" : "Save"}
             </Button>
           )}
           <Button variant="ghost" size="icon-xs" asChild>
-            <a href={downloadHref} download aria-label={`Download ${file.name} v${version.version}`}>
+            <a href={downloadHref} download aria-label={`Download ${file.name} v${shown.version}`}>
               <Download aria-hidden />
             </a>
           </Button>
         </div>
       </div>
 
+      {viewed && (
+        <div role="region" aria-label="Older version" className="flex shrink-0 flex-wrap items-center gap-2 border-b bg-muted/60 px-3 py-1.5 text-xs">
+          <p className="min-w-0 flex-1">
+            You&apos;re viewing v{viewed.version.version}, an older version. It&apos;s read-only.
+            {dirty ? " Your unsaved edits to the latest version are kept." : ""}
+          </p>
+          <Button size="xs" variant="outline" onClick={() => setViewed(null)}>
+            Back to latest
+          </Button>
+          {writable && (
+            <Button
+              size="xs"
+              disabled={saving || dirty}
+              title={dirty ? "Save or discard your edits first" : undefined}
+              onClick={() => void restore(viewed.version)}
+            >
+              Restore as v{(latest.version ?? 0) + 1}
+            </Button>
+          )}
+        </div>
+      )}
+
       {conflict && (
         <div role="alert" className="flex shrink-0 flex-col gap-2 border-b bg-destructive/5 px-3 py-2 text-sm">
           <p>
-            Someone saved a newer version while you were editing v{conflict.base}. Your edits weren't saved. Reload the latest version (your
+            Someone saved a newer version while you were editing v{conflict.base}. Your edits weren&apos;t saved. Reload the latest version (your
             edits are discarded) or save your edits as a separate copy.
           </p>
           <div className="flex gap-2">

@@ -18,7 +18,9 @@ import {
   Upload,
   X,
 } from "lucide-react";
+import { Group, Panel, Separator, useDefaultLayout } from "react-resizable-panels";
 import { Button } from "@/components/ui/button";
+import { ContextMenu, ContextMenuContent, ContextMenuItem, ContextMenuSeparator, ContextMenuShortcut, ContextMenuTrigger } from "@/components/ui/context-menu";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -28,10 +30,11 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { ApiRequestError, api } from "@/lib/api";
+import { safeStorage } from "@/lib/browser-storage";
+import { openContextMenuFromKeyboard } from "@/lib/context-menu-key";
 import { cn } from "@/lib/utils";
 import { DeleteDialog } from "./delete-dialog";
 import { NameDialog } from "./name-dialog";
-import { VersionHistoryDialog } from "./version-history-dialog";
 
 /**
  * File Explorer (PR-5.1 to PR-5.6, PR-5.9): the current workbench's logical folder tree, loaded one folder at a time,
@@ -44,6 +47,10 @@ interface Props {
   canWrite: boolean;
   /** Opens a file in the Result Viewer (Enter or double-click on a file). */
   onOpenFile?: (file: ApiFile) => void;
+  /** Opens a file in the Result Viewer with its version picker (the "Version history" action). */
+  onOpenVersions?: (file: ApiFile) => void;
+  /** Browser-storage key for the own/shared split (per user, PR-6.2). */
+  layoutStorageKey: string;
   /** Bumped by the parent when files changed elsewhere (saves in the viewer, agent output). Hook point for PR-5.7. */
   refreshSignal?: number;
 }
@@ -75,10 +82,10 @@ interface Entry {
   file?: ApiFile;
 }
 
-type DialogState = { kind: "new-folder" } | { kind: "rename" | "copy" | "delete" | "history"; entry: Entry } | null;
+type DialogState = { kind: "new-folder" } | { kind: "rename" | "copy" | "delete"; entry: Entry } | null;
 type Notice = { kind: "status" | "error"; text: string } | null;
 
-export function FileExplorer({ workbenchId, canWrite, onOpenFile, refreshSignal = 0 }: Props) {
+export function FileExplorer({ workbenchId, canWrite, onOpenFile, onOpenVersions, layoutStorageKey, refreshSignal = 0 }: Props) {
   const [listings, setListings] = useState<Record<string, FolderListing>>({});
   const [loadError, setLoadError] = useState<string | null>(null);
   const [expanded, setExpanded] = useState<ReadonlySet<string>>(new Set());
@@ -93,6 +100,9 @@ export function FileExplorer({ workbenchId, canWrite, onOpenFile, refreshSignal 
   const [sharedChildren, setSharedChildren] = useState<Record<string, FolderListing>>({});
   const fileInput = useRef<HTMLInputElement>(null);
   const loadedKeys = useRef<Set<string>>(new Set());
+  /** Entries rendered in this pass, by ID, so a right-click can find the item it landed on. */
+  const entryIndex = useRef(new Map<string, Entry>());
+  const split = useDefaultLayout({ id: layoutStorageKey, panelIds: ["own", "shared"], storage: safeStorage });
 
   /** Re-fetches one folder of this workbench. */
   const refresh = useCallback(
@@ -228,8 +238,10 @@ export function FileExplorer({ workbenchId, canWrite, onOpenFile, refreshSignal 
   const writable = (entry: Entry | null): entry is Entry => !!entry && canWrite && !entry.shared;
 
   /** Keyboard shortcuts on a focused tree item: F2 renames, Delete removes (both with a dialog). */
-  const itemKeys = (entry: Entry) => (e: KeyboardEvent) => {
-    if (e.target !== e.currentTarget || !writable(entry)) return;
+  const itemKeys = (entry: Entry) => (e: KeyboardEvent<HTMLElement>) => {
+    if (e.target !== e.currentTarget) return;
+    if (openContextMenuFromKeyboard(e)) return;
+    if (!writable(entry)) return;
     if (e.key === "F2") {
       e.preventDefault();
       setSelected(entry);
@@ -334,10 +346,12 @@ export function FileExplorer({ workbenchId, canWrite, onOpenFile, refreshSignal 
           const entry: Entry = { kind: "folder", id: folder.id, name: folder.name ?? "", path: folder.path ?? "/", parent: place, shared: opts.shared };
           const self: Place = { key: folder.id, path: entry.path };
           const child = opts.childListing(folder);
+          entryIndex.current.set(folder.id, entry);
           return (
             <FolderItem
               key={folder.id}
               name={entry.name}
+              entryId={folder.id}
               level={level}
               open={expanded.has(folder.id)}
               selected={selected?.id === folder.id}
@@ -355,10 +369,12 @@ export function FileExplorer({ workbenchId, canWrite, onOpenFile, refreshSignal 
         })}
         {files.map((file, index) => {
           const entry: Entry = { kind: "file", id: file.id, name: file.name ?? "", path: file.path ?? "", parent: place, shared: opts.shared, file };
+          entryIndex.current.set(file.id, entry);
           return (
             <FileItem
               key={file.id}
               file={file}
+              entryId={file.id}
               level={level}
               selected={selected?.id === file.id}
               dimmed={dragging?.id === file.id || moving?.id === file.id}
@@ -387,9 +403,92 @@ export function FileExplorer({ workbenchId, canWrite, onOpenFile, refreshSignal 
     return () => window.removeEventListener("keydown", onKey);
   }, [isMoving]);
 
+  /**
+   * Actions for an item (or, with no item, for the folder under the pointer), shared by the toolbar's Actions menu
+   * and the right-click menu so both always offer the same thing.
+   */
+  const actionItems = (entry: Entry | null, kit: MenuKit): ReactNode => {
+    const { Item, Separator: Sep, Shortcut } = kit;
+    if (!entry) {
+      return canWrite ? (
+        <>
+          <Item onSelect={() => fileInput.current?.click()}>
+            <Upload aria-hidden /> Upload file…
+          </Item>
+          <Item onSelect={() => setDialog({ kind: "new-folder" })}>
+            <FolderPlus aria-hidden /> New folder…
+          </Item>
+        </>
+      ) : (
+        <Item disabled>No actions: you can view this workbench</Item>
+      );
+    }
+    const editableEntry = writable(entry);
+    const items: ReactNode[] = [];
+    if (entry.kind === "file" && entry.file) {
+      items.push(
+        <Item key="open" onSelect={() => openFile(entry)}>
+          <FileText aria-hidden /> Open
+          <Shortcut>Enter</Shortcut>
+        </Item>,
+        <Item key="history" onSelect={() => entry.file && onOpenVersions?.(entry.file)}>
+          <History aria-hidden /> Version history
+        </Item>,
+      );
+    }
+    if (editableEntry) {
+      if (entry.kind === "folder") {
+        items.push(
+          <Item key="upload" onSelect={() => fileInput.current?.click()}>
+            <Upload aria-hidden /> Upload file here…
+          </Item>,
+          <Item key="new" onSelect={() => setDialog({ kind: "new-folder" })}>
+            <FolderPlus aria-hidden /> New folder here…
+          </Item>,
+        );
+      }
+      if (items.length) items.push(<Sep key="sep1" />);
+      items.push(
+        <Item key="rename" onSelect={() => setDialog({ kind: "rename", entry })}>
+          <Pencil aria-hidden /> Rename…
+          <Shortcut>F2</Shortcut>
+        </Item>,
+        <Item key="move" onSelect={() => (setMoving(entry), setNotice(null))}>
+          <FolderInput aria-hidden /> Move…
+        </Item>,
+      );
+      if (entry.kind === "file") {
+        items.push(
+          <Item key="copy" onSelect={() => setDialog({ kind: "copy", entry })}>
+            <Copy aria-hidden /> Make a copy…
+          </Item>,
+        );
+      }
+      items.push(
+        <Sep key="sep2" />,
+        <Item key="delete" variant="destructive" onSelect={() => setDialog({ kind: "delete", entry })}>
+          <Trash2 aria-hidden /> Delete…
+          <Shortcut>Del</Shortcut>
+        </Item>,
+      );
+    }
+    if (items.length === 0) items.push(<Item key="none" disabled>No actions for this folder</Item>);
+    return items;
+  };
+
+  /** Right-click (or Shift+F10 / the context-menu key) selects the item under it before the menu opens. */
+  const [menuEntry, setMenuEntry] = useState<Entry | null>(null);
+  const onContextMenuCapture = (e: React.MouseEvent) => {
+    const li = (e.target as HTMLElement).closest<HTMLElement>("[data-entry-id]");
+    const entry = li ? (entryIndex.current.get(li.dataset.entryId!) ?? null) : null;
+    setMenuEntry(entry);
+    if (entry) setSelected(entry);
+  };
+
   const hasShared = (shared?.folders?.length ?? 0) + (shared?.files?.length ?? 0) > 0;
   const canEditSelected = writable(selected);
   const showHistory = selected?.kind === "file";
+  entryIndex.current = new Map();
 
   return (
     <div className="flex h-full flex-col text-sm">
@@ -424,41 +523,7 @@ export function FileExplorer({ workbenchId, canWrite, onOpenFile, refreshSignal 
             </DropdownMenuTrigger>
             {selected && (
               <DropdownMenuContent align="start" className="w-52">
-                {canEditSelected && (
-                  <>
-                    <DropdownMenuItem onSelect={() => setDialog({ kind: "rename", entry: selected })}>
-                      <Pencil aria-hidden /> Rename…
-                      <DropdownMenuShortcut>F2</DropdownMenuShortcut>
-                    </DropdownMenuItem>
-                    <DropdownMenuItem
-                      onSelect={() => {
-                        setMoving(selected);
-                        setNotice(null);
-                      }}
-                    >
-                      <FolderInput aria-hidden /> Move…
-                    </DropdownMenuItem>
-                    {selected.kind === "file" && (
-                      <DropdownMenuItem onSelect={() => setDialog({ kind: "copy", entry: selected })}>
-                        <Copy aria-hidden /> Make a copy…
-                      </DropdownMenuItem>
-                    )}
-                  </>
-                )}
-                {showHistory && (
-                  <DropdownMenuItem onSelect={() => setDialog({ kind: "history", entry: selected })}>
-                    <History aria-hidden /> Version history
-                  </DropdownMenuItem>
-                )}
-                {canEditSelected && (
-                  <>
-                    <DropdownMenuSeparator />
-                    <DropdownMenuItem variant="destructive" onSelect={() => setDialog({ kind: "delete", entry: selected })}>
-                      <Trash2 aria-hidden /> Delete…
-                      <DropdownMenuShortcut>Del</DropdownMenuShortcut>
-                    </DropdownMenuItem>
-                  </>
-                )}
+                {actionItems(selected, { Item: DropdownMenuItem, Separator: DropdownMenuSeparator, Shortcut: DropdownMenuShortcut })}
               </DropdownMenuContent>
             )}
           </DropdownMenu>
@@ -522,10 +587,16 @@ export function FileExplorer({ workbenchId, canWrite, onOpenFile, refreshSignal 
         )}
       </div>
 
-      <div className="min-h-0 flex-1 overflow-auto">
+      <ContextMenu>
+        <ContextMenuTrigger asChild>
+          <div className="min-h-0 flex-1" onContextMenuCapture={onContextMenuCapture} data-testid="explorer-body">
+            {hasShared ? (
+              <Group id="explorer-split" orientation="vertical" className="h-full" defaultLayout={split.defaultLayout} onLayoutChanged={split.onLayoutChanged}>
+                <Panel id="own" defaultSize="70%" minSize="20%">
+                  <div className="h-full overflow-auto">
         <div
           data-testid="explorer-root-drop"
-          className={cn("py-1", dragging && "select-none", dropKey === ROOT && "bg-accent/50 ring-1 ring-inset ring-ring/40")}
+          className={cn("min-h-full py-1", dragging && "select-none", dropKey === ROOT && "bg-accent/50 ring-1 ring-inset ring-ring/40")}
           {...dropHandlers(ROOT_PLACE)}
         >
           {loadError ? (
@@ -545,8 +616,12 @@ export function FileExplorer({ workbenchId, canWrite, onOpenFile, refreshSignal 
           )}
         </div>
 
-        {hasShared && (
-          <section aria-labelledby="shared-heading" className="border-t pt-1.5 pb-2">
+                  </div>
+                </Panel>
+                <Separator className="h-px bg-border transition-colors hover:bg-ring data-[separator=active]:bg-ring" aria-label="Resize shared section" />
+                <Panel id="shared" defaultSize="30%" minSize="10%">
+                  <div className="h-full overflow-auto">
+          <section aria-labelledby="shared-heading" className="pt-1.5 pb-2">
             <h3 id="shared-heading" className="flex items-center justify-between px-3 pb-1 text-xs font-medium text-muted-foreground">
               Shared with this workbench
               <span className="font-normal">Read-only</span>
@@ -563,8 +638,41 @@ export function FileExplorer({ workbenchId, canWrite, onOpenFile, refreshSignal 
               })}
             </ul>
           </section>
-        )}
-      </div>
+                  </div>
+                </Panel>
+              </Group>
+            ) : (
+              <div className="h-full overflow-auto">
+        <div
+          data-testid="explorer-root-drop"
+          className={cn("min-h-full py-1", dragging && "select-none", dropKey === ROOT && "bg-accent/50 ring-1 ring-inset ring-ring/40")}
+          {...dropHandlers(ROOT_PLACE)}
+        >
+          {loadError ? (
+            <p role="alert" className="px-3 py-2 text-xs text-destructive">
+              Couldn't load files: {loadError}. Reload the page to try again.
+            </p>
+          ) : (
+            // Bottom padding keeps empty space to drop on, which moves items to the top level.
+            <ul role="tree" aria-label="Workbench files" className="pb-6" onKeyDown={onTreeKeyDown}>
+              {renderListing(listings[ROOT], ROOT_PLACE, 1, {
+                shared: false,
+                emptyText: canWrite ? "No files yet. Upload a file or drop one here." : "This workbench has no files yet.",
+                childListing: (f) => listings[f.id],
+                load: (f) => () => refresh(f.id),
+              })}
+            </ul>
+          )}
+        </div>
+
+              </div>
+            )}
+          </div>
+        </ContextMenuTrigger>
+        <ContextMenuContent className="w-56">
+          {actionItems(menuEntry, { Item: ContextMenuItem, Separator: ContextMenuSeparator, Shortcut: ContextMenuShortcut })}
+        </ContextMenuContent>
+      </ContextMenu>
 
       {canWrite && (
         <NameDialog
@@ -643,18 +751,16 @@ export function FileExplorer({ workbenchId, canWrite, onOpenFile, refreshSignal 
           }}
         />
       )}
-      {dialog?.kind === "history" && (
-        <VersionHistoryDialog
-          open
-          onOpenChange={(o) => !o && setDialog(null)}
-          fileId={dialog.entry.id}
-          name={dialog.entry.name}
-          canRestore={writable(dialog.entry)}
-          onRestored={() => void refreshLoaded()}
-        />
-      )}
+
     </div>
   );
+}
+
+/** The pieces of a menu, so one item list renders in both a dropdown and a context menu. */
+interface MenuKit {
+  Item: typeof DropdownMenuItem | typeof ContextMenuItem;
+  Separator: typeof DropdownMenuSeparator | typeof ContextMenuSeparator;
+  Shortcut: typeof DropdownMenuShortcut | typeof ContextMenuShortcut;
 }
 
 type DragProps = Partial<{
@@ -680,12 +786,14 @@ function FolderItem({
   dimmed,
   dropTarget,
   tabbable,
+  entryId,
   onToggle,
   onKeys,
   children,
   ...drag
 }: {
   tabbable: boolean;
+  entryId: string;
   name: string;
   level: number;
   open: boolean;
@@ -693,10 +801,10 @@ function FolderItem({
   dimmed: boolean;
   dropTarget: boolean;
   onToggle: () => void;
-  onKeys: (e: KeyboardEvent) => void;
+  onKeys: (e: KeyboardEvent<HTMLElement>) => void;
   children: ReactNode;
 } & DragProps) {
-  const onKeyDown = (e: KeyboardEvent) => {
+  const onKeyDown = (e: KeyboardEvent<HTMLElement>) => {
     onKeys(e);
     if (e.defaultPrevented || e.target !== e.currentTarget) return;
     if (e.key === "Enter" || e.key === " " || (e.key === "ArrowRight" && !open) || (e.key === "ArrowLeft" && open)) {
@@ -707,7 +815,7 @@ function FolderItem({
   const Chevron = open ? ChevronDown : ChevronRight;
   const Icon = open ? FolderOpen : FolderIcon;
   return (
-    <li role="treeitem" aria-label={name} aria-level={level} aria-expanded={open} aria-selected={selected} tabIndex={tabbable ? 0 : -1} onKeyDown={onKeyDown} className={itemClass} {...drag}>
+    <li role="treeitem" data-entry-id={entryId} aria-label={name} aria-level={level} aria-expanded={open} aria-selected={selected} tabIndex={tabbable ? 0 : -1} onKeyDown={onKeyDown} className={itemClass} {...drag}>
       <div onClick={onToggle} style={indent(level)} className={cn(rowClass(selected, dimmed), dropTarget && "bg-accent ring-1 ring-ring/60")}>
         <Chevron className="size-3.5 shrink-0 text-muted-foreground" aria-hidden />
         <Icon className="size-4 shrink-0 text-muted-foreground" aria-hidden />
@@ -726,21 +834,23 @@ function FileItem({
   selected,
   dimmed,
   tabbable,
+  entryId,
   onSelect,
   onOpen,
   onKeys,
   ...drag
 }: {
   tabbable: boolean;
+  entryId: string;
   file: ApiFile;
   level: number;
   selected: boolean;
   dimmed: boolean;
   onSelect: () => void;
   onOpen: () => void;
-  onKeys: (e: KeyboardEvent) => void;
+  onKeys: (e: KeyboardEvent<HTMLElement>) => void;
 } & DragProps) {
-  const onKeyDown = (e: KeyboardEvent) => {
+  const onKeyDown = (e: KeyboardEvent<HTMLElement>) => {
     onKeys(e);
     if (e.defaultPrevented || e.target !== e.currentTarget) return;
     if (e.key === "Enter") {
@@ -752,7 +862,7 @@ function FileItem({
     }
   };
   return (
-    <li role="treeitem" aria-label={file.name} aria-level={level} aria-selected={selected} tabIndex={tabbable ? 0 : -1} onKeyDown={onKeyDown} className={itemClass} {...drag}>
+    <li role="treeitem" data-entry-id={entryId} aria-label={file.name} aria-level={level} aria-selected={selected} tabIndex={tabbable ? 0 : -1} onKeyDown={onKeyDown} className={itemClass} {...drag}>
       <div onClick={onSelect} onDoubleClick={onOpen} style={indent(level, 18)} className={rowClass(selected, dimmed)}>
         <FileText className="size-4 shrink-0 text-muted-foreground" aria-hidden />
         <span className="min-w-0 flex-1 truncate" title={file.name}>

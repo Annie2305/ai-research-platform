@@ -92,7 +92,16 @@ export default function WorkbenchPage() {
           <span className="text-xs text-muted-foreground" data-testid="current-role">{current.my_role}</span>
         </>
       }
-      explorer={<FileExplorer workbenchId={current.id} canWrite={canWrite} onOpenFile={viewerTabs.open} refreshSignal={filesChanged} />}
+      explorer={(
+        <FileExplorer
+          workbenchId={current.id}
+          canWrite={canWrite}
+          onOpenFile={viewerTabs.open}
+          onOpenVersions={viewerTabs.openVersions}
+          layoutStorageKey={storageKeys.explorerLayout(me.id ?? "anonymous")}
+          refreshSignal={filesChanged}
+        />
+      )}
       threads={
         <ChatThreads
           workbenchId={current.id}
@@ -100,11 +109,13 @@ export default function WorkbenchPage() {
           activeSessionId={activeSessionId}
           onSelect={setActiveSessionId}
           onCreate={() => void createChat()}
+          onDeleted={(id) => setActiveSessionId((current) => (current === id ? null : current))}
+          onRenamed={bumpSessions}
           refreshSignal={sessionsChanged}
         />
       }
       viewer={<ResultViewer workbenchId={current.id} canWrite={canWrite} tabs={viewerTabs} onSaved={() => setFilesChanged((n) => n + 1)} />}
-      chat={<ChatPanel sessionId={activeSessionId} canWrite={canWrite} onCreate={() => void createChat()} onSessionChanged={bumpSessions} />}
+      chat={<ChatPanel sessionId={activeSessionId} canWrite={canWrite} refreshSignal={sessionsChanged} onCreate={() => void createChat()} onSessionChanged={bumpSessions} />}
     />
   );
 }

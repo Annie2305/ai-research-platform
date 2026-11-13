@@ -23,5 +23,6 @@ export const safeStorage = {
 export const storageKeys = {
   layout: (userId: string) => `arp:layout:${userId}`,
   sidebarLayout: (userId: string) => `arp:layout-sidebar:${userId}`,
+  explorerLayout: (userId: string) => `arp:layout-explorer:${userId}`,
   lastWorkbench: (userId: string) => `arp:last-workbench:${userId}`,
 };

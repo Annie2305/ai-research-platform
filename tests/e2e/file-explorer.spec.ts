@@ -147,6 +147,7 @@ test.describe("moving items (ticket 02, PR-5.3)", () => {
     await item(page, src).dragTo(item(page, dst).locator("> div"));
     await expect(item(page, src)).toHaveAttribute("aria-level", "2");
     const rootDrop = page.getByTestId("explorer-root-drop");
+    await rootDrop.evaluate((el) => (el.parentElement!.scrollTop = el.parentElement!.scrollHeight)); // the empty space is at the bottom
     const box = (await rootDrop.boundingBox())!;
     await item(page, src).dragTo(rootDrop, { targetPosition: { x: 20, y: box.height - 8 } });
     await expect(page.getByRole("status").filter({ hasText: /^Moved / })).toHaveText(`Moved ${src} to /.`);
@@ -278,7 +279,7 @@ test.describe("managing files (ticket 02)", () => {
     await expect(item(page, dir)).toHaveCount(0);
   });
 
-  test("shows version history with size, time and source, and restores an old version as a new one", async ({ page }) => {
+  test("Version history opens the file in the viewer with its version picker", async ({ page }) => {
     const dir = unique("hist");
     const workbenchId = await seedFile(page, `/${dir}/notes.txt`, "first");
     await page.request.post(`/api/v1/workbenches/${workbenchId}/files`, {
@@ -290,20 +291,13 @@ test.describe("managing files (ticket 02)", () => {
     await item(page, "notes.txt").click();
     await runAction(page, "Version history");
 
-    const history = page.getByRole("dialog", { name: "Version history" });
-    const rows = history.getByTestId("version-row");
-    await expect(rows).toHaveCount(2);
-    await expect(rows.nth(0)).toContainText("v2");
-    await expect(rows.nth(0)).toContainText("7 B");
-    await expect(rows.nth(1)).toContainText("5 B");
-    await expect(rows.nth(1)).toContainText("Uploaded or edited");
-
-    await history.getByRole("button", { name: "Restore v1" }).click();
-    await expect(history.getByRole("status")).toHaveText("Restored v1 as v3.");
-    await expect(rows).toHaveCount(3);
-    await expect(rows.nth(0)).toContainText("Restored from v1");
-    await page.keyboard.press("Escape");
-    await expect(item(page, "notes.txt")).toContainText(/v3$/);
+    const options = page.getByTestId("version-option");
+    await expect(options).toHaveCount(2);
+    await expect(options.nth(0)).toContainText("v2");
+    await expect(options.nth(0)).toContainText("7\u00a0B");
+    await expect(options.nth(1)).toContainText("Uploaded or edited");
+    await page.keyboard.press("Escape"); // the open picker hides the rest of the page from the accessibility tree
+    await expect(page.getByRole("tab", { name: /^notes\.txt/ })).toHaveAttribute("aria-selected", "true");
   });
 
   test("lists shared resources in a separate read-only section", async ({ page }) => {
@@ -317,9 +311,11 @@ test.describe("managing files (ticket 02)", () => {
     await shared.getByRole("treeitem", { name: "material-properties.csv", exact: true }).click();
     await expect(page.getByTestId("explorer-target")).toHaveText("Shared: material-properties.csv (read-only)");
     await page.getByRole("button", { name: "Actions for material-properties.csv" }).click();
-    await expect(page.getByRole("menuitem")).toHaveText(["Version history"]);
+    await expect(page.getByRole("menuitem")).toHaveText([/Open/, /Version history/]);
     await page.getByRole("menuitem", { name: "Version history" }).click();
-    await expect(page.getByRole("dialog", { name: "Version history" }).getByRole("button", { name: /^Restore/ })).toHaveCount(0);
+    await page.getByTestId("version-option").first().click();
+    await expect(page.getByTestId("panel-viewer").getByRole("button", { name: "Edit", exact: true })).toHaveCount(0);
+    await expect(page.getByTestId("panel-viewer").getByRole("button", { name: "Save" })).toHaveCount(0);
   });
 
   test("a viewer gets version history only: no rename, move, copy, delete or restore", async ({ page }) => {
@@ -327,7 +323,7 @@ test.describe("managing files (ticket 02)", () => {
     await item(page, "protocols").click();
     await item(page, "reflow-profile.md").click();
     await page.getByRole("button", { name: "Actions for reflow-profile.md" }).click();
-    await expect(page.getByRole("menuitem")).toHaveText(["Version history"]);
+    await expect(page.getByRole("menuitem")).toHaveText([/Open/, /Version history/]);
     await page.keyboard.press("Escape");
     await item(page, "reflow-profile.md").focus();
     await page.keyboard.press("F2");
@@ -354,4 +350,58 @@ test("navigates the tree with the keyboard: one Tab stop, arrows, Home and End",
   await expect(item(page, "protocols")).toBeFocused();
   await page.keyboard.press("End");
   await expect(item(page, "reflow-profile.md")).toBeFocused();
+});
+
+test.describe("right-click menus and the shared split (ticket 37)", () => {
+  test("right-clicking a file opens its actions; right-clicking empty space offers upload and new folder", async ({ page }) => {
+    const dir = unique("ctx");
+    await seedFile(page, `/${dir}/report.txt`, "x");
+    await item(page, dir).click();
+    await item(page, "report.txt").click({ button: "right" });
+    const menu = page.getByRole("menu");
+    await expect(menu.getByRole("menuitem")).toHaveText([/Open/, /Version history/, /Rename…/, /Move…/, /Make a copy…/, /Delete…/]);
+    await expect(page.locator('[data-entry-id][aria-label="report.txt"]')).toHaveAttribute("aria-selected", "true");
+    await menu.getByRole("menuitem", { name: /^Rename…/ }).click();
+    await page.getByLabel("File name", { exact: true }).fill("renamed.txt");
+    await page.getByRole("button", { name: "Rename" }).click();
+    await expect(item(page, "renamed.txt")).toBeVisible();
+
+    await item(page, dir).locator("> div").click({ button: "right" }); // the folder's own row, not its children
+    await expect(page.getByRole("menu").getByRole("menuitem", { name: "New folder here…" })).toBeVisible();
+    await page.keyboard.press("Escape");
+
+    const body = page.getByTestId("explorer-root-drop");
+    await body.evaluate((el) => (el.parentElement!.scrollTop = el.parentElement!.scrollHeight));
+    const box = (await body.boundingBox())!;
+    await body.click({ button: "right", position: { x: 20, y: box.height - 6 } });
+    await expect(page.getByRole("menu").getByRole("menuitem")).toHaveText([/Upload file…/, /New folder…/]);
+  });
+
+  test("the keyboard opens the same menu (Shift+F10)", async ({ page }) => {
+    await openWorkbench(page, "CoWoS-AP6");
+    await item(page, "notes").focus();
+    await page.keyboard.press("Shift+F10");
+    await expect(page.getByRole("menu").getByRole("menuitem", { name: /^Rename…/ })).toBeVisible();
+  });
+
+  test("a viewer's right-click menu has read actions only", async ({ page }) => {
+    await openWorkbench(page, "Shared Methods");
+    await item(page, "protocols").click();
+    await item(page, "reflow-profile.md").click({ button: "right" });
+    await expect(page.getByRole("menu").getByRole("menuitem")).toHaveText([/Open/, /Version history/]);
+  });
+
+  test("the divider between own files and the shared section can be dragged, and is remembered", async ({ page }) => {
+    await openWorkbench(page, "CoWoS-AP6");
+    const shared = page.getByRole("tree", { name: "Shared with this workbench" });
+    await expect(shared).toBeVisible();
+    const divider = page.getByRole("separator", { name: "Resize shared section" });
+    const before = (await shared.boundingBox())!.y;
+    await divider.focus();
+    for (let i = 0; i < 5; i++) await page.keyboard.press("ArrowUp");
+    await expect.poll(async () => (await shared.boundingBox())!.y).toBeLessThan(before - 10);
+    const moved = (await shared.boundingBox())!.y;
+    await page.reload();
+    await expect.poll(async () => Math.abs((await shared.boundingBox())!.y - moved)).toBeLessThan(3);
+  });
 });

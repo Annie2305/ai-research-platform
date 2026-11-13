@@ -35,6 +35,17 @@ S-004,105,0.29,24.4
 S-005,110,0.26,22.8
 `;
 
+const PROCESS_FLOW_MD = `# Underfill process flow (synthetic)
+
+\`\`\`mermaid
+flowchart LR
+  A[Dispense] --> B[Capillary flow]
+  B --> C{Voids?}
+  C -- no --> D[Cure at 150 °C]
+  C -- yes --> A
+\`\`\`
+`;
+
 const SAMPLE_MD = `# Underfill notes (synthetic)
 
 - Viscosity falls as temperature rises.
@@ -133,6 +144,7 @@ export function seed(store: Store): SeedIds {
   const ap6 = store.createWorkbench(researcher, "CoWoS-AP6").id;
   store.writeFile(researcher, ap6, "/data/sample.csv", Buffer.from(SAMPLE_CSV));
   store.writeFile(researcher, ap6, "/notes/readme.md", Buffer.from(SAMPLE_MD));
+  store.writeFile(researcher, ap6, "/notes/process-flow.md", Buffer.from(PROCESS_FLOW_MD));
   store.writeFile(researcher, ap6, "/reports/hostile.html", Buffer.from(HOSTILE_HTML));
   store.writeFile(researcher, ap6, "/figures/hostile.svg", Buffer.from(HOSTILE_SVG));
   store.writeFile(researcher, ap6, "/figures/chart.png", makePng(64, 40, [79, 124, 172]));

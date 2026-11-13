@@ -36,6 +36,7 @@ test("Phase 1 demo: switch, browse, upload, edit and save, preview, chat", async
   // 3. Open it, edit a cell and save a new version.
   await item(page, name).dblclick();
   const panel = activePanel(page);
+  await panel.getByRole("button", { name: "Edit", exact: true }).click();
   await panel.getByRole("textbox", { name: "Row 2, flow_time_s" }).fill("26.4");
   await panel.getByRole("button", { name: "Save" }).click();
   await expect(panel.getByTestId("version-info")).toHaveText(/^v2, /);

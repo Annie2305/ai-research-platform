@@ -89,6 +89,10 @@ export const api = {
   listSessions: (workbenchId: string) => request<Session[]>(`/api/v1/workbenches/${encodeURIComponent(workbenchId)}/sessions`),
   createSession: (workbenchId: string) =>
     request<Session>("/api/v1/sessions", { method: "POST", body: JSON.stringify({ workbench_id: workbenchId }) }),
+  renameSession: (sessionId: string, title: string) =>
+    request<Session>(`/api/v1/sessions/${encodeURIComponent(sessionId)}`, { method: "PATCH", body: JSON.stringify({ title }) }),
+  /** Soft delete: the transcript and runs stay for lineage; refused with `run_active` during a run. */
+  deleteSession: (sessionId: string) => request<void>(`/api/v1/sessions/${encodeURIComponent(sessionId)}`, { method: "DELETE" }),
   getSession: (sessionId: string) => request<Session>(`/api/v1/sessions/${encodeURIComponent(sessionId)}`),
   transcript: (sessionId: string) =>
     request<{ items?: TranscriptEntry[]; next_cursor?: string | null }>(`/api/v1/sessions/${encodeURIComponent(sessionId)}/transcript`),
