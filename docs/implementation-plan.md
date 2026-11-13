@@ -36,6 +36,29 @@ Depends on: Phase 0 sign-off. Doesn't depend on any spike.
 5. Mock chat that renders transcript entries and SSE `RunEvent`s.
 6. Playwright: primary workflows, plus AC-05's hostile fixtures against the mock content origin.
 
+| Item | Status (2026-11-14) | Evidence |
+|---|---|---|
+| 1. Generated client and mock server | Done | Slice 1 (`77fd758`). Mock API extended per ticket; responses typed by `@arp/shared-types`. |
+| 2. Shell: three resizable panels, workbench switcher | Done | Slice 2 (`9328ae7`). The left column also holds Chat threads under the File Explorer (Product Owner decision, ticket 05). |
+| 3. Explorer: tree, upload, create, rename, move, copy, delete, history, restore, shared section | Done | Tickets 01 (`32ae5f2`) and 02 (`37dce6e`) |
+| 4. Result Viewer: tabs, CSV/MD/TXT editing, PDF with scripting off, isolated HTML/SVG/PNG/JPEG previews | Done | Tickets 03 (`e373380`) and 04 (`e4879c9`) |
+| 5. Mock chat: transcript entries, SSE `RunEvent`s, cancel, resume, `run_active`, `context_exceeded` | Done | Ticket 05 (`c5bc138`) |
+| 6. Playwright: primary workflows and AC-05 hostile fixtures | Done | Ticket 06: demo path `tests/e2e/demo.spec.ts`, AC-05 `tests/e2e/previews.spec.ts` (`e873b43`, `16237c4`) |
+
+**Exit check on a clean checkout** (fresh `git clone` and `npm ci`, commit `16237c4`, 2026-11-14):
+
+| Check | Command | Result |
+|---|---|---|
+| Typecheck (all workspaces) | `npm run typecheck` | exit 0 |
+| Mock API (HTTP seam) | `npm test` | 39 / 39 passed |
+| E2E (Playwright, Chromium) | `npm run test:e2e` | 52 / 52 passed |
+| Production build of the web app | `npm run build -w @arp/web` | succeeded (at `e873b43`; later commits change tests only) |
+| Runtime dependency audit | `npm audit --omit=dev` | 0 vulnerabilities |
+
+**Phase 1 exit: met on 2026-11-14,** pending the Product Owner's review of the running app. Every primary UI workflow runs against the mock services. Phase 2 starts with ticket 07 (decision D-07, `ready-for-human`) and ticket 08 (Pi runtime spikes).
+
+Known limits carried forward (by design in Phase 1): the explorer refreshes after its own and the viewer's writes, not yet from the workbench event stream (PR-5.7); listings aren't paginated; `Idempotency-Key` isn't honoured by the mock; there's no JPEG seed fixture (JPEG shares the PNG path).
+
 ## Phase 2 — Backend and Pi agent
 
 1. API skeleton: request IDs, the error envelope, dev auth with the **kill switch**, membership authorisation.
