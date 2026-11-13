@@ -157,5 +157,8 @@ export function seed(store: Store): SeedIds {
   store.writeFile(outsider, ap3, "/standards/jedec-notes.txt", Buffer.from("Synthetic standards notes.\n"));
   store.addGrant(ap3, { type: "folder", id: store.ensureFolderPath(ap3, "standards") }, { type: "workbench", id: ap6 });
 
+  // A past chat with every transcript entry kind, including an interrupted, repaired turn (PR-3.5a).
+  store.chat.seedPastSession(researcher, ap6);
+
   return { researcher, outsider, ap6, ap3, methods };
 }

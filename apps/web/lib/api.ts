@@ -1,4 +1,4 @@
-import type { ApiError, ContentUrl, File, FileVersion, Folder, FolderListing, User, Workbench, WorkbenchPage } from "@arp/shared-types";
+import type { AgentRun, ApiError, ContentUrl, File, FileVersion, Folder, FolderListing, Session, TranscriptEntry, User, Workbench, WorkbenchPage } from "@arp/shared-types";
 
 /** Typed client for the platform API. Types are generated from platform-api.openapi.yaml (AR-11.5). */
 export class ApiRequestError extends Error {
@@ -85,6 +85,19 @@ export const api = {
       body,
       headers: { "content-type": "application/octet-stream", "if-match": String(baseVersion) },
     }),
+  // ---------------------------------------------------------------- chat (PR-3.x)
+  listSessions: (workbenchId: string) => request<Session[]>(`/api/v1/workbenches/${encodeURIComponent(workbenchId)}/sessions`),
+  createSession: (workbenchId: string) =>
+    request<Session>("/api/v1/sessions", { method: "POST", body: JSON.stringify({ workbench_id: workbenchId }) }),
+  getSession: (sessionId: string) => request<Session>(`/api/v1/sessions/${encodeURIComponent(sessionId)}`),
+  transcript: (sessionId: string) =>
+    request<{ items?: TranscriptEntry[]; next_cursor?: string | null }>(`/api/v1/sessions/${encodeURIComponent(sessionId)}/transcript`),
+  /** Starts an agent run; `run_active` or `context_exceeded` when admission fails. */
+  sendMessage: (sessionId: string, text: string) =>
+    request<AgentRun>(`/api/v1/sessions/${encodeURIComponent(sessionId)}/messages`, { method: "POST", body: JSON.stringify({ text }) }),
+  getRun: (runId: string) => request<AgentRun>(`/api/v1/agent-runs/${encodeURIComponent(runId)}`),
+  cancelRun: (runId: string) => request<AgentRun>(`/api/v1/agent-runs/${encodeURIComponent(runId)}/cancel`, { method: "POST" }),
+  runEventsUrl: (runId: string) => `/api/v1/agent-runs/${encodeURIComponent(runId)}/events`,
   /** Creates the file at `path`, or a new version when it exists. The server assigns the media type (ADR-017). */
   uploadFile: (workbenchId: string, path: string, file: Blob) => {
     const form = new FormData();

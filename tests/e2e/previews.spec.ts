@@ -39,7 +39,8 @@ async function expectNoScriptRan(page: Page, seen: ReturnType<typeof watchForAtt
   expect(seen.popups).toBe(0);
   expect(seen.hostileRequests).toEqual([]);
   expect(page.url()).toBe(appUrl);
-  expect(seen.topNavigations).toEqual([]); // the watch starts after the app loaded: any main-frame navigation is an escape
+  // An escape navigates the top window somewhere else. (Same-URL events, for example right after a reload, aren't escapes.)
+  expect(seen.topNavigations.filter((u) => u !== appUrl)).toEqual([]);
 }
 
 for (const fixture of ["/reports/hostile.html", "/figures/hostile.svg"]) {

@@ -8,18 +8,9 @@ import type { File, FileVersion, Folder, FolderListing, Role, User, Workbench } 
  * Synthetic data only.
  */
 
-export class NotFound extends Error {}
-export class Forbidden extends Error {}
-export class ValidationFailed extends Error {}
-/** 409. `version_conflict` for stale `expected_version`, `conflict` for name clashes (PR-5.6). */
-export class Conflict extends Error {
-  constructor(
-    readonly code: "conflict" | "version_conflict",
-    message: string,
-  ) {
-    super(message);
-  }
-}
+export { Conflict, Forbidden, NotFound, ValidationFailed } from "./errors.ts";
+import { Conflict, Forbidden, NotFound, ValidationFailed } from "./errors.ts";
+import { ChatService } from "./chat.ts";
 
 /** Contract `Name` schema: 1..255 characters, no slash, backslash or NUL. */
 export function validateName(name: string): string {
@@ -101,7 +92,19 @@ export function sniffMediaType(name: string, bytes: Buffer): string {
   return claimed;
 }
 
+export interface StoreOptions {
+  /** Delay between scripted agent-run events in ms (MOCK_RUN_STEP_MS). */
+  runStepMs?: number;
+}
+
 export class Store {
+  /** Chat sessions and scripted agent runs (ticket 05). */
+  readonly chat: ChatService;
+
+  constructor(options: StoreOptions = {}) {
+    this.chat = new ChatService({ roleOf: (u, w) => this.roleOf(u, w), stepMs: options.runStepMs ?? 120 });
+  }
+
   private users = new Map<string, StoredUser>();
   private workbenches = new Map<string, StoredWorkbench>();
   private members = new Map<string, Map<string, Role>>(); // workbench -> user -> role

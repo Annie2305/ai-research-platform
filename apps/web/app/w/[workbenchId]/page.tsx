@@ -4,6 +4,7 @@ import { useCallback, useEffect, useState } from "react";
 import Link from "next/link";
 import { useParams, useRouter } from "next/navigation";
 import type { User, Workbench } from "@arp/shared-types";
+import { ChatPanel } from "@/components/chat/chat-panel";
 import { ChatThreads } from "@/components/chat/chat-threads";
 import { FileExplorer } from "@/components/explorer/file-explorer";
 import { AppShell } from "@/components/shell/app-shell";
@@ -24,6 +25,11 @@ export default function WorkbenchPage() {
   const [state, setState] = useState<State>({ kind: "loading" });
   const viewerTabs = useViewerTabs(workbenchId);
   const [filesChanged, setFilesChanged] = useState(0);
+  const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
+  const [sessionsChanged, setSessionsChanged] = useState(0);
+  const bumpSessions = useCallback(() => setSessionsChanged((n) => n + 1), []);
+
+  useEffect(() => setActiveSessionId(null), [workbenchId]);
 
   const load = useCallback(async () => {
     try {
@@ -59,6 +65,11 @@ export default function WorkbenchPage() {
 
   const { me, workbenches, current } = state;
   const canWrite = current.my_role === "owner" || current.my_role === "editor";
+  const createChat = async () => {
+    const session = await api.createSession(current.id);
+    setActiveSessionId(session.id ?? null);
+    bumpSessions();
+  };
   return (
     <AppShell
       userId={me.id ?? "anonymous"}
@@ -82,17 +93,22 @@ export default function WorkbenchPage() {
         </>
       }
       explorer={<FileExplorer workbenchId={current.id} canWrite={canWrite} onOpenFile={viewerTabs.open} refreshSignal={filesChanged} />}
-      threads={<ChatThreads />}
+      threads={
+        <ChatThreads
+          workbenchId={current.id}
+          canWrite={canWrite}
+          activeSessionId={activeSessionId}
+          onSelect={setActiveSessionId}
+          onCreate={() => void createChat()}
+          refreshSignal={sessionsChanged}
+        />
+      }
       viewer={<ResultViewer workbenchId={current.id} canWrite={canWrite} tabs={viewerTabs} onSaved={() => setFilesChanged((n) => n + 1)} />}
-      chat={<Placeholder>Chat with the agent here (slice 5).</Placeholder>}
+      chat={<ChatPanel sessionId={activeSessionId} canWrite={canWrite} onCreate={() => void createChat()} onSessionChanged={bumpSessions} />}
     />
   );
 }
 
 function Centered({ children }: { children: React.ReactNode }) {
   return <main className="grid h-screen place-content-center gap-2 text-center text-sm text-muted-foreground">{children}</main>;
-}
-
-function Placeholder({ children }: { children: React.ReactNode }) {
-  return <p className="p-4 text-sm text-muted-foreground">{children}</p>;
 }

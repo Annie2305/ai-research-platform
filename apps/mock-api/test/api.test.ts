@@ -1,7 +1,7 @@
 import type { AddressInfo } from "node:net";
 import type { Server } from "node:http";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import type { ApiError, FileVersion, Folder, FolderListing, Workbench, WorkbenchPage } from "@arp/shared-types";
+import type { AgentRun, ApiError, FileVersion, Folder, FolderListing, RunEvent, Session, TranscriptEntry, Workbench, WorkbenchPage } from "@arp/shared-types";
 import { createApiServer, createContentServer } from "../src/http.ts";
 import { seed, type SeedIds } from "../src/seed.ts";
 import { Store } from "../src/store.ts";
@@ -14,7 +14,7 @@ let ids: SeedIds;
 const APP_ORIGIN = "http://localhost:3000";
 
 beforeAll(async () => {
-  const store = new Store();
+  const store = new Store({ runStepMs: 5 });
   ids = seed(store);
   content = createContentServer(store, { appOrigin: APP_ORIGIN, contentOrigin: "pending", defaultUserId: ids.researcher });
   await new Promise<void>((r) => content.listen(0, r));
@@ -479,5 +479,119 @@ describe("File Explorer: rename, copy, delete, history, restore, shared (ticket 
     ]) {
       expect(res.status).toBe(403);
     }
+  });
+});
+
+describe("Mock AI Chat: sessions, streaming, cancel, resume, admission (ticket 05)", () => {
+  const send = (method: string, path: string, body?: unknown, headers: Record<string, string> = {}) =>
+    fetch(apiBase + path, { method, body: body === undefined ? undefined : JSON.stringify(body), headers: { "content-type": "application/json", ...headers } });
+  const newSession = async () => (await (await send("POST", "/api/v1/sessions", { workbench_id: ids.ap6 })).json()) as Session;
+  const message = (sessionId: string, text: string) => send("POST", `/api/v1/sessions/${sessionId}/messages`, { text });
+  const runOf = async (runId: string) => (await (await get(`/api/v1/agent-runs/${runId}`)).json()) as AgentRun & { last_event_cursor: string | null };
+  const settle = async (runId: string) => {
+    for (let i = 0; i < 200; i++) {
+      const r = await runOf(runId);
+      if (r.status !== "running") return r;
+      await new Promise((ok) => setTimeout(ok, 10));
+    }
+    throw new Error("run never settled");
+  };
+  /** Reads an SSE stream to its end and returns [cursor, event] pairs. */
+  const readStream = async (runId: string, lastEventId?: string) => {
+    const r = await fetch(apiBase + `/api/v1/agent-runs/${runId}/events`, { headers: lastEventId ? { "last-event-id": lastEventId } : {} });
+    expect(r.headers.get("content-type")).toMatch(/^text\/event-stream/);
+    const text = await r.text();
+    return text
+      .split("\n\n")
+      .filter((block) => block.includes("data: "))
+      .map((block) => {
+        const id = /^id: (.*)$/m.exec(block)?.[1] ?? "";
+        return [id, JSON.parse(/^data: (.*)$/m.exec(block)![1]!) as RunEvent] as const;
+      });
+  };
+
+  it("lists only the caller's own sessions; other members get not_found on them (PR-3.2)", async () => {
+    const seeded = (await (await get(`/api/v1/workbenches/${ids.ap6}/sessions`)).json()) as Session[];
+    expect(seeded.map((s) => s.title)).toContain("Viscosity trend check");
+    const transcript = (await (await get(`/api/v1/sessions/${seeded.at(-1)!.id}/transcript`)).json()) as { items: TranscriptEntry[] };
+    expect(new Set(transcript.items.map((e) => e.entry_kind))).toEqual(new Set(["user", "assistant", "tool_result", "platform_interruption"]));
+    expect(transcript.items.some((e) => e.status === "repaired")).toBe(true);
+
+    expect((await get(`/api/v1/sessions/${seeded[0]!.id}`, ids.outsider)).status).toBe(404);
+    expect((await get(`/api/v1/workbenches/${ids.ap3}/sessions`)).status).toBe(404);
+  });
+
+  it("streams a scripted run over SSE and commits the transcript", async () => {
+    const s = await newSession();
+    const res = await message(s.id!, "What is in this workbench?");
+    expect(res.status).toBe(202);
+    const run = (await res.json()) as AgentRun;
+    expect(run.status).toBe("running");
+    const events = await readStream(run.id!);
+    const types = events.map(([, e]) => e.type);
+    expect(types[0]).toBe("run_started");
+    expect(types).toContain("text_delta");
+    expect(types).toContain("tool_call_started");
+    expect(types).toContain("tool_call_finished");
+    expect(types.at(-1)).toBe("run_finished");
+    expect(events.map(([id]) => Number(id))).toEqual(events.map((_, i) => i + 1));
+
+    const transcript = (await (await get(`/api/v1/sessions/${s.id}/transcript`)).json()) as { items: TranscriptEntry[] };
+    expect(transcript.items.map((e) => e.entry_kind)).toEqual(["user", "assistant", "tool_result", "assistant"]);
+    const session = (await (await get(`/api/v1/sessions/${s.id}`)).json()) as Session;
+    expect(session.active_run_id).toBeNull();
+    expect(session.title).toBe("What is in this workbench?");
+    expect(session.context!.context_window).toBe(8000);
+    expect(session.context!.last_input_tokens).toBeGreaterThan(0);
+  });
+
+  it("resumes from Last-Event-ID; an unknown cursor gets cursor_expired first", async () => {
+    const s = await newSession();
+    const run = (await (await message(s.id!, "hello")).json()) as AgentRun;
+    await settle(run.id!);
+    const all = await readStream(run.id!);
+    const resumed = await readStream(run.id!, "3");
+    expect(resumed.map(([id]) => id)).toEqual(all.slice(3).map(([id]) => id));
+    const expired = await readStream(run.id!, "9999");
+    expect(expired.map(([, e]) => e.type)).toEqual(["cursor_expired"]);
+  });
+
+  it("rejects a second message while a run is active (run_active) and an oversized one (context_exceeded)", async () => {
+    const s = await newSession();
+    const run = (await (await message(s.id!, "first")).json()) as AgentRun;
+    const second = await message(s.id!, "second");
+    expect(second.status).toBe(409);
+    expect(((await second.json()) as ApiError).code).toBe("run_active");
+    await settle(run.id!);
+
+    const big = await message(s.id!, "x".repeat(40_000));
+    expect(big.status).toBe(409);
+    expect(((await big.json()) as ApiError).code).toBe("context_exceeded");
+  });
+
+  it("cancels a run: status cancelled, interrupted turn repaired, interruption entry, idempotent", async () => {
+    const s = await newSession();
+    const run = (await (await message(s.id!, "please run")).json()) as AgentRun;
+    await new Promise((ok) => setTimeout(ok, 30));
+    const res = await send("POST", `/api/v1/agent-runs/${run.id}/cancel`);
+    expect(res.status).toBe(202);
+    expect(((await res.json()) as AgentRun).status).toBe("cancelled");
+    expect((await send("POST", `/api/v1/agent-runs/${run.id}/cancel`)).status).toBe(202);
+    const events = await readStream(run.id!);
+    expect(events.at(-1)![1].type).toBe("run_cancelled");
+    const transcript = (await (await get(`/api/v1/sessions/${s.id}/transcript`)).json()) as { items: TranscriptEntry[] };
+    expect(transcript.items.at(-1)!.entry_kind).toBe("platform_interruption");
+    expect((await message(s.id!, "again")).status).toBe(202); // the session is free again
+
+    const done = (await (await message((await newSession()).id!, "x")).json()) as AgentRun;
+    await settle(done.id!);
+    const terminal = await send("POST", `/api/v1/agent-runs/${done.id}/cancel`);
+    expect(terminal.status).toBe(409);
+    expect(((await terminal.json()) as ApiError).code).toBe("run_terminal");
+  });
+
+  it("forbids viewers from creating sessions", async () => {
+    const res = await send("POST", "/api/v1/sessions", { workbench_id: ids.methods });
+    expect(res.status).toBe(403);
   });
 });

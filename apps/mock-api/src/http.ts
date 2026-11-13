@@ -139,6 +139,7 @@ function wrap(router: Router, store: Store, config: MockConfig) {
     } catch (e) {
       if (e instanceof NotFound) return sendError(res, 404, "not_found", "Not found", requestId);
       if (e instanceof Forbidden) return sendError(res, 403, "forbidden", "Not allowed", requestId);
+      if (res.headersSent) return void res.end();
       if (e instanceof Conflict) return sendError(res, 409, e.code, e.message, requestId);
       if (e instanceof PayloadTooLarge) return sendError(res, 413, "payload_too_large", "File is too large", requestId);
       if (e instanceof ValidationFailed) {
@@ -239,6 +240,55 @@ export function createApiServer(store: Store, config: MockConfig): Server {
     if (!ifMatch || !Number.isInteger(base) || base < 1) throw new ValidationFailed("If-Match must carry the base version number");
     sendJson(res, 201, store.saveContent(userId, params.fileId!, base, await readBytes(req)));
   });
+  // ---------------------------------------------------------------- sessions and agent runs (ticket 05)
+  r.on("GET", "/api/v1/workbenches/{workbenchId}/sessions", ({ res, params, userId }) =>
+    sendJson(res, 200, store.chat.listSessions(userId, params.workbenchId!)),
+  );
+  r.on("POST", "/api/v1/sessions", async ({ req, res, userId }) => {
+    const body = (await readJson(req)) as { workbench_id?: unknown; title?: unknown };
+    if (typeof body.workbench_id !== "string") throw new ValidationFailed("workbench_id is required");
+    sendJson(res, 201, store.chat.createSession(userId, body.workbench_id, optionalString(body, "title")));
+  });
+  r.on("GET", "/api/v1/sessions/{sessionId}", ({ res, params, userId }) => sendJson(res, 200, store.chat.getSession(userId, params.sessionId!)));
+  r.on("GET", "/api/v1/sessions/{sessionId}/transcript", ({ res, params, userId }) =>
+    sendJson(res, 200, store.chat.transcript(userId, params.sessionId!)),
+  );
+  r.on("POST", "/api/v1/sessions/{sessionId}/messages", async ({ req, res, params, userId }) => {
+    const body = (await readJson(req)) as { text?: unknown };
+    if (typeof body.text !== "string") throw new ValidationFailed("text is required");
+    sendJson(res, 202, store.chat.sendMessage(userId, params.sessionId!, body.text));
+  });
+  r.on("GET", "/api/v1/agent-runs/{runId}", ({ res, params, userId }) => sendJson(res, 200, store.chat.getRun(userId, params.runId!)));
+  r.on("POST", "/api/v1/agent-runs/{runId}/cancel", ({ res, params, userId }) => sendJson(res, 202, store.chat.cancel(userId, params.runId!)));
+  r.on("GET", "/api/v1/agent-runs/{runId}/events", ({ req, res, params, url, userId }) => {
+    // EventSource sends Last-Event-ID on reconnect; `cursor` lets a client start from a known cursor.
+    const cursor = (req.headers["last-event-id"] as string | undefined) ?? url.searchParams.get("cursor") ?? undefined;
+    let open = false;
+    const start = () => {
+      if (open) return;
+      open = true;
+      res.writeHead(200, {
+        "content-type": "text/event-stream; charset=utf-8",
+        "cache-control": "no-cache, no-transform",
+        connection: "keep-alive",
+        "x-accel-buffering": "no",
+      });
+      res.write("retry: 250\n\n");
+    };
+    const detach = store.chat.subscribe(userId, params.runId!, cursor, {
+      send: (id, event) => {
+        start();
+        res.write(`id: ${id}\ndata: ${JSON.stringify(event)}\n\n`);
+      },
+      close: () => {
+        start();
+        res.end();
+      },
+    });
+    start();
+    req.on("close", detach); // a disconnect never cancels the run (PR-3.5a)
+  });
+
   r.on("GET", "/api/v1/workbenches/{workbenchId}/shared", ({ res, params, userId }) =>
     sendJson(res, 200, store.listShared(userId, params.workbenchId!)),
   );

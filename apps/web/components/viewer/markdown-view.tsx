@@ -36,9 +36,9 @@ const components: Components = {
   img: ({ alt }) => <span className="text-muted-foreground">[Image not loaded{alt ? `: ${alt}` : ""}]</span>,
 };
 
-export function MarkdownView({ source }: { source: string }) {
+export function MarkdownView({ source, compact = false }: { source: string; compact?: boolean }) {
   return (
-    <article className="max-w-[72ch] px-6 py-5 text-sm" data-testid="markdown-preview">
+    <article className={compact ? "text-sm [&>*:first-child]:mt-0 [&>*:last-child]:mb-0" : "max-w-[72ch] px-6 py-5 text-sm"} data-testid={compact ? undefined : "markdown-preview"}>
       <Markdown skipHtml urlTransform={safeUrl} components={components}>
         {source}
       </Markdown>

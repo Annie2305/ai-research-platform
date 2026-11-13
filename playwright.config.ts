@@ -31,6 +31,7 @@ export default defineConfig({
         MOCK_CONTENT_PORT: String(CONTENT_PORT),
         APP_ORIGIN: WEB_ORIGIN,
         CONTENT_ORIGIN,
+        MOCK_RUN_STEP_MS: "60",
       },
       reuseExistingServer: false,
       timeout: 60_000,
