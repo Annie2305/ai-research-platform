@@ -243,7 +243,7 @@
 |---|---|
 | **Severity** | Low |
 | **Status** | **Deferred** |
-| **Changed** | [implementation-plan.md](../implementation-plan.md) Phase 0 (listed as pending) |
+| **Changed** | [implementation-plan.md](../implementation-plan.md) Phase 0 (deferral recorded at sign-off, 2026-11-13; owner: Product Owner; due before Phase 5) |
 | **Explanation** | No CI platform has been chosen, so whether a container runtime (socket or DinD) is available can't be verified yet. |
 | **Remaining risk / dependency** | Must be confirmed before Phase 5. If it isn't available, AC-13 runs on a dedicated runner, and that runner falls under RA-01's scope. |
 

@@ -239,11 +239,11 @@ The platform assigns the stored media type from extension and content sniffing. 
 |---|---|
 | **Status** | **Accepted, conditional.** Time-bounded. Applies **only** to the MVP development environment. |
 | **Accepted by** | Product Owner, 2026-11-13 |
-| **Risk owner** | Product Owner (role). **The named individual is to be recorded at Phase 0 sign-off** (open decision D-02 in the spec). |
+| **Risk owner** | **The Product Owner who signed off spec v0.4 accepted personally as the named risk owner on 2026-11-13** (decision D-02, closed). |
 | **Scope** | Local Docker Compose developer environments and CI runners that run the MVP Compose stack, **with synthetic data only**. |
 | **Explicitly out of scope** | Any production, staging, pilot or shared environment; any environment holding non-synthetic data; **the production sandbox runtime, which is NOT approved**. |
 | **Risk** | The Sandbox Manager holds the container runtime socket, which is equivalent to root on the host. A compromised Sandbox Manager, or a sandbox escape followed by lateral movement to it, gives control of the host and therefore of every container on it, including those holding DB and S3 credentials. |
-| **Expiry** | The **earliest** of:<br>(a) the start of any Phase 6 deployment work;<br>(b) any use of non-synthetic data in an environment running this configuration;<br>(c) **2027-05-13** [P], a 6-month review date for the owner to confirm (decision D-02).<br>On expiry without closure, sandbox execution must be disabled (`PYTHON_EXECUTION_ENABLED=false`). |
+| **Expiry** | The **earliest** of:<br>(a) the start of any Phase 6 deployment work;<br>(b) any use of non-synthetic data in an environment running this configuration;<br>(c) **2027-05-13**, confirmed by the risk owner on 2026-11-13 (decision D-02).<br>On expiry without closure, sandbox execution must be disabled (`PYTHON_EXECUTION_ENABLED=false`). |
 
 **Mitigation controls.** All of these are mandatory. Each is verified by the AC listed.
 

@@ -3,7 +3,7 @@
 | | |
 |---|---|
 | **Supersedes** | Specification v0.3 (revision 2), which superseded *Architecture & Technical Specification v0.2* |
-| **Status** | Draft for owner sign-off. Incorporates the resolution of the [v0.3 architecture review](../architecture/architecture-review.md) (R-01 to R-25) and owner decisions A to F (2026-11-13). |
+| **Status** | **Signed off by the Product Owner on 2026-11-13 as the implementation baseline.** Later changes go through an ADR. Incorporates the resolution of the [v0.3 architecture review](../architecture/architecture-review.md) (R-01 to R-25) and owner decisions A to F (2026-11-13). |
 | **Date** | 2026-11-13 |
 | **ADRs** | [ADR-001 to ADR-022](../decisions/initial-adrs.md) |
 | **Architecture** | [Pi integration](../architecture/pi-integration.md) · [Component architecture](../architecture/component-architecture.md) · [Data model](../architecture/data-model.md) · [Security boundaries](../architecture/security-boundaries.md) |
@@ -650,7 +650,7 @@ Defined in [simulator-service.openapi.yaml](../api/simulator-service.openapi.yam
 | ID | Decision | Default in this spec | Blocks |
 |---|---|---|---|
 | **D-01** | Provider attribution header policy (`AGENT_PROVIDER_ATTRIBUTION`: `none` or `pi-default`) | No default. `none` in Compose and CI. | Production LLM use (Phase 6). Not the MVP. |
-| **D-02** | RA-01: named individual risk owner, and confirmation of the 2027-05-13 expiry date | Role: Product Owner. Date [P]. | Phase 0 sign-off |
+| **D-02** | RA-01: named individual risk owner, and confirmation of the 2027-05-13 expiry date | **Decided 2026-11-13:** the Product Owner who signed off v0.4 is the named risk owner. Expiry 2027-05-13 confirmed. | — (closed) |
 | **D-03** | Python limits and timeouts (120 s default / 600 s max job timeout, 2 vCPU, 4 GiB, 512 MiB output, 50 files, 2 concurrent per workbench) | As listed [P] | Phase 5 |
 | **D-04** | Python sandbox image package set (for example numpy, pandas, scipy, matplotlib, …) and the Python version | To be proposed in Phase 5 | Phase 5 |
 | **D-05** | Python output allowlist (`csv tsv txt md json png jpg jpeg svg html pdf`) and committing valid outputs on a non-zero exit | As listed [P] | Phase 5 |

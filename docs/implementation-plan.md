@@ -19,9 +19,11 @@
 | Security and storage assumptions, risk register | Done ([security-boundaries.md](./architecture/security-boundaries.md), RA-01) |
 | ADRs | Done (ADR-001 to ADR-022) |
 | Review resolution | Done ([review-resolution.md](./architecture/review-resolution.md)) |
-| **Owner sign-off of spec v0.4** | **Pending** |
-| **Decisions D-01 to D-08 recorded or deferred with an owner** | **Pending** (D-02 is needed for sign-off) |
-| CI container-runtime availability (R-22) | **Pending.** Needs a CI platform decision. |
+| **Owner sign-off of spec v0.4** | **Done** (2026-11-13) |
+| **Decisions D-01 to D-08 recorded or deferred with an owner** | **Done.** D-02 decided. D-01 and D-08 deferred to Phase 6, D-03 to D-05 to Phase 5, D-06 to Phase 4, D-07 to Phase 2. The Product Owner owns all of them. |
+| CI container-runtime availability (R-22) | **Deferred**, owned by the Product Owner. Must be settled **before Phase 5 starts.** |
+
+**Phase 0 exit: met on 2026-11-13.** Phase 1 may start.
 
 ## Phase 1 — Frontend foundation
 
