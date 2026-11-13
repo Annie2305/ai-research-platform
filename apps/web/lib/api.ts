@@ -1,4 +1,4 @@
-import type { ApiError, File, FileVersion, Folder, FolderListing, User, Workbench, WorkbenchPage } from "@arp/shared-types";
+import type { ApiError, ContentUrl, File, FileVersion, Folder, FolderListing, User, Workbench, WorkbenchPage } from "@arp/shared-types";
 
 /** Typed client for the platform API. Types are generated from platform-api.openapi.yaml (AR-11.5). */
 export class ApiRequestError extends Error {
@@ -66,6 +66,9 @@ export const api = {
   /** Lists a folder of another workbench reached through a folder grant. */
   listSharedFolder: (ownerWorkbenchId: string, folderId: string) =>
     request<FolderListing>(`/api/v1/workbenches/${encodeURIComponent(ownerWorkbenchId)}/files?folder_id=${encodeURIComponent(folderId)}`),
+  /** Short-lived content-origin URL for an isolated preview (ADR-017). `unsupported_media_type` for other types. */
+  createPreviewToken: (fileId: string, versionId: string) =>
+    request<ContentUrl>(`/api/v1/files/${encodeURIComponent(fileId)}/versions/${encodeURIComponent(versionId)}/preview-token`, { method: "POST" }),
   /** Reads a version's bytes as text (the API serves them as an attachment; fetch still reads the body). */
   readVersionText: async (fileId: string, versionId: string) => {
     const res = await fetch(`/api/v1/files/${encodeURIComponent(fileId)}/versions/${encodeURIComponent(versionId)}/content`);
