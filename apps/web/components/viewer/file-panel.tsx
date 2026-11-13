@@ -230,7 +230,7 @@ export function FilePanel({ fileId, workbenchId, canWrite, active, onDirtyChange
             </div>
           )}
           {editable && (
-            <Button size="xs" disabled={!dirty || saving} onClick={() => void save()} title="Save as a new version (Ctrl+S)">
+            <Button size="xs" disabled={!dirty || saving} onClick={() => void save()} title={`Save as a new version (${isMac() ? "⌘\u00a0S" : "Ctrl+S"})`}>
               <Save aria-hidden />
               {saving ? "Saving…" : "Save"}
             </Button>
@@ -260,7 +260,7 @@ export function FilePanel({ fileId, workbenchId, canWrite, active, onDirtyChange
         </div>
       )}
 
-      <div aria-live="polite" className="empty:hidden">
+      <div className="empty:hidden">
         {notice && (
           <p role={notice.kind === "error" ? "alert" : "status"} className={cn("border-b px-3 py-1.5 text-xs", notice.kind === "error" ? "text-destructive" : "text-muted-foreground")}>
             {notice.text}
@@ -272,6 +272,8 @@ export function FilePanel({ fileId, workbenchId, canWrite, active, onDirtyChange
     </div>
   );
 }
+
+const isMac = () => typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform);
 
 function SourceEditor({ label, value, onChange }: { label: string; value: string; onChange: (v: string) => void }) {
   return (

@@ -96,7 +96,7 @@ export function CsvGrid({ name, rows, editable, onChange }: Props) {
               <ChevronLeft aria-hidden />
             </Button>
             <span className="tabular-nums">
-              Page {current + 1} of {pages}
+              Page {numberFormat.format(current + 1)} of {numberFormat.format(pages)}
             </span>
             <Button variant="ghost" size="icon-xs" aria-label="Next page" disabled={current >= pages - 1} onClick={() => setPage(current + 1)}>
               <ChevronRight aria-hidden />

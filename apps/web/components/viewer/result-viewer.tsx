@@ -70,10 +70,21 @@ export function ResultViewer({ workbenchId, canWrite, tabs: t, onSaved }: Props)
     return () => window.removeEventListener("beforeunload", onBeforeUnload);
   }, [anyDirty]);
 
-  const requestClose = (tab: Tab) => (tab.dirty ? setConfirmClose(tab) : t.close(tab.fileId));
+  // After closing, focus moves to the newly active tab instead of dropping to <body>.
+  const focusActiveSoon = () => requestAnimationFrame(() => document.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]')?.focus());
+  const closeNow = (fileId: string) => {
+    t.close(fileId);
+    focusActiveSoon();
+  };
+  const requestClose = (tab: Tab) => (tab.dirty ? setConfirmClose(tab) : closeNow(tab.fileId));
 
   // Arrow keys move between tabs (ARIA tabs pattern, automatic activation).
   const onTabKeyDown = (e: KeyboardEvent, index: number) => {
+    if (e.key === "Delete") {
+      e.preventDefault();
+      requestClose(t.tabs[index]!);
+      return;
+    }
     const delta = e.key === "ArrowRight" ? 1 : e.key === "ArrowLeft" ? -1 : 0;
     if (!delta) return;
     e.preventDefault();
@@ -101,6 +112,7 @@ export function ResultViewer({ workbenchId, canWrite, tabs: t, onSaved }: Props)
           return (
             <div
               key={tab.fileId}
+              role="presentation"
               className={cn(
                 "group flex max-w-56 shrink-0 items-center border-r text-sm",
                 active ? "bg-background text-foreground" : "text-muted-foreground hover:bg-muted/60 hover:text-foreground",
@@ -128,7 +140,7 @@ export function ResultViewer({ workbenchId, canWrite, tabs: t, onSaved }: Props)
                   <span className="size-1.5 shrink-0 rounded-full bg-foreground/70" aria-label="unsaved changes" role="img" />
                 )}
               </button>
-              <Button variant="ghost" size="icon-xs" className="mr-1 shrink-0" aria-label={`Close ${tab.name}`} onClick={() => requestClose(tab)}>
+              <Button variant="ghost" size="icon-xs" className="mr-1 shrink-0" tabIndex={-1} aria-label={`Close ${tab.name}`} title="Close (Delete)" onClick={() => requestClose(tab)}>
                 <X aria-hidden />
               </Button>
             </div>
@@ -172,7 +184,7 @@ export function ResultViewer({ workbenchId, canWrite, tabs: t, onSaved }: Props)
             <Button
               variant="destructive"
               onClick={() => {
-                if (confirmClose) t.close(confirmClose.fileId);
+                if (confirmClose) closeNow(confirmClose.fileId);
                 setConfirmClose(null);
               }}
             >

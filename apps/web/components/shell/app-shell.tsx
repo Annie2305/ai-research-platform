@@ -50,7 +50,11 @@ export function AppShell({ userId, topBar, explorer, threads, viewer, chat }: Pr
 
   useEffect(() => {
     if (!viewerFullscreen) return;
-    const onKey = (e: KeyboardEvent) => e.key === "Escape" && setViewerFullscreen(false);
+    // Leave Escape to dialogs and other handlers that already used it.
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || e.defaultPrevented || document.querySelector('[role="dialog"], [role="region"][aria-label="Move item"]')) return;
+      setViewerFullscreen(false);
+    };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [viewerFullscreen]);

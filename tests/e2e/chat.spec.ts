@@ -16,7 +16,7 @@ const FINAL_TEXT = /The workbench has data, figures, notes and reports folders\.
 
 async function newChat(page: Page) {
   await openWorkbench(page, "CoWoS-AP6");
-  await threads(page).getByRole("button", { name: "New chat" }).click();
+  await threads(page).getByRole("button", { name: "New chat", exact: true }).click();
   await expect(composer(page)).toBeVisible();
 }
 
@@ -90,7 +90,7 @@ test("resumes from the last event cursor after the connection drops", async ({ p
 test("falls back to the saved transcript when the cursor has expired", async ({ page }) => {
   await newChat(page);
   await send(page, "Check the folders /expire");
-  await expect(chat(page).getByTestId("live-run").getByRole("status")).toHaveText("Reconnected. Loading the saved conversation…");
+  await expect(chat(page).getByTestId("live-state")).toHaveText("Reconnected. Loading the saved conversation…");
   await expectFinished(page);
 });
 
@@ -115,7 +115,7 @@ test("shows context_exceeded for a message too large for the context window", as
 test("a viewer has no composer and can't start a chat (PR-1.4)", async ({ page }) => {
   await openWorkbench(page, "Shared Methods");
   await expect(threads(page)).toContainText("Viewers can read this workbench's files but can't chat with the agent here.");
-  await expect(threads(page).getByRole("button", { name: "New chat" })).toHaveCount(0);
-  await expect(chat(page).getByRole("button", { name: "New chat" })).toHaveCount(0);
+  await expect(threads(page).getByRole("button", { name: "New chat", exact: true })).toHaveCount(0);
+  await expect(chat(page).getByRole("button", { name: "New chat", exact: true })).toHaveCount(0);
   await expect(chat(page).getByRole("textbox", { name: "Message" })).toHaveCount(0);
 });

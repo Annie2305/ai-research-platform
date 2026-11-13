@@ -150,8 +150,8 @@ export function FileExplorer({ workbenchId, canWrite, onOpenFile, refreshSignal 
   const expand = (key: string) => key !== ROOT && setExpanded((prev) => new Set(prev).add(key));
 
   const toggleFolder = (entry: Entry, load: () => Promise<void>, loaded: boolean) => {
-    setSelected(entry);
     const isOpen = expanded.has(entry.id);
+    setSelected(entry);
     setExpanded((prev) => {
       const next = new Set(prev);
       if (isOpen) next.delete(entry.id);
@@ -241,6 +241,25 @@ export function FileExplorer({ workbenchId, canWrite, onOpenFile, refreshSignal 
     }
   };
 
+  /** ARIA tree keys on top of each item's own: Up/Down/Home/End move, Left goes to the parent, Right enters an open folder. */
+  const onTreeKeyDown = (e: KeyboardEvent<HTMLUListElement>) => {
+    if (e.defaultPrevented) return;
+    const items = [...e.currentTarget.querySelectorAll<HTMLElement>('[role="treeitem"]:not([aria-disabled="true"])')];
+    const current = document.activeElement as HTMLElement | null;
+    const i = current ? items.indexOf(current) : -1;
+    if (i < 0) return;
+    let next: HTMLElement | null | undefined;
+    if (e.key === "ArrowDown") next = items[i + 1];
+    else if (e.key === "ArrowUp") next = items[i - 1];
+    else if (e.key === "Home") next = items[0];
+    else if (e.key === "End") next = items.at(-1);
+    else if (e.key === "ArrowLeft") next = current!.parentElement?.closest<HTMLElement>('[role="treeitem"]');
+    else if (e.key === "ArrowRight" && current!.getAttribute("aria-expanded") === "true") next = current!.querySelector<HTMLElement>('[role="treeitem"]');
+    if (!next) return;
+    e.preventDefault();
+    next.focus();
+  };
+
   const openFile = (entry: Entry) => {
     setSelected(entry);
     if (entry.file) onOpenFile?.(entry.file);
@@ -306,9 +325,12 @@ export function FileExplorer({ workbenchId, canWrite, onOpenFile, refreshSignal 
     const folders = (listing.folders ?? []).filter(hasId);
     const files = (listing.files ?? []).filter(hasId);
     if (folders.length === 0 && files.length === 0) return <TreeNote level={level}>{opts.emptyText}</TreeNote>;
+    // Roving tabindex: one Tab stop per tree, on the selected item, or on the first item when the selection is elsewhere.
+    const selectionHere = !!selected && selected.shared === opts.shared;
+    const tabbable = (id: string, index: number) => (selectionHere ? selected!.id === id : level === 1 && index === 0);
     return (
       <>
-        {folders.map((folder) => {
+        {folders.map((folder, index) => {
           const entry: Entry = { kind: "folder", id: folder.id, name: folder.name ?? "", path: folder.path ?? "/", parent: place, shared: opts.shared };
           const self: Place = { key: folder.id, path: entry.path };
           const child = opts.childListing(folder);
@@ -321,6 +343,7 @@ export function FileExplorer({ workbenchId, canWrite, onOpenFile, refreshSignal 
               selected={selected?.id === folder.id}
               dimmed={dragging?.id === folder.id || moving?.id === folder.id}
               dropTarget={dropKey === folder.id}
+              tabbable={tabbable(folder.id, index)}
               onToggle={() => toggleFolder(entry, opts.load(folder), !!child)}
               onKeys={itemKeys(entry)}
               {...dragHandlers(entry)}
@@ -330,7 +353,7 @@ export function FileExplorer({ workbenchId, canWrite, onOpenFile, refreshSignal 
             </FolderItem>
           );
         })}
-        {files.map((file) => {
+        {files.map((file, index) => {
           const entry: Entry = { kind: "file", id: file.id, name: file.name ?? "", path: file.path ?? "", parent: place, shared: opts.shared, file };
           return (
             <FileItem
@@ -339,6 +362,7 @@ export function FileExplorer({ workbenchId, canWrite, onOpenFile, refreshSignal 
               level={level}
               selected={selected?.id === file.id}
               dimmed={dragging?.id === file.id || moving?.id === file.id}
+              tabbable={tabbable(file.id, folders.length + index)}
               onSelect={() => setSelected(entry)}
               onOpen={() => openFile(entry)}
               onKeys={itemKeys(entry)}
@@ -388,8 +412,11 @@ export function FileExplorer({ workbenchId, canWrite, onOpenFile, refreshSignal 
               <Button
                 variant="ghost"
                 size="sm"
-                disabled={busy || !selected || !!moving || (!canEditSelected && !showHistory)}
-                aria-label={selected ? `Actions for ${selected.name}` : "Actions (select a file or folder first)"}
+                disabled={busy || !!moving || (!!selected && !canEditSelected && !showHistory)}
+                aria-disabled={!selected || undefined}
+                aria-label={selected ? `Actions for ${selected.name}` : "Actions: select a file or folder first"}
+                title={selected ? undefined : "Select a file or folder first"}
+                className={cn(!selected && "opacity-50")}
               >
                 <Ellipsis aria-hidden />
                 Actions
@@ -484,7 +511,7 @@ export function FileExplorer({ workbenchId, canWrite, onOpenFile, refreshSignal 
         </div>
       )}
 
-      <div aria-live="polite" className="empty:hidden">
+      <div className="empty:hidden">
         {notice && (
           <p
             role={notice.kind === "error" ? "alert" : "status"}
@@ -507,7 +534,7 @@ export function FileExplorer({ workbenchId, canWrite, onOpenFile, refreshSignal 
             </p>
           ) : (
             // Bottom padding keeps empty space to drop on, which moves items to the top level.
-            <ul role="tree" aria-label="Workbench files" className="pb-6">
+            <ul role="tree" aria-label="Workbench files" className="pb-6" onKeyDown={onTreeKeyDown}>
               {renderListing(listings[ROOT], ROOT_PLACE, 1, {
                 shared: false,
                 emptyText: canWrite ? "No files yet. Upload a file or drop one here." : "This workbench has no files yet.",
@@ -524,7 +551,7 @@ export function FileExplorer({ workbenchId, canWrite, onOpenFile, refreshSignal 
               Shared with this workbench
               <span className="font-normal">Read-only</span>
             </h3>
-            <ul role="tree" aria-label="Shared with this workbench">
+            <ul role="tree" aria-label="Shared with this workbench" onKeyDown={onTreeKeyDown}>
               {renderListing(shared ?? undefined, ROOT_PLACE, 1, {
                 shared: true,
                 emptyText: "",
@@ -652,11 +679,13 @@ function FolderItem({
   selected,
   dimmed,
   dropTarget,
+  tabbable,
   onToggle,
   onKeys,
   children,
   ...drag
 }: {
+  tabbable: boolean;
   name: string;
   level: number;
   open: boolean;
@@ -678,7 +707,7 @@ function FolderItem({
   const Chevron = open ? ChevronDown : ChevronRight;
   const Icon = open ? FolderOpen : FolderIcon;
   return (
-    <li role="treeitem" aria-label={name} aria-level={level} aria-expanded={open} aria-selected={selected} tabIndex={0} onKeyDown={onKeyDown} className={itemClass} {...drag}>
+    <li role="treeitem" aria-label={name} aria-level={level} aria-expanded={open} aria-selected={selected} tabIndex={tabbable ? 0 : -1} onKeyDown={onKeyDown} className={itemClass} {...drag}>
       <div onClick={onToggle} style={indent(level)} className={cn(rowClass(selected, dimmed), dropTarget && "bg-accent ring-1 ring-ring/60")}>
         <Chevron className="size-3.5 shrink-0 text-muted-foreground" aria-hidden />
         <Icon className="size-4 shrink-0 text-muted-foreground" aria-hidden />
@@ -696,11 +725,13 @@ function FileItem({
   level,
   selected,
   dimmed,
+  tabbable,
   onSelect,
   onOpen,
   onKeys,
   ...drag
 }: {
+  tabbable: boolean;
   file: ApiFile;
   level: number;
   selected: boolean;
@@ -721,7 +752,7 @@ function FileItem({
     }
   };
   return (
-    <li role="treeitem" aria-label={file.name} aria-level={level} aria-selected={selected} tabIndex={0} onKeyDown={onKeyDown} className={itemClass} {...drag}>
+    <li role="treeitem" aria-label={file.name} aria-level={level} aria-selected={selected} tabIndex={tabbable ? 0 : -1} onKeyDown={onKeyDown} className={itemClass} {...drag}>
       <div onClick={onSelect} onDoubleClick={onOpen} style={indent(level, 18)} className={rowClass(selected, dimmed)}>
         <FileText className="size-4 shrink-0 text-muted-foreground" aria-hidden />
         <span className="min-w-0 flex-1 truncate" title={file.name}>
@@ -737,7 +768,7 @@ function FileItem({
 
 function TreeNote({ level, children }: { level: number; children: ReactNode }) {
   return (
-    <li role="none" className="px-2 py-1 text-xs text-muted-foreground" style={indent(level)}>
+    <li role="treeitem" aria-disabled="true" aria-level={level} aria-selected={false} className="px-2 py-1 text-xs text-muted-foreground" style={indent(level)}>
       {children}
     </li>
   );

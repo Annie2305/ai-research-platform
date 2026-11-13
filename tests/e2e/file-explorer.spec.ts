@@ -335,3 +335,22 @@ test.describe("managing files (ticket 02)", () => {
     await expect(page.getByRole("dialog")).toHaveCount(0);
   });
 });
+
+test("navigates the tree with the keyboard: one Tab stop, arrows, Home and End", async ({ page }) => {
+  await openWorkbench(page, "CoWoS-AP6");
+  await expect(tree(page).locator('[role="treeitem"][tabindex="0"]')).toHaveCount(1);
+  await item(page, "data").focus();
+  await page.keyboard.press("ArrowDown");
+  await expect(item(page, "figures")).toBeFocused();
+  await page.keyboard.press("ArrowRight"); // opens the folder
+  await expect(item(page, "figures")).toHaveAttribute("aria-expanded", "true");
+  await expect(item(page, "chart.png")).toBeVisible();
+  await page.keyboard.press("ArrowRight"); // steps into it
+  await expect(item(page, "chart.png")).toBeFocused();
+  await page.keyboard.press("ArrowLeft"); // back to the parent
+  await expect(item(page, "figures")).toBeFocused();
+  await page.keyboard.press("Home");
+  await expect(item(page, "data")).toBeFocused();
+  await page.keyboard.press("End");
+  await expect(tree(page).getByRole("treeitem").last()).toBeFocused();
+});

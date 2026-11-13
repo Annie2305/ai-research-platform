@@ -29,6 +29,7 @@ type TokenState = { kind: "loading" } | { kind: "error"; message: string } | { k
 
 function ContentOriginPreview({ file, version, format, dirtySource }: Props) {
   const [state, setState] = useState<TokenState>({ kind: "loading" });
+  const [attempt, setAttempt] = useState(0);
 
   useEffect(() => {
     let cancelled = false;
@@ -41,17 +42,33 @@ function ContentOriginPreview({ file, version, format, dirtySource }: Props) {
           kind: "error",
           message:
             e instanceof ApiRequestError && e.error.code === "unsupported_media_type"
-              ? "This file can't be previewed safely. Download it instead."
+              ? "This file can't be previewed safely."
               : `Couldn't load the preview: ${e instanceof Error ? e.message : String(e)}.`,
         }),
     );
     return () => {
       cancelled = true;
     };
-  }, [file.id, version.id]);
+  }, [file.id, version.id, attempt]);
 
   if (state.kind === "loading") return <p className="p-6 text-sm text-muted-foreground" role="status">Loading preview…</p>;
-  if (state.kind === "error") return <p className="p-6 text-sm text-destructive" role="alert">{state.message}</p>;
+  if (state.kind === "error") {
+    return (
+      <div role="alert" className="grid justify-items-start gap-2 p-6 text-sm text-destructive">
+        <p>{state.message}</p>
+        <div className="flex gap-2">
+          <Button variant="outline" size="sm" onClick={() => setAttempt((n) => n + 1)}>
+            Try again
+          </Button>
+          <Button variant="outline" size="sm" asChild>
+            <a href={`/api/v1/files/${encodeURIComponent(file.id!)}/versions/${encodeURIComponent(version.id!)}/content`} download>
+              Download instead
+            </a>
+          </Button>
+        </div>
+      </div>
+    );
+  }
 
   if (format === "image") {
     return (

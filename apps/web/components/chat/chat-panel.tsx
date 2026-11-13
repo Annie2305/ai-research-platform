@@ -41,6 +41,9 @@ export function ChatPanel({ sessionId, canWrite, onCreate, onSessionChanged }: P
   const [sending, setSending] = useState(false);
   const source = useRef<EventSource | null>(null);
   const bottom = useRef<HTMLDivElement>(null);
+  const scroller = useRef<HTMLDivElement>(null);
+  /** Follow new output only while the reader is at the bottom, so scrolling up to read isn't interrupted. */
+  const pinned = useRef(true);
 
   const refresh = useCallback(async () => {
     if (!sessionId) return;
@@ -144,8 +147,11 @@ export function ChatPanel({ sessionId, canWrite, onCreate, onSessionChanged }: P
   }, [sessionId, refresh, follow]);
 
   useEffect(() => {
-    bottom.current?.scrollIntoView({ block: "end" });
+    if (pinned.current) bottom.current?.scrollIntoView({ block: "end" });
   }, [entries, live]);
+  useEffect(() => {
+    pinned.current = true;
+  }, [sessionId]);
 
   async function submit(e?: FormEvent) {
     e?.preventDefault();
@@ -231,12 +237,25 @@ export function ChatPanel({ sessionId, canWrite, onCreate, onSessionChanged }: P
         ) : null}
       </div>
 
-      <div className="min-h-0 flex-1 overflow-auto px-3 py-3" aria-label="Conversation" role="log" aria-live="polite" aria-busy={!!live}>
+      <div
+        ref={scroller}
+        onScroll={(e) => {
+          const el = e.currentTarget;
+          pinned.current = el.scrollHeight - el.scrollTop - el.clientHeight < 48;
+        }}
+        className="min-h-0 flex-1 overflow-auto px-3 py-3"
+        aria-label="Conversation"
+        role="log"
+      >
         {entries.length === 0 && !live && <p className="text-sm text-muted-foreground">No messages yet. Ask the agent something about this workbench.</p>}
         <Transcript entries={entries} />
         {live && <LiveRunView live={live} />}
         <div ref={bottom} />
       </div>
+      {/* Connection and cancel state, announced separately from the streaming text. */}
+      <p role="status" className="sr-only">
+        {live ? liveStateText(live) : ""}
+      </p>
 
       {canWrite ? (
         <form onSubmit={submit} className="shrink-0 border-t p-2">
@@ -381,7 +400,11 @@ function ToolCard({ tool, args, status, summary }: { tool: string; args?: unknow
       <div className="flex items-center gap-1.5">
         <Wrench className="size-3.5 text-muted-foreground" aria-hidden />
         <span className="font-mono">{tool}</span>
-        {args !== undefined && <span className="min-w-0 truncate font-mono text-muted-foreground">{JSON.stringify(args)}</span>}
+        {args !== undefined && (
+          <span className="min-w-0 truncate font-mono text-muted-foreground" title={JSON.stringify(args, null, 2)}>
+            {JSON.stringify(args)}
+          </span>
+        )}
         <span className={cn("ml-auto flex shrink-0 items-center gap-1", status === "failed" && "text-destructive")}>
           <Icon className={cn("size-3.5", status === "running" && "animate-spin motion-reduce:animate-none")} aria-hidden />
           {TOOL_STATUS_LABEL[status]}
@@ -392,15 +415,18 @@ function ToolCard({ tool, args, status, summary }: { tool: string; args?: unknow
   );
 }
 
+function liveStateText(live: LiveRun): string | null {
+  return live.state === "reconnecting"
+    ? "Connection lost. Reconnecting…"
+    : live.state === "resyncing"
+      ? "Reconnected. Loading the saved conversation…"
+      : live.state === "cancelling"
+        ? "Cancelling…"
+        : null;
+}
+
 function LiveRunView({ live }: { live: LiveRun }) {
-  const stateText =
-    live.state === "reconnecting"
-      ? "Connection lost. Reconnecting…"
-      : live.state === "resyncing"
-        ? "Reconnected. Loading the saved conversation…"
-        : live.state === "cancelling"
-          ? "Cancelling…"
-          : null;
+  const stateText = liveStateText(live);
   return (
     <div className="mt-3 flex flex-col gap-1" data-testid="live-run">
       <p className="text-xs font-medium text-muted-foreground">
@@ -418,7 +444,7 @@ function LiveRunView({ live }: { live: LiveRun }) {
         )}
         {live.segments.length === 0 && !stateText && <p className="text-muted-foreground">Thinking…</p>}
         {stateText && (
-          <p role="status" className="text-xs text-muted-foreground">
+          <p className="text-xs text-muted-foreground" data-testid="live-state">
             {stateText}
           </p>
         )}
