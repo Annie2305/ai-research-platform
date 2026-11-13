@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: AI Research Platform API
-  version: 0.4.0
+  version: 0.4.1
   summary: Public REST and SSE API of the AI Research Platform (v1 routes).
   description: |
     Phase 0 contract for spec v0.4. The frontend (Phase 1 mocks included) and all integration tests use only this API.
@@ -91,7 +91,7 @@ paths:
       description: Rename or update settings. Owner only. The ID never changes (PR-1.2).
       requestBody:
         required: true
-        content: { application/json: { schema: { type: object, additionalProperties: false, properties: { name: { $ref: "#/components/schemas/DisplayName" }, settings: { type: object } } } } }
+        content: { application/json: { schema: { type: object, additionalProperties: false, properties: { name: { $ref: "#/components/schemas/DisplayName" }, settings: { type: object, additionalProperties: true } } } } }
       responses:
         "200": { description: Updated, content: { application/json: { schema: { $ref: "#/components/schemas/Workbench" } } } }
         "403": { $ref: "#/components/responses/Error" }
@@ -191,7 +191,7 @@ paths:
       description: Platform Admin only. `pi_model` must be a complete pi-ai 1.5.2 `Model`.
       requestBody:
         required: true
-        content: { application/json: { schema: { type: object, required: [provider_id, model_id, pi_model, secret_ref], properties: { provider_id: { type: string }, model_id: { type: string }, pi_model: { type: object }, secret_ref: { type: string, writeOnly: true } } } } }
+        content: { application/json: { schema: { type: object, required: [provider_id, model_id, pi_model, secret_ref], properties: { provider_id: { type: string }, model_id: { type: string }, pi_model: { type: object, additionalProperties: true }, secret_ref: { type: string, writeOnly: true } } } } }
       responses:
         "201": { description: Registered, content: { application/json: { schema: { $ref: "#/components/schemas/CatalogModel" } } } }
         "403": { $ref: "#/components/responses/Error" }
@@ -614,7 +614,7 @@ paths:
               properties:
                 workbench_id: { $ref: "#/components/schemas/Uuid" }
                 inputs: { type: array, minItems: 1, items: { type: object, required: [version_id, name], properties: { version_id: { $ref: "#/components/schemas/Uuid" }, name: { type: string } } } }
-                parameters: { type: object }
+                parameters: { type: object, additionalProperties: true }
                 output_folder: { $ref: "#/components/schemas/Path" }
       responses:
         "202": { description: Queued, content: { application/json: { schema: { $ref: "#/components/schemas/Simulation" } } } }
@@ -753,7 +753,7 @@ components:
         message: { type: string }
         request_id: { type: string }
         retryable: { type: boolean }
-        details: { type: object }
+        details: { type: object, additionalProperties: true }
 
     User:
       type: object
@@ -766,7 +766,7 @@ components:
         name: { type: string }
         my_role: { $ref: "#/components/schemas/Role" }
         current_agent_config_version_id: { oneOf: [ { $ref: "#/components/schemas/Uuid" }, { type: "null" } ] }
-        settings: { type: object }
+        settings: { type: object, additionalProperties: true }
         created_at: { type: string, format: date-time }
     WorkbenchPage:
       type: object
@@ -789,6 +789,7 @@ components:
 
     CatalogModel:
       type: object
+      additionalProperties: true
       description: secret_ref is never returned.
       properties:
         id: { $ref: "#/components/schemas/Uuid" }
@@ -804,8 +805,8 @@ components:
         tool_id: { type: string }
         version: { type: string }
         description: { type: string }
-        input_schema: { type: object }
-        output_schema: { type: object }
+        input_schema: { type: object, additionalProperties: true }
+        output_schema: { type: object, additionalProperties: true }
         required_permission: { type: string }
         status: { type: string, enum: [approved, withdrawn] }
     Skill:
@@ -840,7 +841,7 @@ components:
         id: { $ref: "#/components/schemas/Uuid" }
         workbench_id: { $ref: "#/components/schemas/Uuid" }
         version: { type: integer }
-        snapshot: { type: object, description: "Normative shape: data-model.md §3 (schema agent-config-snapshot/1)" }
+        snapshot: { type: object, additionalProperties: true, description: "Normative shape: data-model.md §3 (schema agent-config-snapshot/1)" }
         snapshot_sha256: { type: string }
         created_by: { $ref: "#/components/schemas/Uuid" }
         created_at: { type: string, format: date-time }
@@ -862,6 +863,7 @@ components:
         deleted: { type: boolean }
     FileVersion:
       type: object
+      additionalProperties: true
       description: Storage state and keys are never exposed (AC-08).
       properties:
         id: { $ref: "#/components/schemas/Uuid" }
@@ -905,7 +907,7 @@ components:
         turn_index: { type: integer }
         entry_kind: { type: string, enum: [user, assistant, tool_result, platform_interruption] }
         status: { type: string, enum: [provisional, committed, repaired] }
-        message: { type: object, description: "A pi-agent-core AgentMessage (pinned version, ADR-012)" }
+        message: { type: object, additionalProperties: true, description: "A pi-agent-core AgentMessage (pinned version, ADR-012)" }
     TranscriptPage:
       type: object
       properties: { items: { type: array, items: { $ref: "#/components/schemas/TranscriptEntry" } }, next_cursor: { type: [string, "null"] } }
@@ -925,7 +927,7 @@ components:
         - { $ref: "#/components/schemas/AgentRun" }
         - type: object
           properties:
-            usage: { type: object }
+            usage: { type: object, additionalProperties: true }
             last_event_cursor: { type: [string, "null"] }
             tool_executions:
               type: array
@@ -947,13 +949,13 @@ components:
           type: string
           enum: [run_started, text_delta, tool_call_started, tool_call_finished, file_version_created, simulation_linked,
                  python_execution_linked, run_finished, run_failed, run_cancelled, cursor_expired]
-        data: { type: object, description: "Type-specific; run_failed carries { code } (for example context_exceeded, worker_lost)" }
+        data: { type: object, additionalProperties: true, description: "Type-specific; run_failed carries { code } (for example context_exceeded, worker_lost)" }
     WorkbenchEvent:
       type: object
       properties:
         type: { type: string, enum: [file_version_created, file_moved, file_deleted, job_status_changed, grant_changed, cursor_expired] }
         workbench_id: { $ref: "#/components/schemas/Uuid" }
-        data: { type: object }
+        data: { type: object, additionalProperties: true }
 
     Job:
       type: object
@@ -975,9 +977,9 @@ components:
         status: { $ref: "#/components/schemas/JobStatus" }
         progress: { type: [number, "null"] }
         simulator_version: { type: [string, "null"] }
-        parameters: { type: object }
+        parameters: { type: object, additionalProperties: true }
         inputs: { type: array, items: { type: object, properties: { name: { type: string }, version_id: { $ref: "#/components/schemas/Uuid" }, sha256: { type: string } } } }
-        error: { type: [object, "null"] }
+        error: { type: [object, "null"], additionalProperties: true }
     PythonExecution:
       type: object
       properties:
@@ -989,11 +991,11 @@ components:
         code_text: { type: string }
         code_sha256: { type: string }
         environment: { type: object, properties: { image_digest: { type: string }, python_version: { type: string }, package_manifest_sha256: { type: string } } }
-        limits: { type: object }
+        limits: { type: object, additionalProperties: true }
         inputs: { type: array, items: { type: object, properties: { mount_name: { type: string }, version_id: { $ref: "#/components/schemas/Uuid" }, sha256: { type: string } } } }
         outputs: { type: array, items: { $ref: "#/components/schemas/FileVersion" } }
         log_version_id: { type: [string, "null"] }
-        rejected_outputs: { type: array, items: { type: object } }
+        rejected_outputs: { type: array, items: { type: object, additionalProperties: true } }
 
     LineageGraph:
       type: object
@@ -1022,7 +1024,7 @@ components:
         key: { type: string }
         entity_type: { type: string, enum: [file_version, agent_run, tool_execution, simulation_run, sandbox_execution, agent_config_version] }
         id: { $ref: "#/components/schemas/Uuid" }
-        attributes: { type: object, description: "For example name, path, version, sha256, simulator_version, code_sha256, image_digest, deleted" }
+        attributes: { type: object, additionalProperties: true, description: "For example name, path, version, sha256, simulator_version, code_sha256, image_digest, deleted" }
     LineageNodeRedacted:
       type: object
       additionalProperties: false

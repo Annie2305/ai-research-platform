@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Simulator Service API
-  version: 1.0.0
+  version: 1.0.1
   summary: Contract between the AI Research Platform (job-worker / simulator-adapter) and any simulator implementation.
   description: |
     Source of truth for the Simulator Service contract (ADR-005, ADR-018; review findings R-17, R-20).
@@ -244,9 +244,10 @@ components:
       properties:
         simulator: { type: string, examples: [underfill] }
         simulator_version: { type: string }
-        contract_version: { type: string, const: "1.0.0" }
+        contract_version: { type: string, pattern: '^1\.[0-9]+\.[0-9]+$', description: "Contract version the implementation was built against (same major)." }
         parameters_schema:
           type: object
+          additionalProperties: true
           description: JSON Schema (2020-12) for `RunManifest.parameters`.
         accepted_inputs:
           type: array
@@ -280,11 +281,13 @@ components:
               media_type: { type: string }
         parameters:
           type: object
+          additionalProperties: true
           description: Validated against `Capabilities.parameters_schema`.
         timeout_s: { type: integer, minimum: 1 }
         retention_s: { type: integer, minimum: 60, default: 86400 }
         platform_ref:
           type: object
+          additionalProperties: true
           description: Opaque correlation data echoed back for logging only. Must not contain user data.
           properties:
             job_id: { type: string }
@@ -341,4 +344,4 @@ components:
           description: Stable machine-readable code (for example `missing_input`, `checksum_mismatch`, `not_cancellable`, `run_terminal`, `run_not_succeeded`, `idempotency_key_reused`).
         message: { type: string, maxLength: 2000 }
         retryable: { type: boolean, default: false }
-        details: { type: object }
+        details: { type: object, additionalProperties: true }
