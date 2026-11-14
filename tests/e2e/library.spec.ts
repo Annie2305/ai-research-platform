@@ -111,6 +111,8 @@ test("Settings owns model preferences, links to Library, and Library search narr
   await expect(settings.getByRole("button", { name: "Manage in Library", exact: true })).toBeDisabled();
   await settings.getByRole("button", { name: "Close", exact: true }).click();
   await page.getByRole("button", { name: "Settings", exact: true }).click();
+  await expect(settings.getByLabel("Workbench prompt", { exact: true })).toHaveValue("Unsaved instruction");
+  await settings.getByRole("button", { name: "Discard draft and reload", exact: true }).click();
   await settings.getByRole("button", { name: "Manage in Library", exact: true }).click();
   const library = page.getByRole("dialog", { name: "Library", exact: true });
   await expect(library.getByRole("article", { name: "Evidence skill 1.0.0", exact: true })).toBeVisible();

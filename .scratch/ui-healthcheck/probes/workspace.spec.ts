@@ -43,13 +43,13 @@ test("configuration draft dismissal", async ({ page }, info) => {
   await page.getByRole("button", { name: "Settings", exact: true }).click();
   const field = page.getByLabel("Workbench prompt", { exact: true });
   await expect(field).toBeVisible();
-  const before = await field.inputValue();
   await field.fill("Unpublished audit instructions");
   await page.keyboard.press("Escape");
   await expect(page.getByRole("dialog")).toHaveCount(0);
   await page.getByRole("button", { name: "Settings", exact: true }).click();
-  await expect(field).toHaveValue(before);
-  await evidence(page, info, { entered: "Unpublished audit instructions", reopened: await field.inputValue(), confirmationShown: false });
+  // HC-03 fixed: the unsaved draft is kept in memory and restored on reopen.
+  await expect(field).toHaveValue("Unpublished audit instructions");
+  await evidence(page, info, { entered: "Unpublished audit instructions", reopened: await field.inputValue(), draftRetained: true });
 });
 
 test("chat draft switching", async ({ page }, info) => {

@@ -1,23 +1,49 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { api } from "@/lib/api";
 import { libraryError, type Schemas, type LibraryItem } from "@/lib/library";
+import { clearDraft, draftKey, readDraft, writeDraft } from "@/lib/drafts";
 import { Button } from "@/components/ui/button";
 
 type Input = Schemas["LibraryItemInput"];
+/** The form as typed, including JSON text that doesn't parse yet and the last publish error. */
+type AuthorDraft = { input: Input; resources: string; allowedTools: string; fixed: string; schema: string; error: string };
+const fresh = (initial: Input): AuthorDraft => ({
+  input: initial,
+  resources: JSON.stringify(initial.kind === "skill" ? initial.text_resources ?? {} : {}, null, 2),
+  allowedTools: initial.kind === "skill" ? (initial.allowed_tools ?? []).join(", ") : "",
+  fixed: JSON.stringify(initial.kind === "tool" ? initial.fixed_arguments : {}, null, 2),
+  schema: JSON.stringify(initial.kind === "tool" ? initial.input_schema : {}, null, 2),
+  error: "",
+});
+/** One draft per workbench, edited item (or "new") and kind, so another item's form never picks it up. */
+export const authorDraftKey = (workbenchId: string, kind: Input["kind"], itemId?: string) => draftKey(workbenchId, "library", "author", itemId ?? "new", kind);
 export const libraryControl = "w-full rounded-md border bg-background px-3 py-2 text-sm";
 
-export function LibraryAuthor({ workbenchId, initial, itemId, onSaved, onCancel }: {
-  workbenchId: string; initial: Input; itemId?: string; onSaved: (item: LibraryItem) => void; onCancel: () => void;
+export function LibraryAuthor({ workbenchId, initial, itemId, onSaved, onClose }: {
+  workbenchId: string; initial: Input; itemId?: string; onSaved: (item: LibraryItem) => void; onClose: (kept: boolean) => void;
 }) {
-  const [input, setInput] = useState(initial);
-  const [resources, setResources] = useState(JSON.stringify(initial.kind === "skill" ? initial.text_resources ?? {} : {}, null, 2));
-  const [allowedTools, setAllowedTools] = useState(initial.kind === "skill" ? (initial.allowed_tools ?? []).join(", ") : "");
-  const [fixed, setFixed] = useState(JSON.stringify(initial.kind === "tool" ? initial.fixed_arguments : {}, null, 2));
-  const [schema, setSchema] = useState(JSON.stringify(initial.kind === "tool" ? initial.input_schema : {}, null, 2));
-  const [error, setError] = useState("");
+  const key = authorDraftKey(workbenchId, initial.kind, itemId);
+  const [start] = useState(() => readDraft<AuthorDraft>(key) ?? fresh(initial));
+  const [input, setInput] = useState(start.input);
+  const [resources, setResources] = useState(start.resources);
+  const [allowedTools, setAllowedTools] = useState(start.allowedTools);
+  const [fixed, setFixed] = useState(start.fixed);
+  const [schema, setSchema] = useState(start.schema);
+  const [error, setError] = useState(start.error);
   const [busy, setBusy] = useState(false);
+  const form: AuthorDraft = { input, resources, allowedTools, fixed, schema, error };
+  const blank = fresh(initial);
+  const dirty = JSON.stringify({ ...form, error: "" }) !== JSON.stringify(blank);
+  const kept = dirty || !!error;
+  const snapshot = JSON.stringify(form);
+  // Closing the form or the dialog keeps the draft in memory; only publishing or Discard draft clears it.
+  useEffect(() => { if (kept) writeDraft<AuthorDraft>(key, JSON.parse(snapshot)); else clearDraft(key); }, [key, kept, snapshot]);
+  function discard() {
+    clearDraft(key);
+    setInput(blank.input); setResources(blank.resources); setAllowedTools(blank.allowedTools); setFixed(blank.fixed); setSchema(blank.schema); setError("");
+  }
   const object = (value: string, field: string) => {
     let result: unknown;
     try { result = JSON.parse(value); } catch { throw new Error(`${field} must be valid JSON.`); }
@@ -34,7 +60,9 @@ export function LibraryAuthor({ workbenchId, initial, itemId, onSaved, onCancel 
         if (Object.values(textResources).some(x => typeof x !== "string")) throw new Error("Text resource values must be text.");
         value = { ...input, text_resources: textResources as Record<string, string>, allowed_tools: allowedTools.split(",").map(s => s.trim()).filter(Boolean) };
       }
-      onSaved(await (itemId ? api.versionLibraryItem(itemId, value) : api.createLibraryItem(workbenchId, value)));
+      const saved = await (itemId ? api.versionLibraryItem(itemId, value) : api.createLibraryItem(workbenchId, value));
+      clearDraft(key);
+      onSaved(saved);
     } catch (e) { setError(libraryError(e)); }
     finally { setBusy(false); }
   }
@@ -42,7 +70,7 @@ export function LibraryAuthor({ workbenchId, initial, itemId, onSaved, onCancel 
     ? <textarea aria-label={name} className={libraryControl} rows={4} value={value} onChange={e => change(e.target.value)} />
     : <input aria-label={name} className={libraryControl} required value={value} onChange={e => change(e.target.value)} />}</label>;
   return <form aria-label="Author Library item" className="space-y-3 rounded-lg border p-4" onSubmit={e => { e.preventDefault(); void save(); }}>
-    <h3 className="font-semibold">{itemId ? "New version" : "Create"} {input.kind === "tool" ? "preset tool" : input.kind}</h3>
+    <h3 className="font-semibold">{itemId ? "New version" : "Create"} {input.kind === "tool" ? "preset tool" : input.kind}{dirty && <span className="font-normal text-muted-foreground"> · Unsaved draft</span>}</h3>
     <p className="text-xs text-muted-foreground">Publishing creates an immutable Library version. Enable it and save the configuration to use it in chat.</p>
     {error && <p role="alert" className="text-destructive">{error}</p>}
     <fieldset disabled={busy} className="space-y-3">
@@ -66,7 +94,11 @@ export function LibraryAuthor({ workbenchId, initial, itemId, onSaved, onCancel 
         {field("Input schema (JSON)", schema, setSchema, true)}
         <p className="text-xs text-muted-foreground">Choose an approved builtin. The exposed schema must narrow its input and omit fixed arguments.</p>
       </>}
-      <div className="flex gap-2"><Button type="submit">Publish item</Button><Button type="button" variant="outline" onClick={onCancel}>Cancel authoring</Button></div>
+      <div className="flex flex-wrap gap-2">
+        <Button type="submit">Publish item</Button>
+        <Button type="button" variant="outline" onClick={() => onClose(kept)}>Close form</Button>
+        {kept && <Button type="button" variant="outline" onClick={discard}>Discard draft</Button>}
+      </div>
     </fieldset>
   </form>;
 }
