@@ -41,6 +41,16 @@ async function findFile(workbenchId: string, folderPath: string, name: string) {
 }
 
 describe("workbenches (AC-01)", () => {
+  it("returns not_found for malformed URL encoding and keeps serving requests", async () => {
+    const malformed = await get("/api/v1/files/%E0");
+    expect(malformed.status).toBe(404);
+    expect(((await malformed.json()) as ApiError).code).toBe("not_found");
+
+    const next = await get("/healthz");
+    expect(next.status).toBe(200);
+    expect(await next.json()).toEqual({ status: "ok" });
+  });
+
   it("lists only workbenches the caller is a member of", async () => {
     const page = (await (await get("/api/v1/workbenches")).json()) as WorkbenchPage;
     expect(page.items!.map((w) => [w.name, w.my_role])).toEqual([

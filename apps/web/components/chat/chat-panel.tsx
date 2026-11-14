@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState, type FormEvent, type KeyboardEvent, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent, type ReactNode } from "react";
 import type { RunEvent, Session, TranscriptEntry } from "@arp/shared-types";
 import { CircleAlert, CircleCheck, CircleSlash, LoaderCircle, MessageSquare, Plus, Send, Square, Wrench } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -42,6 +42,14 @@ export function ChatPanel({ sessionId, canWrite, onCreate, onSessionChanged, ref
   const [sendError, setSendError] = useState<string | null>(null);
   const [sending, setSending] = useState(false);
   const source = useRef<EventSource | null>(null);
+  // Each opening has its own identity, including switching away and back to the same chat.
+  const sessionScope = useMemo(() => ({}), [sessionId]);
+  const currentSession = useRef<object | null>(null);
+  useEffect(() => {
+    currentSession.current = sessionScope;
+    return () => { currentSession.current = null; };
+  }, [sessionScope]);
+  const isCurrent = useCallback(() => currentSession.current === sessionScope, [sessionScope]);
   const bottom = useRef<HTMLDivElement>(null);
   const scroller = useRef<HTMLDivElement>(null);
   /** Follow new output only while the reader is at the bottom, so scrolling up to read isn't interrupted. */
@@ -50,10 +58,11 @@ export function ChatPanel({ sessionId, canWrite, onCreate, onSessionChanged, ref
   const refresh = useCallback(async () => {
     if (!sessionId) return;
     const [s, t] = await Promise.all([api.getSession(sessionId), api.transcript(sessionId)]);
+    if (!isCurrent()) return;
     setSession(s);
     setEntries(t.items ?? []);
     return s;
-  }, [sessionId]);
+  }, [sessionId, isCurrent]);
 
   const stopStream = () => {
     source.current?.close();
@@ -63,34 +72,41 @@ export function ChatPanel({ sessionId, canWrite, onCreate, onSessionChanged, ref
   /** Waits for a run to end using its persisted state (after `cursor_expired`), then shows the saved transcript. */
   const resync = useCallback(
     async (runId: string) => {
+      if (!isCurrent()) return;
       setLive((l) => (l ? { ...l, state: "resyncing" } : l));
       for (;;) {
         const run = await api.getRun(runId).catch(() => null);
+        if (!isCurrent()) return;
         if (!run || (run.status !== "running" && run.status !== "queued")) break;
         await new Promise((ok) => setTimeout(ok, 400));
+        if (!isCurrent()) return;
       }
       setLive(null);
       await refresh();
+      if (!isCurrent()) return;
       onSessionChanged();
     },
-    [refresh, onSessionChanged],
+    [refresh, onSessionChanged, isCurrent],
   );
 
   /** Follows a run's events. EventSource reconnects by itself and sends Last-Event-ID, so the stream resumes. */
   const follow = useCallback(
     (runId: string) => {
+      if (!isCurrent()) return;
       stopStream();
       setLive({ runId, segments: [], state: "streaming" });
       const es = new EventSource(api.runEventsUrl(runId));
       source.current = es;
       // Delivery is at least once (ADR-008): drop an event whose ID was already applied.
       const seen = new Set<string>();
-      es.onopen = () => setLive((l) => (l && l.state === "reconnecting" ? { ...l, state: "streaming" } : l));
+      es.onopen = () => isCurrent() && source.current === es && setLive((l) => (l && l.state === "reconnecting" ? { ...l, state: "streaming" } : l));
       es.onerror = () => {
+        if (!isCurrent() || source.current !== es) return;
         if (es.readyState === EventSource.CONNECTING) setLive((l) => (l ? { ...l, state: "reconnecting" } : l));
         else if (es.readyState === EventSource.CLOSED) void resync(runId); // the browser gave up: use persisted state
       };
       es.onmessage = (msg) => {
+        if (!isCurrent() || source.current !== es) return;
         const event = JSON.parse(msg.data) as RunEvent;
         // `cursor_expired` carries no ID of its own (EventSource then repeats the previous one), so it's never a duplicate.
         if (event.type !== "cursor_expired" && msg.lastEventId) {
@@ -126,7 +142,7 @@ export function ChatPanel({ sessionId, canWrite, onCreate, onSessionChanged, ref
           case "run_cancelled":
             stopStream();
             setLive(null);
-            void refresh().then(onSessionChanged);
+            void refresh().then(() => { if (isCurrent()) onSessionChanged(); });
             break;
           case "cursor_expired":
             stopStream();
@@ -135,7 +151,7 @@ export function ChatPanel({ sessionId, canWrite, onCreate, onSessionChanged, ref
         }
       };
     },
-    [refresh, resync, onSessionChanged],
+    [refresh, resync, onSessionChanged, isCurrent],
   );
 
   // Load the session; reattach to a run that's still active (reopening a session mid-run).
@@ -146,19 +162,20 @@ export function ChatPanel({ sessionId, canWrite, onCreate, onSessionChanged, ref
     setEntries([]);
     setLoadError(null);
     setSendError(null);
+    setSending(false);
     setDraft("");
     if (!sessionId) return;
     refresh().then(
       (s) => s?.active_run_id && follow(s.active_run_id),
-      (e: unknown) => setLoadError(e instanceof Error ? e.message : String(e)),
+      (e: unknown) => isCurrent() && setLoadError(e instanceof Error ? e.message : String(e)),
     );
     return stopStream;
-  }, [sessionId, refresh, follow]);
+  }, [sessionId, refresh, follow, isCurrent]);
 
   // Pick up a new title after a rename in Chat threads.
   useEffect(() => {
-    if (sessionId && refreshSignal) void api.getSession(sessionId).then(setSession, () => undefined);
-  }, [refreshSignal, sessionId]);
+    if (sessionId && refreshSignal) void api.getSession(sessionId).then((s) => { if (isCurrent()) setSession(s); }, () => undefined);
+  }, [refreshSignal, sessionId, isCurrent]);
 
   useEffect(() => {
     if (pinned.current) bottom.current?.scrollIntoView({ block: "end" });
@@ -175,14 +192,16 @@ export function ChatPanel({ sessionId, canWrite, onCreate, onSessionChanged, ref
     setSendError(null);
     try {
       const run = await api.sendMessage(sessionId, text);
+      if (!isCurrent()) return;
       setDraft("");
       await refresh();
+      if (!isCurrent()) return;
       onSessionChanged();
       follow(run.id!);
     } catch (err) {
-      setSendError(admissionMessage(err, session));
+      if (isCurrent()) setSendError(admissionMessage(err, session));
     } finally {
-      setSending(false);
+      if (isCurrent()) setSending(false);
     }
   }
 
@@ -191,7 +210,9 @@ export function ChatPanel({ sessionId, canWrite, onCreate, onSessionChanged, ref
     setLive({ ...live, state: "cancelling" });
     try {
       await api.cancelRun(live.runId);
+      if (!isCurrent()) return;
     } catch (err) {
+      if (!isCurrent()) return;
       // `run_terminal`: it finished on its own meanwhile; the stream delivers the final state.
       if (!(err instanceof ApiRequestError && err.error.code === "run_terminal")) setSendError(`Couldn't cancel: ${err instanceof Error ? err.message : String(err)}. Try again.`);
     }

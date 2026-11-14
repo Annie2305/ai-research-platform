@@ -8,9 +8,13 @@ export interface CsvDocument {
   eol: "\n" | "\r\n";
   /** Whether the source ended with a line break. */
   trailingNewline: boolean;
+  /** Keep the UTF-8 marker outside the first header cell. */
+  bom: boolean;
 }
 
 export function parseCsv(text: string): CsvDocument {
+  const bom = text.startsWith("\uFEFF");
+  if (bom) text = text.slice(1);
   const eol = text.includes("\r\n") ? "\r\n" : "\n";
   const trailingNewline = /\r?\n$/.test(text);
   const rows: string[][] = [];
@@ -37,12 +41,12 @@ export function parseCsv(text: string): CsvDocument {
     row.push(field);
     rows.push(row);
   }
-  return { rows, eol, trailingNewline };
+  return { rows, eol, trailingNewline, bom };
 }
 
 const needsQuotes = (f: string) => /[",\r\n]/.test(f) || /^\s|\s$/.test(f);
 
 export function serializeCsv(doc: CsvDocument): string {
   const body = doc.rows.map((r) => r.map((f) => (needsQuotes(f) ? `"${f.replace(/"/g, '""')}"` : f)).join(",")).join(doc.eol);
-  return doc.trailingNewline && doc.rows.length ? body + doc.eol : body;
+  return (doc.bom ? "\uFEFF" : "") + (doc.trailingNewline && doc.rows.length ? body + doc.eol : body);
 }

@@ -27,7 +27,14 @@ class Router {
     for (const r of this.routes) {
       if (r.method !== method) continue;
       const m = r.pattern.exec(pathname);
-      if (m) return { handler: r.handler, params: Object.fromEntries(r.keys.map((k, i) => [k, decodeURIComponent(m[i + 1]!)])) };
+      if (m) {
+        try {
+          return { handler: r.handler, params: Object.fromEntries(r.keys.map((k, i) => [k, decodeURIComponent(m[i + 1]!)])) };
+        } catch (e) {
+          if (e instanceof URIError) return undefined;
+          throw e;
+        }
+      }
     }
     return undefined;
   }

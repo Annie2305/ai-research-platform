@@ -12,6 +12,12 @@ export class ApiRequestError extends Error {
   }
 }
 
+export class InvalidTextEncodingError extends Error {
+  constructor() {
+    super("This file isn't valid UTF-8. Download it to open it.");
+  }
+}
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   // FormData bodies set their own multipart boundary; other bodies are JSON. Bodyless requests (cancel, delete)
   // send no content type: the real API rejects an empty body declared as JSON.
@@ -85,7 +91,12 @@ export const api = {
       const body = (await res.json().catch(() => null)) as ApiError | null;
       throw new ApiRequestError(res.status, body ?? { code: "internal", message: `HTTP ${res.status}`, request_id: "" });
     }
-    return new TextDecoder().decode(await res.arrayBuffer());
+    const bytes = await res.arrayBuffer();
+    try {
+      return new TextDecoder("utf-8", { ignoreBOM: true, fatal: true }).decode(bytes);
+    } catch {
+      throw new InvalidTextEncodingError();
+    }
   },
   /** Saves a new version; `baseVersion` goes in If-Match, so a stale base fails with `version_conflict` (PR-4.4). */
   saveContent: (fileId: string, baseVersion: number, body: string) =>

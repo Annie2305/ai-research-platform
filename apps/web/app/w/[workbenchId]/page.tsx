@@ -4,6 +4,8 @@ import { useCallback, useEffect, useState } from "react";
 import Link from "next/link";
 import { useParams, useRouter } from "next/navigation";
 import type { User, Workbench } from "@arp/shared-types";
+import { Button } from "@/components/ui/button";
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { SettingsDialog } from "@/components/workbench/settings-dialog";
 import { ChatPanel } from "@/components/chat/chat-panel";
 import { ChatThreads } from "@/components/chat/chat-threads";
@@ -25,6 +27,15 @@ export default function WorkbenchPage() {
   const router = useRouter();
   const [state, setState] = useState<State>({ kind: "loading" });
   const viewerTabs = useViewerTabs(workbenchId);
+  const [confirmLeave, setConfirmLeave] = useState<((discard: boolean) => void) | null>(null);
+  const confirmNavigation = () => {
+    if (!viewerTabs.tabs.some((tab) => tab.dirty)) return Promise.resolve(true);
+    return new Promise<boolean>((resolve) => setConfirmLeave(() => resolve));
+  };
+  const finishConfirmation = (discard: boolean) => {
+    confirmLeave?.(discard);
+    setConfirmLeave(null);
+  };
   const [filesChanged, setFilesChanged] = useState(0);
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
   const [sessionsChanged, setSessionsChanged] = useState(0);
@@ -80,8 +91,11 @@ export default function WorkbenchPage() {
           <WorkbenchSwitcher
             workbenches={workbenches}
             current={current}
-            onSwitch={(id) => router.push(`/w/${id}`)}
+            onSwitch={async (id) => {
+              if (id !== current.id && await confirmNavigation()) router.push(`/w/${id}`);
+            }}
             onCreate={async (name) => {
+              if (!await confirmNavigation()) return;
               const created = await api.createWorkbench(name);
               router.push(`/w/${created.id}`);
             }}
@@ -90,6 +104,18 @@ export default function WorkbenchPage() {
               await load();
             }}
           />
+          <Dialog open={!!confirmLeave} onOpenChange={(open) => !open && finishConfirmation(false)}>
+            <DialogContent>
+              <DialogHeader>
+                <DialogTitle>Discard unsaved changes?</DialogTitle>
+                <DialogDescription>Leaving this workbench discards the edits you haven't saved.</DialogDescription>
+              </DialogHeader>
+              <DialogFooter>
+                <Button variant="outline" onClick={() => finishConfirmation(false)}>Keep editing</Button>
+                <Button variant="destructive" onClick={() => finishConfirmation(true)}>Discard changes</Button>
+              </DialogFooter>
+            </DialogContent>
+          </Dialog>
           <span className="text-xs text-muted-foreground" data-testid="current-role">{current.my_role}</span>
           <SettingsDialog key={current.id} workbenchId={current.id} owner={current.my_role === "owner"} />
         </>
