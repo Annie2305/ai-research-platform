@@ -44,3 +44,11 @@
 
 - **Notes for ticket 10:** `REDIS_URL` is already set on the Compose `api` service, but no Redis client exists yet. Add BullMQ/ioredis pinned and check the audit. Add new routes to `REAL_API_ROUTES`. Sessions reference `workbenches.id` and `users.id`. Authorise through `authorize()` (add actions there). Local Node is 22.14, below Pi's `>=22.19` engine, so `npm install` needs `--engine-strict=false` here; the Docker image uses 22.22.
 
+
+- 2026-11-14 (independent review, Opus 5.5): **Approve with notes**, no security or authorisation defects in `80a2954`. api 37/37 against a throwaway PostgreSQL 17; typecheck passes. Kill switch, parameterised queries, `authorize()` coverage, indistinguishable `not_found`, schema against data-model §2, request IDs, and the Compose and Dockerfile layout were all checked and found sound. Follow-ups, none blocking:
+  1. `apps/api/src/app.ts:96-99, 125`: `Idempotency-Key` is validated then ignored, so a retried POST creates a duplicate workbench. AR-11.4 requires it. Tracked in ticket 38.
+  2. `apps/api/src/migrate.ts:44-72`: lock, per-file transaction and checksum checks look right but are untested (edited migration, failed migration rolling back, two runners at once). Handed to ticket 11's agent.
+  3. `apps/web/next.config.ts:11`: `MOCK_API_URL` defaults to `localhost:8080`, the Compose API's port, so forgetting it sends mock-only routes to the real API (404). `PLATFORM_API_URL` is also fixed at build time in a production build. Handed to ticket 11's agent.
+  4. `apps/api/src/workbenches.ts:35`: name length uses UTF-16 units while the schema and database count code points (61 to 120 emoji pass the schema then get 422). Handed to ticket 11's agent.
+  5. AR-13.4 audit of sign-ins and denials is not built yet; it belongs to ticket 24.
+  Contract gaps confirmed, plus two more: PATCH workbench code adds `minProperties: 1` that the contract lacks, and 413 and 415 are listed nowhere.
