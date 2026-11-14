@@ -17,6 +17,10 @@ const CONTENT_ORIGIN = process.env.NEXT_PUBLIC_CONTENT_ORIGIN ?? "http://localho
  * Ticket 11 adds cancellation to the real API chat routes.
  */
 const REAL_API_ROUTES = [
+  "/api/v1/catalog/models", "/api/v1/catalog/tools", "/api/v1/catalog/skills",
+  "/api/v1/workbenches/:workbenchId/agent-config",
+  "/api/v1/workbenches/:workbenchId/agent-config/versions",
+  "/api/v1/agent-config-versions/:versionId",
   "/api/v1/me",
   "/api/v1/workbenches",
   "/api/v1/workbenches/:workbenchId",

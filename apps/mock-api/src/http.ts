@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { Readable } from "node:stream";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
-import type { ApiError, ErrorCode } from "@arp/shared-types";
+import type { PlatformComponents, ApiError, ErrorCode } from "@arp/shared-types";
 import { ACTIVE_MEDIA_TYPES, Conflict, Forbidden, NotFound, Store, ValidationFailed } from "./store.ts";
 
 export interface MockConfig {
@@ -154,6 +154,53 @@ function wrap(router: Router, store: Store, config: MockConfig) {
 
 export function createApiServer(store: Store, config: MockConfig): Server {
   const r = new Router();
+
+  type ConfigInput = PlatformComponents["schemas"]["AgentConfigSnapshotInput"];
+  type ConfigVersion = PlatformComponents["schemas"]["AgentConfigVersion"];
+  const modelId = "01900000-0000-7000-8000-000000000040";
+  const models = [{ id: modelId, provider_id: "development", model_id: "scripted", revision: 1, status: "approved", max_tokens: 4096 }];
+  const tools = [{ tool_id: "mock_tool", version: "1", description: "Development tool", status: "approved" }];
+  const versions = new Map<string, ConfigVersion[]>();
+  const history = (workbenchId: string) => {
+    let list = versions.get(workbenchId);
+    if (!list) {
+      list = [{ id: randomUUID(), workbench_id: workbenchId, version: 1, created_at: new Date().toISOString(), snapshot: { model: { catalog_entry_id: modelId }, parameters: {}, tools: [], skills: [], limits: {} } }];
+      versions.set(workbenchId, list);
+    }
+    return list;
+  };
+  r.on("GET", "/api/v1/catalog/models", ({ res }) => sendJson(res, 200, models));
+  r.on("GET", "/api/v1/catalog/tools", ({ res }) => sendJson(res, 200, tools));
+  r.on("GET", "/api/v1/catalog/skills", ({ res }) => sendJson(res, 200, []));
+  r.on("GET", "/api/v1/workbenches/{workbenchId}/agent-config", ({ res, params, userId }) => {
+    store.getWorkbench(userId, params.workbenchId!);
+    const current = history(params.workbenchId!)[0]!;
+    res.setHeader("etag", `"${current.version}"`); sendJson(res, 200, current);
+  });
+  r.on("GET", "/api/v1/workbenches/{workbenchId}/agent-config/versions", ({ res, params, userId }) => {
+    store.getWorkbench(userId, params.workbenchId!); sendJson(res, 200, history(params.workbenchId!));
+  });
+  r.on("GET", "/api/v1/agent-config-versions/{versionId}", ({ res, params, userId }) => {
+    const version = [...versions.values()].flat().find(v => v.id === params.versionId);
+    if (!version) throw new NotFound();
+    store.getWorkbench(userId, version.workbench_id!); sendJson(res, 200, version);
+  });
+  r.on("PUT", "/api/v1/workbenches/{workbenchId}/agent-config", async ({ req, res, params, userId, requestId }) => {
+    if (store.getWorkbench(userId, params.workbenchId!).my_role !== "owner") throw new Forbidden();
+    const body = await readJson(req) as ConfigInput;
+    const list = history(params.workbenchId!);
+    if (req.headers["if-match"] !== `"${list[0]!.version}"`) throw new Conflict("version_conflict", "Settings changed. Reload before saving.");
+    const problems: string[] = [];
+    if (body.model?.catalog_entry_id !== modelId) problems.push("model: choose an approved model");
+    if (!body.parameters || typeof body.parameters !== "object") problems.push("parameters: required");
+    const max = body.parameters?.max_output_tokens;
+    if (max !== undefined && (!Number.isInteger(max) || max < 1 || max > 4096)) problems.push("parameters.max_output_tokens must be between 1 and 4096");
+    if (!Array.isArray(body.tools) || body.tools.some(t => t.tool_id !== "mock_tool" || t.version !== "1")) problems.push("tools: unknown tool version");
+    if (!Array.isArray(body.skills) || body.skills.length) problems.push("skills: unknown skill version");
+    if (problems.length) { sendJson(res, 422, { code: "config_invalid", message: "Check the configuration fields", details: { problems }, request_id: requestId }); return; }
+    const saved: ConfigVersion = { id: randomUUID(), workbench_id: params.workbenchId!, version: list[0]!.version! + 1, created_at: new Date().toISOString(), created_by: userId, snapshot: { ...body } };
+    list.unshift(saved); res.setHeader("etag", `"${saved.version}"`); sendJson(res, 201, saved);
+  });
 
   r.on("GET", "/healthz", ({ res }) => sendJson(res, 200, { status: "ok" }));
   r.on("GET", "/api/v1/me", ({ res, userId }) => sendJson(res, 200, store.me(userId)));

@@ -1,3 +1,5 @@
+import type { PlatformComponents } from "@arp/shared-types";
+type ConfigSchemas = PlatformComponents["schemas"];
 import type { AgentRun, ApiError, ContentUrl, File, FileVersion, Folder, FolderListing, Session, TranscriptEntry, User, Workbench, WorkbenchPage } from "@arp/shared-types";
 
 /** Typed client for the platform API. Types are generated from platform-api.openapi.yaml (AR-11.5). */
@@ -24,6 +26,12 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
+  agentConfig: (id: string) => request<ConfigSchemas["AgentConfigVersion"]>(`/api/v1/workbenches/${id}/agent-config`),
+  agentConfigHistory: (id: string) => request<ConfigSchemas["AgentConfigVersion"][]>(`/api/v1/workbenches/${id}/agent-config/versions`),
+  models: () => request<ConfigSchemas["CatalogModel"][]>("/api/v1/catalog/models"),
+  tools: () => request<ConfigSchemas["ToolDefinition"][]>("/api/v1/catalog/tools"),
+  skills: () => request<ConfigSchemas["Skill"][]>("/api/v1/catalog/skills"),
+  saveAgentConfig: (id: string, version: number, input: ConfigSchemas["AgentConfigSnapshotInput"]) => request<ConfigSchemas["AgentConfigVersion"]>(`/api/v1/workbenches/${id}/agent-config`, { method: "PUT", headers: { "if-match": `"${version}"` }, body: JSON.stringify(input) }),
   me: () => request<User>("/api/v1/me"),
   listWorkbenches: () => request<WorkbenchPage>("/api/v1/workbenches"),
   getWorkbench: (id: string) => request<Workbench>(`/api/v1/workbenches/${encodeURIComponent(id)}`),

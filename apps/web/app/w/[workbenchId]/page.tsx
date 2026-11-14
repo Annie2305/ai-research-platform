@@ -4,6 +4,7 @@ import { useCallback, useEffect, useState } from "react";
 import Link from "next/link";
 import { useParams, useRouter } from "next/navigation";
 import type { User, Workbench } from "@arp/shared-types";
+import { SettingsDialog } from "@/components/workbench/settings-dialog";
 import { ChatPanel } from "@/components/chat/chat-panel";
 import { ChatThreads } from "@/components/chat/chat-threads";
 import { FileExplorer } from "@/components/explorer/file-explorer";
@@ -90,6 +91,7 @@ export default function WorkbenchPage() {
             }}
           />
           <span className="text-xs text-muted-foreground" data-testid="current-role">{current.my_role}</span>
+          <SettingsDialog key={current.id} workbenchId={current.id} owner={current.my_role === "owner"} />
         </>
       }
       explorer={(
