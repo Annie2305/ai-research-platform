@@ -6,7 +6,7 @@ Before implementing, read `docs/implementation-handoff.md` §2 (conventions esta
 
 ### Issue tracker
 
-Issues live as local markdown files under `.scratch/<feature-slug>/` in this repo (no git remote). See `docs/agents/issue-tracker.md`.
+Issues live as local markdown files under `.scratch/<feature-slug>/` in this repo. See `docs/agents/issue-tracker.md`.
 
 ### Triage labels
 
@@ -15,3 +15,22 @@ Default five-role vocabulary (`needs-triage`, `needs-info`, `ready-for-agent`, `
 ### Domain docs
 
 Single-context: the glossary is in spec v0.4 § Glossary, and the ADRs are in `docs/decisions/initial-adrs.md`. See `docs/agents/domain.md`.
+
+### Code navigation: Trail-Code (`trail` / graft)
+
+This repo has a code map. Use it before reading or grepping broadly, whichever agent you are (Claude Code, Codex, other). It works from the repository root; if `trail` isn't on PATH, skip this and use normal search.
+
+| Need | Command |
+|---|---|
+| Find where something is implemented (ranked, with code inlined) | `trail ask "<question>"` |
+| Every occurrence of a name, grouped by enclosing symbol | `trail grep <pattern>` |
+| A file's API without reading the whole file | `trail skeleton <file>` |
+| Who calls a function (or what it calls: `--direction out`) | `trail callers <symbol>` |
+| Directory clusters, hubs and hotspots | `trail map` |
+| Check your diff against the repo's learnings, before committing | `trail check` |
+
+- The map refreshes itself on the next query when it's behind the code. Run `trail build` after large changes, or if `trail status` says it's stale.
+- Prefix commands with `DO_NOT_TRACK=1` (no telemetry).
+- `trail note` saves what a session worked out to `.trail/learnings/`. Whether `.trail/` is committed is still the Product Owner's decision, so don't commit it yet.
+- Setup details: `docs/agents/trail-code.md`. Claude Code loads Trail automatically through the SessionStart hook in `.claude/settings.json`; other agents run the commands above directly.
+
