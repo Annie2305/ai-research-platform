@@ -15,4 +15,6 @@
 
 ## Comments
 
+- 2026-11-14 (Product Owner clarification): MVP development may test external LLM APIs with local credentials; company deployment must use approved internal LLM endpoints. Provider switching is part of this ticket's catalogue/snapshot work, not a user-supplied API-key field. Register provider protocol, model ID, endpoint and server-side secret reference separately; select the approved model per workbench and record it in each immutable run snapshot. Include a custom internal endpoint (e.g. an OpenAI-compatible gateway if that is the company's protocol); never silently fall back to a public provider. Verify two configurations resolve independently, credentials stay server-side, and an internal-only deployment rejects public entries. The company's actual protocol/authentication remains to be supplied. The current worker still uses `createDevelopmentModel`; the opt-in Google smoke script only tests the runtime seam and does not complete this ticket.
+
 - 2026-11-14: ADR-023 extends this area. Build the snapshot as `agent-config-snapshot/1` here. Scopes, prompts, Domain Bundles and schema 2 are ticket 30 and 31; don't build them in this ticket, but don't make `skills` or `tool_definitions` hard to extend with `owner_workbench_id`.

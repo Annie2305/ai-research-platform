@@ -22,6 +22,10 @@ export interface AgentModel {
   readonly id: string;
 }
 
+/** Shared development-model limits used by API admission and the worker until ticket 13 adds snapshots. */
+const developmentModelLimits = scriptedModel({ id: "scripted-dev", name: "Scripted development model", reasoning: false, input: ["text"] });
+export const DEVELOPMENT_MODEL_LIMITS = Object.freeze({ contextWindow: developmentModelLimits.contextWindow, maxOutputTokens: developmentModelLimits.maxTokens });
+
 export interface DevelopmentModelOptions {
   /** Name of the tool the script calls once per user message. */
   toolName: string;

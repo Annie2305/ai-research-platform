@@ -13,7 +13,7 @@ export const MOCK_TOOL_VERSION = "1.0.0";
 /** Content returned to the model is bounded (AR-3.7). */
 const MAX_QUERY = 200;
 
-export function mockLookupTool(): PlatformTool {
+export function mockLookupTool(options: { delayMs?: number } = {}): PlatformTool {
   return {
     name: MOCK_TOOL_ID,
     version: MOCK_TOOL_VERSION,
@@ -28,6 +28,14 @@ export function mockLookupTool(): PlatformTool {
     replay: "safe",
     execute: async (args, { signal }) => {
       if (signal?.aborted) throw new Error("cancelled");
+      if ((options.delayMs ?? 0) > 0) {
+        await new Promise<void>((resolve, reject) => {
+          const timer = setTimeout(resolve, options.delayMs);
+          const onAbort = () => { clearTimeout(timer); reject(new Error("cancelled")); };
+          signal?.addEventListener("abort", onAbort, { once: true });
+          if (signal?.aborted) onAbort();
+        });
+      }
       const query = String(args.query).slice(0, MAX_QUERY);
       const notes = [`"${query}" matches 3 mock notes`, "note-1: synthetic data only", "note-2: no files were read"];
       return { text: notes.join("; ") + ".", details: { hits: 3, query } };

@@ -4,7 +4,7 @@
 
 **Blocked by:** 08 Pi runtime spikes S-1a to S-1d
 
-**Status:** ready-for-human (only the Compose run remains; it needs a machine with Docker)
+**Status:** ready-for-agent (implementation complete, including Compose; see the ticket 10 verification below)
 
 - [x] Compose starts API, PostgreSQL and Redis; health checks pass
 - [x] Create, list, get and rename workbench work through the real API; non-members get `not_found`

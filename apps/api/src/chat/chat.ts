@@ -1,13 +1,15 @@
 import type { AgentRun, Session, TranscriptEntry } from "@arp/shared-types";
 import type { Queue } from "bullmq";
 import type pg from "pg";
+import type { Redis } from "ioredis";
+import { DEVELOPMENT_MODEL_LIMITS } from "@arp/agent-runtime";
 import { enqueueAgentRun, type AgentRunJob } from "../agent/redis.ts";
 import { safeText } from "../db/jsonb.ts";
 import { inTransaction } from "../db/pool.ts";
 import { ApiProblem, notFound, validationFailed } from "../errors.ts";
 import { isUuid, uuidv7 } from "../ids.ts";
 import { authorize } from "../workbench/authorization.ts";
-import { appendEntry, listEntries, nextTurnIndex } from "./transcript-store.ts";
+import { appendEntry, listEntries, nextTurnIndex, repairInterruptedTurns } from "./transcript-store.ts";
 
 /**
  * Chat sessions and agent runs (PR-3.1 to PR-3.5a, ADR-013, ADR-022).
@@ -57,6 +59,7 @@ export type AgentRunDetail = AgentRun & {
 const SESSION_COLUMNS = `s.id, s.workbench_id, s.title, s.created_at,
   (SELECT r.id FROM agent_runs r WHERE r.session_id = s.id AND r.status IN ('queued', 'running') LIMIT 1) AS active_run_id,
   (SELECT r.usage FROM agent_runs r WHERE r.session_id = s.id AND r.status IN ('succeeded', 'failed', 'cancelled') AND r.usage ? 'context_window'
+       AND (r.usage->>'last_input_tokens')::bigint > 0
      ORDER BY r.ended_at DESC LIMIT 1) AS last_usage`;
 
 function toSession(r: SessionRow): Session {
@@ -105,6 +108,7 @@ export class Chat {
   constructor(
     private readonly pool: pg.Pool,
     private readonly queue: Queue<AgentRunJob>,
+    private readonly redis?: Redis,
   ) {}
 
   // ---------------------------------------------------------------- sessions
@@ -195,6 +199,36 @@ export class Chat {
     const run = await inTransaction(this.pool, async (tx) => {
       const s = await this.ownSession(tx, userId, sessionId, true);
       await authorize(tx, userId, s.workbench_id, "agent.run");
+      const active = await tx.query("SELECT 1 FROM agent_runs WHERE session_id = $1 AND status IN ('queued', 'running')", [sessionId]);
+      if (active.rowCount) throw new ApiProblem(409, "run_active", "A run is already active in this session; wait for it or cancel it");
+      await repairInterruptedTurns(tx, sessionId);
+      // A run that already overflowed means the session is full: the next message would overflow again (ADR-019).
+      const { rows: lastRun } = await tx.query<{ failure_code: string | null }>(
+        "SELECT failure_code FROM agent_runs WHERE session_id = $1 AND ended_at IS NOT NULL ORDER BY ended_at DESC LIMIT 1",
+        [sessionId],
+      );
+      if (lastRun[0]?.failure_code === "context_exceeded") {
+        throw new ApiProblem(409, "context_exceeded", "This chat has reached the model context window; start a new chat", {
+          context_window: DEVELOPMENT_MODEL_LIMITS.contextWindow,
+        });
+      }
+      // Failed, cancelled and errored runs can record 0; only real measurements count.
+      const { rows: usageRows } = await tx.query<{ usage: Record<string, unknown> }>(
+        `SELECT usage FROM agent_runs WHERE session_id = $1 AND status IN ('succeeded', 'failed', 'cancelled')
+           AND (usage->>'last_input_tokens')::bigint > 0
+         ORDER BY ended_at DESC LIMIT 1`,
+        [sessionId],
+      );
+      const lastInputTokens = Number(usageRows[0]?.usage.last_input_tokens ?? 0);
+      const estimatedTokens = Math.ceil(Buffer.byteLength(text, "utf8") / 3);
+      if (lastInputTokens + estimatedTokens + DEVELOPMENT_MODEL_LIMITS.maxOutputTokens > DEVELOPMENT_MODEL_LIMITS.contextWindow) {
+        throw new ApiProblem(409, "context_exceeded", "This message would exceed the model context window; start a new chat", {
+          last_input_tokens: lastInputTokens,
+          estimated_message_tokens: estimatedTokens,
+          max_output_tokens: DEVELOPMENT_MODEL_LIMITS.maxOutputTokens,
+          context_window: DEVELOPMENT_MODEL_LIMITS.contextWindow,
+        });
+      }
       const runId = uuidv7();
       try {
         await tx.query(
@@ -232,6 +266,23 @@ export class Chat {
       throw new ApiProblem(503, "internal", "The agent queue is unavailable; try again", undefined, true);
     }
     return toRun(run);
+  }
+
+  /** Idempotently request cancellation; the worker polls PostgreSQL if Redis pub/sub is missed. */
+  async cancelRun(userId: string, runId: string): Promise<AgentRun> {
+    const result = await inTransaction(this.pool, async (tx) => {
+      const run = await this.ownRun(userId, runId);
+      if (TERMINAL.includes(run.status)) throw new ApiProblem(409, "run_terminal", "The run has already finished");
+      const { rows } = await tx.query<RunRow>(
+        `UPDATE agent_runs SET cancel_requested_at = COALESCE(cancel_requested_at, now())
+         WHERE id = $1 AND status IN ('queued', 'running') RETURNING *`,
+        [runId],
+      );
+      if (!rows[0]) throw new ApiProblem(409, "run_terminal", "The run has already finished");
+      return rows[0];
+    });
+    if (this.redis) await this.redis.publish(`run-control:${runId}`, "cancel").catch(() => undefined);
+    return toRun(result);
   }
 
   async getRun(userId: string, runId: string): Promise<AgentRunDetail> {

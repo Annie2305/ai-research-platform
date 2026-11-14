@@ -1,4 +1,5 @@
 import type { Worker } from "bullmq";
+import { DEVELOPMENT_MODEL_LIMITS } from "@arp/agent-runtime";
 import type { Redis } from "ioredis";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { inject } from "vitest";
@@ -21,7 +22,7 @@ beforeAll(async () => {
   s = await startServer();
   publisher = createRedis(inject("redisUrl"), "test-worker-events");
   workerConnection = createRedis(inject("redisUrl"), "test-worker-queue", { forBullmqWorker: true });
-  const deps = developmentRunnerDeps({ attribution: "none", eventsRetentionSeconds: RETENTION_SECONDS, leaseSeconds: 30, devStreamDelayMs: 3 }, s.pool, publisher);
+  const deps = developmentRunnerDeps({ attribution: "none", eventsRetentionSeconds: RETENTION_SECONDS, leaseSeconds: 30, devStreamDelayMs: 3, devToolDelayMs: 0 }, s.pool, publisher);
   worker = startAgentWorker(deps, workerConnection, 4);
   await worker.waitUntilReady();
 });
@@ -140,6 +141,28 @@ describe("sessions", () => {
       expect(res.status, JSON.stringify(body).slice(0, 80)).toBe(422);
       expect(res.json.code).toBe("validation_failed");
     }
+  });
+
+  it("rejects context overflow at admission without creating a run or transcript entry", async () => {
+    const { owner, workbenchId } = await workbenchWithOwner();
+    const sessionId = await newSession(owner, workbenchId);
+    const completed = await send(owner, sessionId, "Seed context usage");
+    await finished(owner, completed.id);
+    const used = DEVELOPMENT_MODEL_LIMITS.contextWindow - DEVELOPMENT_MODEL_LIMITS.maxOutputTokens - 1;
+    await s.pool.query("UPDATE agent_runs SET usage = usage || jsonb_build_object('last_input_tokens', $2::int) WHERE id = $1", [completed.id, used]);
+    const before = (await req("GET", `/api/v1/sessions/${sessionId}/transcript`, { as: owner })).json.items.length;
+
+    const rejected = await req("POST", `/api/v1/sessions/${sessionId}/messages`, { as: owner, body: { text: "🙂" } });
+    expect(rejected.status).toBe(409);
+    expect(rejected.json.code).toBe("context_exceeded");
+    expect(rejected.json.details).toMatchObject({
+      last_input_tokens: used,
+      estimated_message_tokens: 2,
+      max_output_tokens: DEVELOPMENT_MODEL_LIMITS.maxOutputTokens,
+      context_window: DEVELOPMENT_MODEL_LIMITS.contextWindow,
+    });
+    expect((await req("GET", `/api/v1/sessions/${sessionId}/transcript`, { as: owner })).json.items).toHaveLength(before);
+    expect((await req("GET", `/api/v1/sessions/${sessionId}`, { as: owner })).json.active_run_id).toBeNull();
   });
 });
 

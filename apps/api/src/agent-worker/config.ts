@@ -23,6 +23,8 @@ export interface WorkerConfig {
   leaseSeconds: number;
   /** Delay before each scripted stream event, so tokens visibly stream. */
   devStreamDelayMs: number;
+  /** Optional blocking mock-tool delay for cancellation and worker-loss integration tests. */
+  devToolDelayMs: number;
 }
 
 function positiveInt(env: NodeJS.ProcessEnv, name: string, fallback: number, min = 1): number {
@@ -60,5 +62,6 @@ export function loadWorkerConfig(env: NodeJS.ProcessEnv = process.env): WorkerCo
     eventsRetentionSeconds: positiveInt(env, "RUN_EVENTS_RETENTION_SECONDS", 3600),
     leaseSeconds: positiveInt(env, "RUN_LEASE_SECONDS", 30, 3),
     devStreamDelayMs: positiveInt(env, "AGENT_DEV_STREAM_DELAY_MS", 25, 0),
+    devToolDelayMs: positiveInt(env, "AGENT_DEV_TOOL_DELAY_MS", 0, 0),
   };
 }

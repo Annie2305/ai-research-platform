@@ -17,7 +17,7 @@ export {
   PROVIDER_ATTRIBUTION_VALUES,
   type ProviderAttribution,
 } from "./attribution.ts";
-export { agentModel, createDevelopmentModel, type AgentModel, type DevelopmentModelOptions } from "./model.ts";
+export { agentModel, createDevelopmentModel, DEVELOPMENT_MODEL_LIMITS, type AgentModel, type DevelopmentModelOptions } from "./model.ts";
 export { isContextOverflowFailure } from "./overflow.ts";
 export { createRunAgent, type RunAgentOptions } from "./run-agent.ts";
 export {

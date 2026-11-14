@@ -14,8 +14,7 @@ const CONTENT_ORIGIN = process.env.NEXT_PUBLIC_CONTENT_ORIGIN ?? "http://localho
 
 /**
  * Routes served by the real API (path-to-regexp; `:id` matches one segment only).
- * Ticket 10 adds chat: sessions, transcripts, messages, runs and run events (SSE). Run cancel stays on the mock
- * until ticket 11 implements it, so Cancel fails against the real API for now.
+ * Ticket 11 adds cancellation to the real API chat routes.
  */
 const REAL_API_ROUTES = [
   "/api/v1/me",
@@ -28,9 +27,11 @@ const REAL_API_ROUTES = [
   "/api/v1/sessions/:sessionId/messages",
   "/api/v1/agent-runs/:runId",
   "/api/v1/agent-runs/:runId/events",
+  "/api/v1/agent-runs/:runId/cancel",
 ];
 
 const nextConfig: NextConfig = {
+  distDir: process.env.NEXT_DIST_DIR ?? ".next",
   transpilePackages: ["@arp/shared-types"],
   async rewrites() {
     // Rewrites are tried in order; the first match wins.

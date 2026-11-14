@@ -86,10 +86,88 @@ export async function commitTurn(
 /** The session's messages in order, as handed to a new run. */
 export async function loadMessages(db: Queryable, sessionId: string): Promise<StoredMessage[]> {
   const { rows } = await db.query<{ message: StoredMessage }>(
-    "SELECT message FROM session_transcript_entries WHERE session_id = $1 ORDER BY seq",
+    "SELECT message FROM session_transcript_entries WHERE session_id = $1 AND status <> 'provisional' ORDER BY seq",
     [sessionId],
   );
   return rows.map((r) => r.message);
+}
+
+/** Repairs every finished interrupted run in a session, plus an optional current run before it is terminalized. */
+export async function repairInterruptedTurns(tx: Queryable, sessionId: string, current?: { runId: string; reason: string }): Promise<void> {
+    // Admission also locks this row, so a repair is complete before a new user entry can be appended.
+    await tx.query("SELECT id FROM chat_sessions WHERE id = $1 FOR UPDATE", [sessionId]);
+    const candidates = await tx.query<{ id: string; failure_code: string | null; status: string }>(
+      `SELECT r.id, r.failure_code, r.status FROM agent_runs r
+       WHERE r.session_id = $1 AND (r.status IN ('failed', 'cancelled') OR r.id = $2)
+       AND EXISTS (SELECT 1 FROM session_transcript_entries e WHERE e.run_id = r.id AND e.entry_kind = 'user')
+       AND NOT EXISTS (SELECT 1 FROM session_transcript_entries e WHERE e.run_id = r.id AND e.entry_kind = 'platform_interruption')
+       ORDER BY r.created_at, r.id`,
+      [sessionId, current?.runId ?? null],
+    );
+    for (const run of candidates.rows) {
+      const entries = await tx.query<{ seq: string; turn_index: number; entry_kind: EntryKind; status: EntryStatus; message: StoredMessage }>(
+        "SELECT seq, turn_index, entry_kind, status, message FROM session_transcript_entries WHERE run_id = $1 ORDER BY seq",
+        [run.id],
+      );
+      const existingToolResults = new Set(entries.rows.filter((r) => r.entry_kind === "tool_result").map((r) => String(r.message.toolCallId)));
+      // Pi drops errored and aborted assistant messages from provider requests (pi-ai transformMessages), so a
+      // synthetic result for one of their tool calls would reach the provider as an orphan tool result.
+      const replayable = entries.rows.filter((r) => r.entry_kind === "assistant" && r.message.stopReason !== "error" && r.message.stopReason !== "aborted");
+      for (const entry of replayable) {
+        const blocks = Array.isArray(entry.message.content) ? entry.message.content as Array<Record<string, unknown>> : [];
+        for (const block of blocks.filter((b) => b.type === "toolCall")) {
+          const callId = String(block.id ?? "");
+          if (!callId || existingToolResults.has(callId)) continue;
+          const execution = await tx.query<{ id: string; status: string; result_summary: Record<string, unknown> | null }>(
+            "SELECT id, status, result_summary FROM tool_executions WHERE agent_run_id = $1 AND tool_call_id = $2",
+            [run.id, callId],
+          );
+          const record = execution.rows[0];
+          const resultText = record?.status === "succeeded"
+            ? `Tool completed before the interruption. ${JSON.stringify(record.result_summary ?? {})}`
+            : record?.status === "started"
+              ? `Tool outcome is unknown after interruption; see tool execution ${record.id}.`
+              : record
+                ? `Tool ended with status ${record.status}; see tool execution ${record.id}.`
+                : "Tool was not executed because the run was interrupted.";
+          await appendEntry(tx, {
+            sessionId,
+            runId: run.id,
+            turnIndex: entry.turn_index,
+            kind: "tool_result",
+            status: "repaired",
+            message: {
+              role: "toolResult",
+              toolCallId: callId,
+              toolName: String(block.name ?? "unknown"),
+              content: [{ type: "text", text: resultText }],
+              isError: true,
+              details: { repaired: true, tool_execution_id: record?.id ?? null },
+              timestamp: Date.now(),
+            },
+          });
+          existingToolResults.add(callId);
+        }
+      }
+      // A tool still marked started can't finish any more: the run is over.
+      await tx.query("UPDATE tool_executions SET status = 'interrupted', ended_at = now() WHERE agent_run_id = $1 AND status = 'started'", [run.id]);
+      const reason = current?.runId === run.id ? current.reason : run.failure_code ?? run.status;
+      const turnIndex = Math.max(0, ...entries.rows.map((entry) => entry.turn_index));
+      await appendEntry(tx, {
+        sessionId,
+        runId: run.id,
+        turnIndex,
+        kind: "platform_interruption",
+        status: "repaired",
+        message: {
+          role: "custom",
+          customType: "platform_interruption",
+          content: [{ type: "text", text: `The previous turn was interrupted (${reason}). Continue from the user's latest message without repeating actions whose outcome is unknown.` }],
+          timestamp: Date.now(),
+        },
+      });
+      await tx.query("UPDATE session_transcript_entries SET status = 'repaired' WHERE run_id = $1 AND status = 'provisional'", [run.id]);
+    }
 }
 
 /**

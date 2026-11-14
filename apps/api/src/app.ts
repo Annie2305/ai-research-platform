@@ -95,7 +95,7 @@ export function buildApp({ pool, redis, agentQueue, authenticate, logger = false
         req.principal = await authenticate(req.headers);
       });
       registerRoutes(v1, new Workbenches(pool));
-      registerChatRoutes(v1, new Chat(pool, agentQueue), redis);
+      registerChatRoutes(v1, new Chat(pool, agentQueue, redis), redis);
     },
     { prefix: "/api/v1" },
   );
@@ -235,6 +235,8 @@ function registerChatRoutes(v1: FastifyInstance, chat: Chat, redis: Redis) {
   );
 
   v1.get<{ Params: { runId: string } }>("/agent-runs/:runId", async (req) => chat.getRun(me(req).id, req.params.runId));
+
+  v1.post<{ Params: { runId: string } }>("/agent-runs/:runId/cancel", async (req, reply) => reply.status(202).send(await chat.cancelRun(me(req).id, req.params.runId)));
 
   v1.get<{ Params: { runId: string } }>("/agent-runs/:runId/events", async (req, reply) => streamRunEvents({ chat, redis }, req, reply, me(req).id));
 }

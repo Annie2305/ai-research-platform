@@ -58,7 +58,8 @@ export async function streamRunEvents(deps: RunEventsDeps, req: FastifyRequest<{
     conn.disconnect();
     res.end();
   };
-  req.raw.on("close", finish); // a disconnect never cancels the run
+  res.on("close", finish); // response socket closure stops only this reader
+  if (req.raw.destroyed || res.destroyed) finish();
 
   const write = (id: string | null, event: RunEvent) => {
     if (open) res.write(`${id ? `id: ${id}\n` : ""}data: ${JSON.stringify(event)}\n\n`);
@@ -87,9 +88,19 @@ export async function streamRunEvents(deps: RunEventsDeps, req: FastifyRequest<{
         if (TERMINAL.includes(await deps.chat.runStatus(runId))) {
           if (!(await conn.exists(key))) return await expired();
           const tail = await conn.xrange(key, `(${cursor}`, "+", "COUNT", 1);
-          if (tail.length === 0) return finish();
+          if (tail.length === 0) {
+            const current = cursor === "0-0" ? [] : await conn.xrange(key, cursor, cursor);
+            const raw = current[0]?.[1]?.[current[0]![1].indexOf(EVENT_FIELD) + 1];
+            const currentEvent = raw ? JSON.parse(raw) as RunEvent : null;
+            return currentEvent && TERMINAL_EVENTS.has(currentEvent.type) ? finish() : await expired();
+          }
         }
         continue;
+      }
+      try {
+        await deps.chat.ownRun(userId, runId); // membership can be revoked while a long-lived stream is open
+      } catch {
+        return finish();
       }
       for (const [, entries] of result) {
         for (const [id, fields] of entries) {
@@ -104,6 +115,7 @@ export async function streamRunEvents(deps: RunEventsDeps, req: FastifyRequest<{
     }
   } catch (e) {
     if (open) req.log.warn({ err: e, run_id: runId }, "run event stream ended with an error");
-    finish(); // the client reconnects with Last-Event-ID
+    if (open && TERMINAL.includes(await deps.chat.runStatus(runId).catch(() => "running" as never))) await expired();
+    else finish(); // the client reconnects with Last-Event-ID
   }
 }

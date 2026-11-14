@@ -87,7 +87,7 @@ export interface RunUsage {
   cacheWrite: number;
   totalTokens: number;
   cost: number;
-  /** `usage.input` of the run's last assistant message: the session's context usage (PR-3.7). */
+  /** Prompt tokens (input + cache read + cache write) of the run's last successful assistant message (PR-3.7). */
   lastInputTokens: number;
 }
 
@@ -155,6 +155,13 @@ export async function runAgentTurn(input: RunAgentTurnInput): Promise<RunOutcome
     systemPrompt: input.systemPrompt,
     tools: input.tools.map(toAgentTool),
     messages: input.transcript as unknown as AgentMessage[],
+    convertToLlm: (messages) => messages.flatMap((message) => {
+      if ((message as { role?: string }).role !== "custom") return [message as Message];
+      const custom = message as unknown as { customType?: string; content?: unknown; timestamp?: number };
+      if (custom.customType !== "platform_interruption") return [message as Message];
+      const content = typeof custom.content === "string" ? custom.content : textOf(custom.content);
+      return [{ role: "user" as const, content: [{ type: "text" as const, text: content }], timestamp: custom.timestamp ?? Date.now() }];
+    }),
     streamFn: input.model.streamFn,
     attribution: input.attribution,
     sessionId: input.sessionId,
@@ -193,7 +200,11 @@ export async function runAgentTurn(input: RunAgentTurnInput): Promise<RunOutcome
           usage.cacheWrite += message.usage.cacheWrite;
           usage.totalTokens += message.usage.totalTokens;
           usage.cost += message.usage.cost.total;
-          usage.lastInputTokens = message.usage.input;
+          // Context usage (PR-3.7, ADR-019 admission) is the prompt size the provider measured, cached parts included.
+          // Errored and aborted messages report 0, which would hide a full context, so they never overwrite it.
+          if (message.stopReason !== "error" && message.stopReason !== "aborted") {
+            usage.lastInputTokens = message.usage.input + message.usage.cacheRead + message.usage.cacheWrite;
+          }
           await input.sink.message({ kind: "assistant", message: structuredClone(message) as unknown as TranscriptMessage, turn: Math.max(turn, 0) });
         } else if (message.role === "system" || message.role === "user") {
           await input.sink.message({ kind: message.role, message: structuredClone(message) as unknown as TranscriptMessage, turn: Math.max(turn, 0) });
@@ -218,6 +229,10 @@ export async function runAgentTurn(input: RunAgentTurnInput): Promise<RunOutcome
         return;
       }
       case "turn_end":
+        // Provider errors (including context overflow) must stay provisional so the worker can repair them before
+        // the run becomes terminal. A committed failed assistant turn would be provider-valid but would hide the
+        // interrupted-turn marker from the next request.
+        if (finalAssistant?.stopReason === "error") return;
         await input.sink.turnCommitted({
           turn: Math.max(turn, 0),
           toolResults: event.toolResults.map((r) => structuredClone(r) as unknown as TranscriptMessage),
@@ -242,7 +257,9 @@ export async function runAgentTurn(input: RunAgentTurnInput): Promise<RunOutcome
   const onAbort = () => agent.abort();
   input.signal?.addEventListener("abort", onAbort, { once: true });
   try {
-    if (input.signal?.aborted) agent.abort();
+    if (input.signal?.aborted) {
+      return { status: "cancelled", usage };
+    }
     await agent.continue();
   } finally {
     input.signal?.removeEventListener("abort", onAbort);

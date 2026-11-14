@@ -10,10 +10,10 @@ import { createScriptedStreamFn, scriptedModel, type ScriptedRequest, type Scrip
 import { createRedis, type AgentRunJob } from "../src/agent/redis.ts";
 import { loadWorkerConfig } from "../src/agent-worker/config.ts";
 import { mockLookupTool } from "../src/agent-worker/mock-tool.ts";
-import { executeRun, type RunnerDeps } from "../src/agent-worker/runner.ts";
+import { executeRun, sweepStaleRuns, type RunnerDeps } from "../src/agent-worker/runner.ts";
 import { DEVELOPMENT_SYSTEM_PROMPT } from "../src/agent-worker/worker.ts";
 import { Chat } from "../src/chat/chat.ts";
-import { loadMessages } from "../src/chat/transcript-store.ts";
+import { loadMessages, repairInterruptedTurns } from "../src/chat/transcript-store.ts";
 import { ConfigError } from "../src/config.ts";
 import { jsonbSafe, REPLACEMENT } from "../src/db/jsonb.ts";
 import { createPool } from "../src/db/pool.ts";
@@ -113,6 +113,212 @@ describe("transcript rows", () => {
     expect(run.rows[0]).toMatchObject({ status: "failed", failure_code: "provider_error" });
     const events = await redis.xrange(`run-events:${runId}`, "-", "+");
     expect(JSON.parse(events.at(-1)![1][1]!)).toMatchObject({ type: "run_failed", data: { code: "provider_error" } });
+  });
+});
+
+describe("cancellation and interrupted turn repair (ADR-013, ADR-022)", () => {
+  it("cancels a blocking tool through database polling when pub/sub is missed, repairs once, then resumes", async () => {
+    const { userId, sessionId } = await sessionFor();
+    let started!: () => void;
+    const toolStarted = new Promise<void>((resolve) => { started = resolve; });
+    const blocking = {
+      ...mockLookupTool(),
+      execute: async (_args: Record<string, unknown>, { signal }: { signal: AbortSignal | undefined }) => {
+        started();
+        return await new Promise<never>((_resolve, reject) => {
+          if (signal?.aborted) reject(new Error("cancelled"));
+          else signal?.addEventListener("abort", () => reject(new Error("cancelled")), { once: true });
+        });
+      },
+    };
+    const script = createScriptedStreamFn(({ context }: ScriptedRequest): ScriptedResponse => {
+      if (context.messages.at(-1)?.role === "toolResult") return { content: [{ type: "text", text: "finished" }] };
+      return { content: [{ type: "toolCall", id: "cancel_call", name: "mock_lookup", arguments: { query: "wait" } }] };
+    });
+    const run = await chat.sendMessage(userId, sessionId, "cancel during tool", "cancel-test");
+    const running = executeRun({ ...deps(agentModel(scriptedModel(), script)), tools: [blocking], cancelPollMs: 10 }, run.id!);
+    await toolStarted;
+    await pool.query("UPDATE agent_runs SET cancel_requested_at = now() WHERE id = $1", [run.id]);
+    expect(await running).toMatchObject({ status: "cancelled" });
+    const rows = await pool.query("SELECT entry_kind FROM session_transcript_entries WHERE run_id = $1 ORDER BY seq", [run.id]);
+    expect(rows.rows.map((r) => r.entry_kind)).toContain("platform_interruption");
+    expect(rows.rows.filter((r) => r.entry_kind === "tool_result")).toHaveLength(1);
+
+    const client = await pool.connect();
+    try {
+      await client.query("BEGIN");
+      await repairInterruptedTurns(client, sessionId);
+      await client.query("COMMIT");
+    } finally { client.release(); }
+    const afterRepair = await pool.query("SELECT entry_kind FROM session_transcript_entries WHERE run_id = $1", [run.id]);
+    expect(afterRepair.rows.filter((r) => r.entry_kind === "platform_interruption")).toHaveLength(1);
+    expect(afterRepair.rows.filter((r) => r.entry_kind === "tool_result")).toHaveLength(1);
+
+    const resumed = createScriptedStreamFn(({ context }: ScriptedRequest): ScriptedResponse => {
+      expect(context.messages.some((m) => (m.role as string) === "custom" || (m.role as string) === "platform_interruption")).toBe(false);
+      expect(context.messages.filter((m) => m.role === "user").length).toBeGreaterThan(1);
+      expect(JSON.stringify(context.messages)).toContain("previous turn was interrupted");
+      return { content: [{ type: "text", text: "resumed" }] };
+    });
+    expect((await runMessage(userId, sessionId, "continue", agentModel(scriptedModel(), resumed))).outcome).toMatchObject({ status: "succeeded" });
+  });
+
+  it("cancels promptly through pub/sub from the API cancel call, well before the poll interval", async () => {
+    const { userId, sessionId } = await sessionFor();
+    const chatWithRedis = new Chat(pool, noQueue, redis);
+    let started!: () => void;
+    const toolStarted = new Promise<void>((resolve) => { started = resolve; });
+    const blocking = {
+      ...mockLookupTool(),
+      execute: async (_args: Record<string, unknown>, { signal }: { signal: AbortSignal | undefined }) => {
+        started();
+        return await new Promise<never>((_resolve, reject) => {
+          if (signal?.aborted) reject(new Error("cancelled"));
+          else signal?.addEventListener("abort", () => reject(new Error("cancelled")), { once: true });
+        });
+      },
+    };
+    const script = createScriptedStreamFn(({ context }: ScriptedRequest): ScriptedResponse =>
+      context.messages.at(-1)?.role === "toolResult"
+        ? { content: [{ type: "text", text: "finished" }] }
+        : { content: [{ type: "toolCall", id: "pubsub_call", name: "mock_lookup", arguments: { query: "wait" } }] });
+    const run = await chatWithRedis.sendMessage(userId, sessionId, "cancel me", "pubsub-cancel");
+    // Polling is pushed far out, so only pub/sub can stop the run inside the timeout below.
+    const running = executeRun({ ...deps(agentModel(scriptedModel(), script)), tools: [blocking], cancelPollMs: 60_000 }, run.id!);
+    await toolStarted;
+    await new Promise((r) => setTimeout(r, 50)); // let the control connection finish subscribing
+    const t0 = Date.now();
+    expect(await chatWithRedis.cancelRun(userId, run.id!)).toMatchObject({ id: run.id });
+    expect(await running).toMatchObject({ status: "cancelled" });
+    expect(Date.now() - t0).toBeLessThan(2_000);
+    // A second cancel on a finished run is refused, and other users can't cancel.
+    await expect(chatWithRedis.cancelRun(userId, run.id!)).rejects.toMatchObject({ code: "run_terminal" });
+    const other = await sessionFor();
+    await expect(chatWithRedis.cancelRun(other.userId, run.id!)).rejects.toMatchObject({ code: "not_found" });
+  });
+
+  it("a worker lost mid-tool fails the run as worker_lost, keeps the tool call with a synthetic result, and fences the old worker", async () => {
+    const { userId, sessionId } = await sessionFor();
+    let started!: () => void;
+    const toolStarted = new Promise<void>((resolve) => { started = resolve; });
+    // A worker that stops renewing its lease: the tool never returns on its own.
+    const hung = {
+      ...mockLookupTool(),
+      execute: async (_args: Record<string, unknown>, { signal }: { signal: AbortSignal | undefined }) => {
+        started();
+        return await new Promise<never>((_resolve, reject) => signal?.addEventListener("abort", () => reject(new Error("aborted")), { once: true }));
+      },
+    };
+    const script = createScriptedStreamFn(({ context }: ScriptedRequest): ScriptedResponse =>
+      context.messages.at(-1)?.role === "toolResult"
+        ? { content: [{ type: "text", text: "late" }] }
+        : { content: [{ type: "text", text: "looking" }, { type: "toolCall", id: "lost_call", name: "mock_lookup", arguments: { query: "x" } }] });
+    const run = await chat.sendMessage(userId, sessionId, "worker dies here", "worker-lost");
+    const stale = executeRun({ ...deps(agentModel(scriptedModel(), script)), tools: [hung], cancelPollMs: 20 }, run.id!);
+    await toolStarted;
+
+    // Simulate the worker dying: its lease lapses and the sweeper (another worker) takes over.
+    await pool.query("UPDATE agent_runs SET lease_until = now() - interval '1 second' WHERE id = $1", [run.id]);
+    expect(await sweepStaleRuns(deps(agentModel(scriptedModel(), createScriptedStreamFn([]))), { jobState: async () => "active" })).toBe(1);
+    expect((await pool.query("SELECT status, failure_code FROM agent_runs WHERE id = $1", [run.id])).rows[0]).toEqual({ status: "failed", failure_code: "worker_lost" });
+
+    // The stale executor notices through polling and is fenced: no writes, no second terminal event.
+    await stale;
+    const entries = await pool.query<{ entry_kind: string; status: string; message: { toolCallId?: string; isError?: boolean } }>(
+      "SELECT entry_kind, status, message FROM session_transcript_entries WHERE run_id = $1 ORDER BY seq", [run.id]);
+    expect(entries.rows.map((r) => r.entry_kind)).toEqual(["user", "assistant", "tool_result", "platform_interruption"]);
+    expect(entries.rows[2]!.message).toMatchObject({ toolCallId: "lost_call", isError: true });
+    expect(entries.rows.slice(1).every((r) => r.status === "repaired")).toBe(true);
+    const events = await redis.xrange(`run-events:${run.id}`, "-", "+");
+    expect(events.map(([, f]) => JSON.parse(f[1]!).type).filter((t: string) => t.startsWith("run_") && t !== "run_started")).toEqual(["run_failed"]);
+    expect(JSON.stringify(entries.rows[2]!.message)).toContain("outcome is unknown");
+    // The execution the dead worker started is closed, so the run view doesn't show a tool still running.
+    expect((await pool.query("SELECT status FROM tool_executions WHERE agent_run_id = $1", [run.id])).rows).toEqual([{ status: "interrupted" }]);
+
+    // The session continues.
+    const resumed = createScriptedStreamFn([{ content: [{ type: "text", text: "back" }] }]);
+    expect((await runMessage(userId, sessionId, "still there?", agentModel(scriptedModel(), resumed))).outcome).toMatchObject({ status: "succeeded" });
+  });
+
+  it("leaves an old queued run alone while its job is still waiting behind busy workers", async () => {
+    const { userId, sessionId } = await sessionFor();
+    const waiting = await chat.sendMessage(userId, sessionId, "in the backlog", "sweep-backlog");
+    await pool.query("UPDATE agent_runs SET created_at = now() - interval '10 minutes' WHERE id = $1", [waiting.id]);
+    const sweepDeps = deps(agentModel(scriptedModel(), createScriptedStreamFn([])));
+    for (const state of ["waiting", "prioritized", "delayed", "active"]) {
+      await sweepStaleRuns(sweepDeps, { jobState: async (id) => (id === waiting.id ? state : "active"), queuedGraceSeconds: 1 });
+      expect((await pool.query("SELECT status FROM agent_runs WHERE id = $1", [waiting.id])).rows[0]).toEqual({ status: "queued" });
+    }
+    // Redis unavailable: no guess, the run stays queued.
+    await sweepStaleRuns(sweepDeps, { jobState: async () => { throw new Error("redis down"); }, queuedGraceSeconds: 1 });
+    expect((await pool.query("SELECT status FROM agent_runs WHERE id = $1", [waiting.id])).rows[0]).toEqual({ status: "queued" });
+    await pool.query("UPDATE agent_runs SET status = 'cancelled', ended_at = now() WHERE id = $1", [waiting.id]);
+  });
+
+  it("sweeps stale queued runs whose job is gone, repairs them, and never retries the job", async () => {
+    const { userId, sessionId } = await sessionFor();
+    const queued = await chat.sendMessage(userId, sessionId, "never queued", "sweep-queued");
+    await pool.query("UPDATE agent_runs SET created_at = now() - interval '1 minute' WHERE id = $1", [queued.id]);
+    expect(await sweepStaleRuns(deps(agentModel(scriptedModel(), createScriptedStreamFn([]))), { jobState: async (id) => (id === queued.id ? "unknown" : "active"), queuedGraceSeconds: 1 })).toBe(1);
+    expect((await pool.query("SELECT status, failure_code FROM agent_runs WHERE id = $1", [queued.id])).rows[0]).toEqual({ status: "failed", failure_code: "worker_lost" });
+    expect((await loadMessages(pool, sessionId)).some((message) => message.role === "custom")).toBe(true);
+    expect(await executeRun(deps(agentModel(scriptedModel(), createScriptedStreamFn([]))), queued.id!)).toBe("skipped");
+    const events = await redis.xrange(`run-events:${queued.id}`, "-", "+");
+    expect(events.map(([, fields]) => JSON.parse(fields[1]!).type)).toEqual(["run_failed"]);
+  });
+});
+
+describe("repair of errored and aborted assistant messages", () => {
+  it("adds no synthetic result for a tool call in an errored message, so the next request has no orphan tool result", async () => {
+    const { userId, sessionId } = await sessionFor();
+    const failed = await runMessage(userId, sessionId, "start", agentModel(scriptedModel(), createScriptedStreamFn([
+      { content: [{ type: "toolCall", id: "half_call", name: "mock_lookup", arguments: { query: "cut off" } }], errorMessage: "stream reset by peer" },
+    ])));
+    expect(failed.outcome).toMatchObject({ status: "failed" });
+    const rows = await pool.query("SELECT entry_kind FROM session_transcript_entries WHERE run_id = $1 ORDER BY seq", [failed.runId]);
+    expect(rows.rows.map((r) => r.entry_kind)).toEqual(["user", "assistant", "platform_interruption"]);
+
+    const next = createScriptedStreamFn(({ context }: ScriptedRequest): ScriptedResponse => {
+      const callIds = new Set(context.messages.flatMap((m) => (m.role === "assistant" ? m.content.filter((c) => c.type === "toolCall").map((c) => c.id) : [])));
+      const orphans = context.messages.filter((m) => m.role === "toolResult" && !callIds.has(m.toolCallId));
+      expect(orphans).toEqual([]);
+      return { content: [{ type: "text", text: "recovered" }] };
+    });
+    expect((await runMessage(userId, sessionId, "again", agentModel(scriptedModel(), next))).outcome).toMatchObject({ status: "succeeded" });
+  });
+});
+
+describe("context window fail-fast (ADR-019)", () => {
+  it("repairs runtime provider overflow before the session continues", async () => {
+    const { userId, sessionId } = await sessionFor();
+    const failed = await runMessage(userId, sessionId, "too much history", agentModel(scriptedModel(), createScriptedStreamFn([
+      { content: [], errorMessage: "prompt is too long: 250000 tokens > 200000 maximum" },
+    ])));
+    expect(failed.outcome).toMatchObject({ status: "failed", failureCode: "context_exceeded" });
+    const interrupted = await pool.query("SELECT entry_kind, status FROM session_transcript_entries WHERE run_id = $1 ORDER BY seq", [failed.runId]);
+    expect(interrupted.rows.map((r) => r.entry_kind)).toEqual(["user", "assistant", "platform_interruption"]);
+    expect(interrupted.rows[1].status).toBe("repaired");
+
+    expect(JSON.stringify(await loadMessages(pool, sessionId))).toContain("previous turn was interrupted (context_exceeded)");
+
+    // The session is full: the next message is refused at admission (ADR-019: start a new session), with no run.
+    await expect(chat.sendMessage(userId, sessionId, "continue", "after-overflow")).rejects.toMatchObject({ code: "context_exceeded" });
+    expect((await pool.query("SELECT count(*)::int AS n FROM agent_runs WHERE session_id = $1", [sessionId])).rows[0].n).toBe(1);
+  });
+
+  it("a failed or cancelled run's zero usage doesn't hide the last measured context size", async () => {
+    const { userId, sessionId } = await sessionFor();
+    const big = await runMessage(userId, sessionId, "first", agentModel(scriptedModel(), createScriptedStreamFn([
+      { content: [{ type: "text", text: "ok" }], usage: { input: 150_000, cacheRead: 40_000, output: 10 } },
+    ])));
+    expect(big.outcome).toMatchObject({ status: "succeeded" });
+    expect((await pool.query("SELECT usage->>'last_input_tokens' AS t FROM agent_runs WHERE id = $1", [big.runId])).rows[0].t).toBe("190000");
+    // A provider error reports 0 input tokens.
+    await runMessage(userId, sessionId, "second", agentModel(scriptedModel(), createScriptedStreamFn([{ content: [], errorMessage: "upstream 500" }])));
+    // 190,000 measured + this message + max output still exceeds the window, so admission refuses.
+    await expect(chat.sendMessage(userId, sessionId, "x".repeat(30_000), "third")).rejects.toMatchObject({ code: "context_exceeded" });
+    const session = await chat.getSession(userId, sessionId);
+    expect(session.context).toMatchObject({ last_input_tokens: 190_000 });
   });
 });
 

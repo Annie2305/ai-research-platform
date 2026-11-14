@@ -11,8 +11,9 @@ export class ApiRequestError extends Error {
 }
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  // FormData bodies set their own multipart boundary; everything else is JSON.
-  const jsonHeaders: Record<string, string> = init?.body instanceof FormData ? {} : { "content-type": "application/json" };
+  // FormData bodies set their own multipart boundary; other bodies are JSON. Bodyless requests (cancel, delete)
+  // send no content type: the real API rejects an empty body declared as JSON.
+  const jsonHeaders: Record<string, string> = init?.body == null || init.body instanceof FormData ? {} : { "content-type": "application/json" };
   const res = await fetch(path, { ...init, headers: { ...jsonHeaders, ...init?.headers } });
   if (!res.ok) {
     const body = (await res.json().catch(() => null)) as ApiError | null;

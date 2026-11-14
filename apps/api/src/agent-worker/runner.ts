@@ -3,7 +3,7 @@ import type { RunEvent } from "@arp/shared-types";
 import type { Redis } from "ioredis";
 import type pg from "pg";
 import { EVENT_FIELD, runEventsKey } from "../agent/redis.ts";
-import { appendEntry, commitTurn, loadMessages } from "../chat/transcript-store.ts";
+import { appendEntry, loadMessages, repairInterruptedTurns } from "../chat/transcript-store.ts";
 import { toJsonb } from "../db/jsonb.ts";
 import { uuidv7 } from "../ids.ts";
 
@@ -17,9 +17,9 @@ import { uuidv7 } from "../ids.ts";
  * 4. Writes the terminal status and usage to PostgreSQL first, then appends the terminal event, so a client that
  *    sees `run_finished` reads the complete transcript. The stream then expires after the retention period.
  *
- * Not here yet (ticket 11): cancellation (`cancel_requested_at`, `run-control:{id}`, polling) through `signal`,
- * worker_lost detection from expired leases, and repair of interrupted turns before `loadMessages`.
- * Not here yet (ticket 12): the admission check; runtime overflow already maps to `context_exceeded`.
+ * Cancellation propagates through pub/sub and DB polling; abandoned queued runs and expired leases are swept, and
+ * interrupted turns are repaired before reuse (ticket 11). Runtime provider overflow is repaired and fails with
+ * `context_exceeded` (ticket 12); admission limits are shared with the API until ticket 13 adds model snapshots.
  */
 
 export interface RunnerDeps {
@@ -33,6 +33,7 @@ export interface RunnerDeps {
   systemPrompt: string;
   eventsRetentionSeconds: number;
   leaseSeconds: number;
+  cancelPollMs?: number;
   log?: (message: string, fields?: Record<string, unknown>) => void;
 }
 
@@ -57,10 +58,19 @@ export class RunEventPublisher {
   async publish(type: RunEvent["type"], data: Record<string, unknown> = {}): Promise<string> {
     const event: RunEvent = { type, run_id: this.runId, data };
     const key = runEventsKey(this.runId);
-    const id = (await this.redis.xadd(key, "*", EVENT_FIELD, JSON.stringify(event)))!;
+    let id: string;
+    if (this.first) {
+      const results = await this.redis.multi().xadd(key, "*", EVENT_FIELD, JSON.stringify(event)).expire(key, LIVE_STREAM_TTL_SECONDS).exec();
+      const xadd = results?.[0];
+      const expire = results?.[1];
+      if (!xadd || xadd[0] || typeof xadd[1] !== "string") throw xadd?.[0] ?? new Error("Redis did not append the initial run event");
+      if (!expire || expire[0] || expire[1] !== 1) throw expire?.[0] ?? new Error("Redis did not set the initial run stream expiry");
+      id = xadd[1];
+    } else {
+      id = (await this.redis.xadd(key, "*", EVENT_FIELD, JSON.stringify(event)))!;
+    }
     if (this.first) {
       this.first = false;
-      await this.redis.expire(key, LIVE_STREAM_TTL_SECONDS);
     }
     this.lastId = id;
     return id;
@@ -93,9 +103,26 @@ export async function executeRun(deps: RunnerDeps, runId: string): Promise<RunOu
       .query("UPDATE agent_runs SET lease_until = now() + make_interval(secs => $2) WHERE id = $1 AND status = 'running'", [runId, deps.leaseSeconds])
       .catch((e: Error) => log("lease renewal failed", { run_id: runId, error: e.message }));
   }, (deps.leaseSeconds * 1000) / 3);
+  const abort = new AbortController();
+  const control = deps.redis.duplicate({ connectionName: `arp-run-control-${runId}` });
+  control.on("error", () => undefined);
+  const cancel = () => abort.abort();
+  control.on("message", (_channel, message) => { if (message === "cancel") cancel(); });
+  const poll = setInterval(() => {
+    deps.pool.query<{ cancel_requested_at: Date | null; status: string }>("SELECT cancel_requested_at, status FROM agent_runs WHERE id = $1", [runId])
+      .then(({ rows }) => { if (!rows[0] || rows[0].cancel_requested_at || rows[0].status !== "running") cancel(); })
+      .catch((e: Error) => log("cancel poll failed", { run_id: runId, error: e.message }));
+  }, deps.cancelPollMs ?? 2_000);
+  // Pub/sub makes cancellation prompt; DB polling remains authoritative when Redis is unavailable.
+  void control.subscribe(`run-control:${runId}`).catch(() => undefined);
+  await deps.pool.query<{ cancel_requested_at: Date | null; status: string }>("SELECT cancel_requested_at, status FROM agent_runs WHERE id = $1", [runId])
+    .then(({ rows }) => { if (!rows[0] || rows[0].cancel_requested_at || rows[0].status !== "running") cancel(); })
+    .catch((e: Error) => log("initial cancel check failed", { run_id: runId, error: e.message }));
 
   let outcome: RunOutcome;
   try {
+    // Serialize repair with message admission, then read only provider-valid entries.
+    await withRunLock(deps.pool, runId, async (tx) => repairInterruptedTurns(tx, run.session_id));
     const transcript = await loadMessages(deps.pool, run.session_id);
     const userEntry = await deps.pool.query<{ turn_index: number }>(
       "SELECT turn_index FROM session_transcript_entries WHERE run_id = $1 AND entry_kind = 'user' ORDER BY seq LIMIT 1",
@@ -106,37 +133,37 @@ export async function executeRun(deps: RunnerDeps, runId: string): Promise<RunOu
 
     const sink: RunSink = {
       textDelta: async (text) => {
+        if (abort.signal.aborted) return; // cancelled or fenced: nothing more for live readers
         await publisher.publish("text_delta", { text });
       },
       message: async ({ kind, message, turn }) => {
-        await appendEntry(deps.pool, {
-          sessionId: run.session_id,
-          runId,
-          turnIndex: turnBase + turn,
-          kind,
-          status: kind === "assistant" ? "provisional" : "committed",
-          message,
-        });
+        await withRunLock(deps.pool, runId, async (tx) => appendEntry(tx, {
+            sessionId: run.session_id, runId, turnIndex: turnBase + turn, kind,
+            status: kind === "assistant" ? "provisional" : "committed", message,
+          }));
       },
       toolStarted: async ({ toolCallId, toolName, args, turn }) => {
-        await deps.pool.query(
+        await withRunLock(deps.pool, runId, async (tx) => tx.query(
           `INSERT INTO tool_executions (id, agent_run_id, tool_call_id, tool_id, tool_version, turn_index, input, status)
            VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, 'started')`,
           [uuidv7(), runId, toolCallId, toolName, deps.tools.find((t) => t.name === toolName)?.version ?? "unknown", turnBase + turn, toJsonb(args ?? {})],
-        );
+        ));
         await publisher.publish("tool_call_started", { tool_call_id: toolCallId, tool_id: toolName, arguments: args ?? {} });
       },
       toolFinished: async ({ toolCallId, toolName, status, summary, details, durationMs }) => {
         const errorCode = status === "blocked" ? "tool_disabled" : status === "failed" ? errorCodeOf(details) : null;
-        await deps.pool.query(
+        await withRunLock(deps.pool, runId, async (tx) => tx.query(
           `UPDATE tool_executions SET status = $3, error_code = $4, result_summary = $5::jsonb, ended_at = now()
            WHERE agent_run_id = $1 AND tool_call_id = $2`,
           [runId, toolCallId, status, errorCode, toJsonb({ text: summary.slice(0, SUMMARY_MAX), details: details ?? null, duration_ms: durationMs ?? null })],
-        );
+        ));
         await publisher.publish("tool_call_finished", { tool_call_id: toolCallId, tool_id: toolName, status, summary: summary.slice(0, SUMMARY_MAX) });
       },
       turnCommitted: async ({ turn, toolResults }) => {
-        await commitTurn(deps.pool, { sessionId: run.session_id, runId, turnIndex: turnBase + turn, toolResults });
+        await withRunLock(deps.pool, runId, async (tx) => {
+          for (const message of toolResults) await appendEntry(tx, { sessionId: run.session_id, runId, turnIndex: turnBase + turn, kind: "tool_result", status: "provisional", message });
+          await tx.query("UPDATE session_transcript_entries SET status = 'committed' WHERE run_id = $1 AND turn_index = $2 AND status = 'provisional'", [runId, turnBase + turn]);
+        });
       },
     };
 
@@ -148,6 +175,13 @@ export async function executeRun(deps: RunnerDeps, runId: string): Promise<RunOu
       transcript,
       attribution: deps.attribution,
       sink,
+      signal: abort.signal,
+      gate: async () => {
+        if (abort.signal.aborted) return { reason: "Run cancelled." };
+        const { rows } = await deps.pool.query<{ cancel_requested_at: Date | null }>("SELECT cancel_requested_at FROM agent_runs WHERE id = $1 AND status = 'running'", [runId]);
+        if (!rows[0] || rows[0].cancel_requested_at) { cancel(); return { reason: "Run cancelled." }; }
+        return undefined;
+      },
     });
   } catch (e) {
     log("run failed unexpectedly", { run_id: runId, error: (e as Error).message });
@@ -159,10 +193,29 @@ export async function executeRun(deps: RunnerDeps, runId: string): Promise<RunOu
     };
   } finally {
     clearInterval(lease);
+    clearInterval(poll);
+    control.disconnect();
   }
 
   await finish(deps, publisher, runId, outcome);
   return outcome;
+}
+
+async function withRunLock<T>(pool: pg.Pool, runId: string, operation: (tx: pg.PoolClient) => Promise<T>): Promise<T> {
+  const tx = await pool.connect();
+  try {
+    await tx.query("BEGIN");
+    const { rows } = await tx.query<{ status: string }>("SELECT status FROM agent_runs WHERE id = $1 FOR UPDATE", [runId]);
+    if (rows[0]?.status !== "running") throw new Error("agent run is no longer active");
+    const result = await operation(tx);
+    await tx.query("COMMIT");
+    return result;
+  } catch (e) {
+    await tx.query("ROLLBACK").catch(() => undefined);
+    throw e;
+  } finally {
+    tx.release();
+  }
 }
 
 function errorCodeOf(details: unknown): string {
@@ -182,11 +235,28 @@ async function finish(deps: RunnerDeps, publisher: RunEventPublisher, runId: str
     context_window: deps.model.contextWindow,
     model: deps.model.id,
   };
-  await deps.pool.query(
-    `UPDATE agent_runs SET status = $2, failure_code = $3, usage = $4::jsonb, ended_at = now(), lease_until = NULL
-     WHERE id = $1 AND status = 'running'`,
-    [runId, outcome.status, outcome.status === "failed" ? (outcome.failureCode ?? "internal") : null, toJsonb(usage)],
-  );
+  const tx = await deps.pool.connect();
+  let terminalized = false;
+  try {
+    await tx.query("BEGIN");
+    const run = await tx.query<{ session_id: string; status: string }>("SELECT session_id, status FROM agent_runs WHERE id = $1 FOR UPDATE", [runId]);
+    if (run.rows[0]?.status === "running") {
+      if (outcome.status !== "succeeded") await repairInterruptedTurns(tx, run.rows[0].session_id, { runId, reason: outcome.status === "failed" ? outcome.failureCode ?? "internal" : "cancelled" });
+      const updated = await tx.query(
+        `UPDATE agent_runs SET status = $2, failure_code = $3, usage = $4::jsonb, ended_at = now(), lease_until = NULL
+         WHERE id = $1 AND status = 'running' RETURNING id`,
+        [runId, outcome.status, outcome.status === "failed" ? (outcome.failureCode ?? "internal") : null, toJsonb(usage)],
+      );
+      terminalized = updated.rowCount === 1;
+    }
+    await tx.query("COMMIT");
+  } catch (e) {
+    await tx.query("ROLLBACK").catch(() => undefined);
+    throw e;
+  } finally {
+    tx.release();
+  }
+  if (!terminalized) return; // stale workers are fenced after a sweeper has terminalized this run
   try {
     if (outcome.status === "succeeded") await publisher.publish("run_finished", { usage });
     else if (outcome.status === "cancelled") await publisher.publish("run_cancelled", {});
@@ -196,4 +266,75 @@ async function finish(deps: RunnerDeps, publisher: RunEventPublisher, runId: str
     // The cursor is recorded even if Redis failed midway, so getAgentRun shows how far the stream got.
     if (publisher.lastId) await deps.pool.query("UPDATE agent_runs SET last_event_cursor = $2 WHERE id = $1", [runId, publisher.lastId]);
   }
+}
+
+/** BullMQ job states (the job ID is the run ID) in which a queued run still has a live job and must be left alone. */
+const LIVE_JOB_STATES = new Set(["waiting", "active", "delayed", "prioritized", "waiting-children"]);
+
+export interface SweepOptions {
+  /** BullMQ state of the run's job; `Queue.getJobState`. */
+  jobState: (runId: string) => Promise<string>;
+  /** Grace period for the gap between the API's commit and its enqueue. */
+  queuedGraceSeconds?: number;
+}
+
+/**
+ * Fail abandoned queued work and expired worker leases; PostgreSQL remains the authority and jobs are never retried.
+ * A queued run is abandoned only when its job is gone (`unknown`) or finished without claiming it: a backlog of
+ * waiting jobs behind busy workers is normal and is never swept.
+ */
+export async function sweepStaleRuns(deps: RunnerDeps, options: SweepOptions): Promise<number> {
+  const old = await deps.pool.query<{ id: string }>(
+    `SELECT id FROM agent_runs WHERE status = 'queued' AND cancel_requested_at IS NULL
+       AND created_at < now() - make_interval(secs => $1)`,
+    [options.queuedGraceSeconds ?? 30],
+  );
+  const lost: string[] = [];
+  for (const { id } of old.rows) {
+    const state = await options.jobState(id).catch(() => "error");
+    if (state === "error") continue; // Redis unavailable: decide next time rather than guess
+    if (!LIVE_JOB_STATES.has(state)) lost.push(id);
+  }
+
+  const client = await deps.pool.connect();
+  const abandoned: { id: string; session_id: string; status: "failed" | "cancelled"; code: string }[] = [];
+  try {
+    await client.query("BEGIN");
+    const { rows } = await client.query<{ id: string; session_id: string; status: string; cancel_requested_at: Date | null }>(
+      `SELECT id, session_id, status, cancel_requested_at FROM agent_runs
+       WHERE (status = 'queued' AND (cancel_requested_at IS NOT NULL OR id = ANY($1::uuid[])))
+          OR (status = 'running' AND lease_until < now())
+       ORDER BY created_at FOR UPDATE SKIP LOCKED`,
+      [lost],
+    );
+    for (const run of rows) {
+      const cancelled = run.cancel_requested_at !== null;
+      const status = cancelled ? "cancelled" : "failed";
+      const code = cancelled ? "cancelled" : "worker_lost";
+      await client.query(
+        "UPDATE agent_runs SET status = $2, failure_code = $3, ended_at = now(), lease_until = NULL WHERE id = $1 AND status IN ('queued', 'running')",
+        [run.id, status, cancelled ? null : code],
+      );
+      await repairInterruptedTurns(client, run.session_id, { runId: run.id, reason: code });
+      abandoned.push({ id: run.id, session_id: run.session_id, status, code });
+    }
+    await client.query("COMMIT");
+  } catch (e) {
+    await client.query("ROLLBACK").catch(() => undefined);
+    throw e;
+  } finally {
+    client.release();
+  }
+  for (const run of abandoned) {
+    const publisher = new RunEventPublisher(deps.redis, run.id);
+    try {
+      if (run.status === "cancelled") await publisher.publish("run_cancelled", {});
+      else await publisher.publish("run_failed", { code: run.code, message: "The agent worker stopped before the run completed." });
+      await publisher.retain(deps.eventsRetentionSeconds);
+      if (publisher.lastId) await deps.pool.query("UPDATE agent_runs SET last_event_cursor = $2 WHERE id = $1", [run.id, publisher.lastId]);
+    } catch (e) {
+      (deps.log ?? (() => undefined))("could not publish abandoned run event", { run_id: run.id, error: (e as Error).message });
+    }
+  }
+  return abandoned.length;
 }
