@@ -1,0 +1,23 @@
+{
+  "name": "@arp/agent-runtime",
+  "private": true,
+  "type": "module",
+  "description": "The only module allowed to import Pi (@earendil-works/*), per ADR-012. Phase 2 step 4: pinned Pi packages, the scripted streamFn and spikes S-1a to S-1d.",
+  "exports": {
+    ".": "./src/index.ts",
+    "./testing": "./src/testing/index.ts"
+  },
+  "scripts": {
+    "test": "vitest run",
+    "typecheck": "tsc -p tsconfig.json"
+  },
+  "devDependencies": {
+    "@types/node": "22.20.5",
+    "vitest": "5.1.0"
+  },
+  "dependencies": {
+    "@earendil-works/pi-agent-core": "1.5.2",
+    "@earendil-works/pi-ai": "1.5.2",
+    "@earendil-works/pi-schema": "1.5.2"
+  }
+}
