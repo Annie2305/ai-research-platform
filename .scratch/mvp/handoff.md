@@ -4,7 +4,7 @@
 
 ## Where things stand
 
-- **Branch** `feat/phase-3-storage` (from `main` after PR #1 merged Phase 2) in `~/Desktop/ai-research-platform`, pushed to `origin`. One branch per phase, merged to `main` by PR at the phase exit; don't squash, because tickets cite commit hashes. Codex and Claude both work in this checkout on this branch; run one agent at a time so neither overwrites the other's uncommitted edits.
+- **Branch** `feat/phase-3-storage` (from `main` after PR #1 merged Phase 2) in `~/Desktop/ai-research-platform`, pushed to `origin` through HC-02 (`94c876b`). One branch per phase, merged to `main` by PR at the phase exit; don't squash, because tickets cite commit hashes. Codex and Claude both work in this checkout on this branch; run one agent at a time so neither overwrites the other's uncommitted edits.
 - **Done:** every ticket with `Status: done` (01–14, 30–33, 37, 40–42, 45). Phases 1 and 2 have exited; evidence is in `docs/implementation-plan.md`.
 - **Next:** **HC-08** (Library save footer, `.scratch/ui-healthcheck/issues/08-library-save-footer.md`), in its own session. Then Phase 3 from ticket **15**. HC-05, HC-07 and HC-06 (needs triage) follow Phase 3, because 15 rewrites upload, delete and file search; HC-05 sits next to MVP 43. Ticket 44 has no blockers. Order and reasons: `.scratch/ui-healthcheck/tickets.md`.
 - **Last verification** (HC-02): typecheck/lint pass; 212 unit tests pass, 1 live-provider skip; mock E2E 102/102; real E2E 29/29 (`arp_e2e_hc02`, Redis db 12); healthcheck probes 5/5; web build compiles. Evidence: HC-02's comments. `npm audit --omit=dev` was last checked at ticket 14.
@@ -28,7 +28,7 @@
 - **Ticket 39:** the LiteLLM gateway URL, the header name, and whether its value is a secret.
 - **Ticket 38:** the status for a reused idempotency key. Proposed: 422 when the payload differs, 409 while the first request is still in progress.
 - **Contract notes from tickets 09 and 13:** a dev-login mechanism; missing 401, 413, 415, 422 and 503 entries; `If-Match: "0"`; 409 on a duplicate skill. Also: review of contract 0.4.5 (Library/bundle/preset routes), and the ticket 10 design choices (listed in ticket 10's comments).
-- **Repo housekeeping:** whether to commit `.trail/`.
+- **Repo housekeeping:** whether to commit `.trail/`, including the uncommitted HC-02 learning on the compact layout's portals (`.trail/learnings/2026-11-14-compact-layout-moves-pane-content-through-annieteng.md`).
 - **Later phases:** D-01, D-06 (ticket 20), ticket 23, ticket 35, R-22, D-08, and confirming that SSO is OIDC (F-29).
 
 ## Gotchas
@@ -40,7 +40,7 @@ These aren't in the README. Run instructions for the real stack are in the READM
 - **E2E next to the preview:** set `NEXT_DIST_DIR=.next-e2e`. Give the real suite its own database and Redis db (for example `arp_e2e_ticket42` and Redis db 8). The preview worker on db 0 would otherwise take the test jobs.
 - **Sequence unit tests before E2E:** the import-boundary scanner traverses `.next-e2e` and can hit `ENOENT` or time out. API test files share one database and Redis queue, so an in-process worker from one file can take another file's runs: compare a run's stable fields, not its whole row (ticket 14 fixed the bundle test this way). `worker-process.test.ts` spawns real worker processes on Redis db 9 for that reason.
 - **`openWorkbench` reloads the page** (`page.goto("/")`), which clears in-memory drafts. To test drafts across workbenches, switch through the switcher menu (see `switchWorkbench` in `tests/e2e/drafts.spec.ts`).
-- **E2E shares one mock store:** use unique names (`tests/e2e/helpers.ts`), exact selectors, and close Radix menus before role-based checks.
+- **E2E shares one mock store:** use unique names (`tests/e2e/helpers.ts`), exact selectors, and close Radix menus before role-based checks. Earlier specs grow CoWoS-AP6's file tree past its pane, so a test must not assume empty space is visible; Playwright `dragTo` scrolls a tall drop target to its top (see the root-drop test in `file-explorer.spec.ts`).
 - **iCloud duplicates:** `* 2.*` files keep appearing because the Desktop folder syncs. `apps/web/tsconfig.json` excludes them; if the typecheck fails on one anyway, delete it.
 - **Machine:** closing the lid pauses every agent, so keep the Mac open and on power for unattended runs. Docker runs through Colima (`colima start` after a reboot). Node 22.23.5 comes from `/opt/homebrew/bin/node`.
 - **Providers:** Google answers HTTP 500 to about 40% of Gemma 4 requests, so expect some `provider_error` runs. Ticket 08's recorded provider responses are hand-written, and need real captures once a provider is approved.
