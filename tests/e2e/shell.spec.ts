@@ -77,8 +77,25 @@ test.describe("three-column layout", () => {
     await expect.poll(() => widthShare(page, viewer(page))).toBeGreaterThan(99);
     const box = await viewer(page).boundingBox();
     expect(box!.height).toBeGreaterThanOrEqual(page.viewportSize()!.height - 1);
+    await expect(page.getByRole("dialog", { name: "Result Viewer", exact: true })).toHaveAttribute("aria-modal", "true");
+    await expect(page.getByRole("button", { name: "Exit fullscreen" })).toBeFocused();
+    // With no file open, the exit control is the only tab stop in the viewer.
+    for (const key of ["Tab", "Shift+Tab", "Tab"]) {
+      await page.keyboard.press(key);
+      await expect(page.getByRole("button", { name: "Exit fullscreen" })).toBeFocused();
+    }
+    await expect(page.getByRole("button", { name: /^Workbench: / })).toHaveCount(0);
+    await expect(page.getByRole("separator", { name: "Resize AI Chat" })).toHaveCount(0);
+    // Even programmatic focus cannot reach the inert background.
+    await page.getByRole("separator", { name: "Resize AI Chat", includeHidden: true }).evaluate(el => (el as HTMLElement).focus());
+    await expect(page.getByRole("button", { name: "Exit fullscreen" })).toBeFocused();
     await page.keyboard.press("Escape");
     await expect.poll(() => widthShare(page, viewer(page))).toBeCloseTo(45, 0);
+    await expect(page.getByRole("button", { name: "Fullscreen", exact: true })).toBeFocused();
+    await expect(page.getByRole("button", { name: /^Workbench: / })).toBeVisible();
+    await page.getByRole("button", { name: "Fullscreen", exact: true }).click();
+    await page.getByRole("button", { name: "Exit fullscreen" }).click();
+    await expect(page.getByRole("button", { name: "Fullscreen", exact: true })).toBeFocused();
   });
 });
 

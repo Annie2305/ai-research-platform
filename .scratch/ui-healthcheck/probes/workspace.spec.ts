@@ -2,8 +2,8 @@ import { expect, test, type Page, type TestInfo } from "@playwright/test";
 import { openWorkbench, seedFile, item, runAction, unique } from "../../../tests/e2e/helpers";
 import { writeFile } from "node:fs/promises";
 
-// These audit probes record current behavior. Passing means the observation was reproduced,
-// not that the observed UX is acceptable. No real API or provider is involved.
+// Unresolved findings reproduce audit observations. The fullscreen probe now checks
+// the HC-01 fix. No real API or provider is involved.
 async function evidence(page: Page, info: TestInfo, data: unknown) {
   await writeFile(info.outputPath("observation.json"), JSON.stringify(data, null, 2));
   await page.screenshot({ path: info.outputPath("screen.png") });
@@ -18,7 +18,8 @@ test("fullscreen keyboard scope", async ({ page }, info) => {
     insideViewer: !!document.activeElement?.closest('[data-testid="panel-viewer"]'),
     backgroundInert: !!document.querySelector('header[inert]'),
   }));
-  expect(focus.insideViewer).toBe(false);
+  expect(focus.insideViewer).toBe(true);
+  expect(focus.backgroundInert).toBe(true);
   await evidence(page, info, focus);
 });
 

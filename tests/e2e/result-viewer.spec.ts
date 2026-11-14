@@ -13,6 +13,45 @@ const viewer = (page: Page) => page.getByTestId("panel-viewer");
 const activePanel = (page: Page) => viewer(page).getByRole("tabpanel").and(page.locator(":not([hidden])"));
 const edit = (page: Page) => activePanel(page).getByRole("button", { name: "Edit", exact: true }).click();
 
+test("fullscreen preserves edits and lets portalled dialogs and menus own focus and Escape", async ({ page }) => {
+  const name = `${unique("fullscreen")}.txt`;
+  await seedFile(page, `/${name}`, "original");
+  await openFile(page, `/${name}`);
+  await edit(page);
+  const editor = activePanel(page).getByRole("textbox", { name: `Contents of ${name}` });
+  await editor.fill("unsaved research");
+  await page.getByRole("button", { name: "Fullscreen", exact: true }).click();
+  await expect(editor).toHaveValue("unsaved research");
+  for (const key of ["Shift+Tab", ...Array<string>(16).fill("Tab")]) {
+    await page.keyboard.press(key);
+    await expect.poll(() => viewer(page).evaluate(el => el.contains(document.activeElement))).toBe(true);
+  }
+  await page.getByRole("button", { name: `Close ${name}`, exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: "Discard unsaved changes?", exact: true });
+  await expect(dialog).toBeVisible();
+  for (const key of ["Tab", "Shift+Tab", "Tab", "Tab", "Tab"]) {
+    await page.keyboard.press(key);
+    await expect.poll(() => dialog.evaluate(el => el.contains(document.activeElement))).toBe(true);
+  }
+  await page.keyboard.press("Escape");
+  await expect(dialog).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Exit fullscreen" })).toBeVisible();
+  await expect.poll(() => viewer(page).evaluate(el => el.contains(document.activeElement))).toBe(true);
+  await expect(editor).toHaveValue("unsaved research");
+  const versions = activePanel(page).getByRole("button", { name: /^Version: v1/ });
+  await versions.click();
+  await expect(page.getByRole("menu")).toBeVisible();
+  await page.keyboard.press("ArrowDown");
+  await expect.poll(() => page.getByRole("menu").evaluate(el => el.contains(document.activeElement))).toBe(true);
+  await page.keyboard.press("Escape");
+  await expect(page.getByRole("menu")).toHaveCount(0);
+  await expect(versions).toBeFocused();
+  await expect(page.getByRole("button", { name: "Exit fullscreen" })).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(page.getByRole("button", { name: "Fullscreen", exact: true })).toBeFocused();
+  await expect(editor).toHaveValue("unsaved research");
+});
+
 test("opens files in Preview; nothing is editable until Edit is pressed", async ({ page }) => {
   const dir = unique("preview");
   await seedFile(page, `/${dir}/a.txt`, "alpha");

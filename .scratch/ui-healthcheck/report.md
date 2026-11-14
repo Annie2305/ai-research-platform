@@ -2,17 +2,18 @@
 
 ## Summary
 
-**Rating: Critical issues remain**, chiefly fullscreen keyboard access. The desktop research workspace has a useful structure: files, results and AI conversation remain near each other, with explicit versioning and permissions. Its next improvement should be protecting work and keeping controls reachable, rather than adding visual decoration.
+**Initial rating: Critical issues remain**, chiefly fullscreen keyboard access. **HC-01 is now fixed (2026-11-14); the High/Medium findings below remain open.** The desktop research workspace has a useful structure: files, results and AI conversation remain near each other, with explicit versioning and permissions. Its next improvement should be protecting work and keeping controls reachable, rather than adding visual decoration.
 
 Reviewed the React/Next.js web app using the requested **apple-design** skill, its file-management guidance, and a focused **ui-ux-pro-max** feedback search. Browsers used disposable mock data. Screenshots and behavioral probes corroborate the findings below; this is not a complete WCAG certification, security audit, frame-rate profile, or native Linux-browser test.
 
 ## Critical
 
-### HC-01 — Fullscreen allows focus into hidden background controls
+### HC-01 — Fullscreen allows focus into hidden background controls — resolved
 
 - **Evidence:** Open Result Viewer fullscreen, then press Tab. Focus moves to “Resize AI Chat,” outside the viewer. Background content is not inert. Source: `apps/web/components/shell/app-shell.tsx:52` and `:154`.
 - **Why:** `accessibility.md › Vision` calls for interfaces to be perceivable and described for screen readers; the keyboard equivalent must remain reachable and visible. `split-views.md › Best practices` supports preserving orientation between panes. The classification of this observed hidden-focus behavior as an accessibility blocker is the reviewer's judgment.
 - **Fix first:** Give fullscreen a properly scoped focus boundary, suppress background interaction/accessibility, handle portalled dialogs, and restore focus to its trigger on exit. Verify Tab/Shift+Tab, Escape and screen-reader navigation.
+- **Resolution:** Radix FocusScope contains fullscreen focus while background siblings are inert and `aria-hidden`. The viewer stays mounted to retain edits. Portalled dialogs and menus take focus and handle Escape first; closing the discard dialog returns focus to the active tab, and exiting fullscreen restores its trigger. Browser regressions verify focus cycling, inaccessible background roles, programmatic-focus suppression, nested layers and edit preservation. Actual screen-reader speech remains a manual verification limit. Implementation and evidence: [HC-01 ticket](issues/01-fullscreen-accessibility.md).
 
 ## Improvements
 
@@ -54,10 +55,10 @@ All four are already available; no installation is needed. Figma skills become u
 
 ## Verification and limits
 
-Five standalone audit probes reproduced the fullscreen, compact-layout, draft-loss, upload-feedback and recovery/search observations. The probes deliberately assert current undesirable behavior: a passing probe confirms the finding, **not** product acceptance. Source: [probes/workspace.spec.ts](probes/workspace.spec.ts).
+Five standalone audit probes originally reproduced the fullscreen, compact-layout, draft-loss, upload-feedback and recovery/search observations. The fullscreen probe now asserts the HC-01 fix. The other probes deliberately assert current undesirable behavior: their passing confirms the finding, **not** product acceptance. Source: [probes/workspace.spec.ts](probes/workspace.spec.ts).
 
 Run from repo root: `NEXT_DIST_DIR=.next-e2e npx playwright test -c .scratch/ui-healthcheck/playwright.config.ts`. It starts disposable mock/web servers, creates synthetic files/chats and saves observations/screenshots under `artifacts/`. No real provider or preview data is used. The application regression suites are separate.
 
 Linux-client glyph coverage, 200% browser zoom, measured contrast ratios, screen-reader speech, large-directory performance and animation frame times still need dedicated checks. Native macOS typography rules inform hierarchy and legibility; Apple system fonts are not Linux deployment dependencies. If identical letterforms across operating systems become a requirement, evaluate licensed self-hosted fonts as a separate decision; Fontsource provides self-hosting downloads with original licenses for [Noto Sans](https://fontsource.org/fonts/noto-sans/use) and [Noto Sans TC](https://fontsource.org/fonts/noto-sans-tc/use).
 
-**Recommended next implementation order:** HC-01 fullscreen accessibility; HC-03/04 draft protection; HC-02 compact layout; HC-05 upload feedback; HC-06/07 recovery and finding files; HC-08 persistent save actions. Keep each as a separately scoped follow-up.
+**Recommended next implementation order:** HC-03/04 draft protection; HC-02 compact layout; HC-05 upload feedback; HC-06/07 recovery and finding files; HC-08 persistent save actions. HC-01 fullscreen accessibility is complete. Keep each as a separately scoped follow-up.

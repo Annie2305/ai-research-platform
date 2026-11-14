@@ -1,6 +1,7 @@
 "use client";
 
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
+import { FocusScope } from "@radix-ui/react-focus-scope";
 import { Group, Panel, Separator, useDefaultLayout, usePanelRef, type PanelImperativeHandle } from "react-resizable-panels";
 import { ChevronDown, ChevronUp, FolderTree, Maximize2, MessageSquare, Minimize2, PanelLeftClose, PanelRightClose } from "lucide-react";
 import { ThemeSwitch } from "@/components/shell/theme-switch";
@@ -37,6 +38,9 @@ export function AppShell({ userId, topBar, explorer, threads, viewer, chat }: Pr
   const [explorerCollapsed, setExplorerCollapsed] = useState(false);
   const [chatCollapsed, setChatCollapsed] = useState(false);
   const [viewerFullscreen, setViewerFullscreen] = useState(false);
+  const shellRef = useRef<HTMLDivElement>(null);
+  const viewerRef = useRef<HTMLElement>(null);
+  const fullscreenButtonRef = useRef<HTMLButtonElement>(null);
 
   const { defaultLayout, onLayoutChanged } = useDefaultLayout({
     id: storageKeys.layout(userId),
@@ -51,13 +55,37 @@ export function AppShell({ userId, topBar, explorer, threads, viewer, chat }: Pr
 
   useEffect(() => {
     if (!viewerFullscreen) return;
+    fullscreenButtonRef.current?.focus();
+    // Disable only siblings along the viewer's ancestor path. Body-level Radix
+    // portals remain interactive, and their focus scopes pause this one.
+    const background: Array<{ element: HTMLElement; inert: boolean; ariaHidden: string | null }> = [];
+    let branch: HTMLElement | null = viewerRef.current;
+    while (branch && branch !== shellRef.current) {
+      const parent: HTMLElement | null = branch.parentElement;
+      for (const sibling of parent?.children ?? []) {
+        if (sibling !== branch && sibling instanceof HTMLElement) {
+          background.push({ element: sibling, inert: sibling.inert, ariaHidden: sibling.getAttribute("aria-hidden") });
+          sibling.inert = true;
+          sibling.setAttribute("aria-hidden", "true");
+        }
+      }
+      branch = parent;
+    }
     // Leave Escape to dialogs and other handlers that already used it.
     const onKey = (e: KeyboardEvent) => {
-      if (e.key !== "Escape" || e.defaultPrevented || document.querySelector('[role="dialog"], [role="region"][aria-label="Move item"]')) return;
+      if (e.key !== "Escape" || e.defaultPrevented || document.querySelector('[role="dialog"]:not([data-testid="panel-viewer"]), [role="menu"], [role="region"][aria-label="Move item"]')) return;
       setViewerFullscreen(false);
     };
     window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      for (const { element, inert, ariaHidden } of background) {
+        element.inert = inert;
+        if (ariaHidden === null) element.removeAttribute("aria-hidden");
+        else element.setAttribute("aria-hidden", ariaHidden);
+      }
+      fullscreenButtonRef.current?.focus();
+    };
   }, [viewerFullscreen]);
 
   const toggle = (ref: React.RefObject<PanelImperativeHandle | null>) => {
@@ -68,7 +96,7 @@ export function AppShell({ userId, topBar, explorer, threads, viewer, chat }: Pr
   };
 
   return (
-    <div className="flex h-screen flex-col bg-background text-foreground">
+    <div ref={shellRef} className="flex h-screen flex-col bg-background text-foreground">
       <header className="flex h-12 shrink-0 items-center gap-3 border-b px-3">
         {topBar}
         <div className="ml-auto flex items-center gap-1">
@@ -152,28 +180,37 @@ export function AppShell({ userId, topBar, explorer, threads, viewer, chat }: Pr
         </Panel>
         <Separator className="w-px bg-border transition-colors hover:bg-ring data-[separator=active]:bg-ring" aria-label="Resize File Explorer" />
         <Panel id="viewer" defaultSize="45%" minSize="25%">
-          <section
-            data-testid="panel-viewer"
-            aria-label="Result Viewer"
-            className={
-              viewerFullscreen
-                ? "fixed inset-0 z-50 flex flex-col bg-background"
-                : "flex h-full flex-col"
-            }
+          <FocusScope asChild trapped={viewerFullscreen} loop={viewerFullscreen}
+            onMountAutoFocus={(event) => event.preventDefault()}
+            onUnmountAutoFocus={(event) => event.preventDefault()}
           >
-            <PanelHeader title="Result Viewer">
-              <Button
-                variant="ghost"
-                size="icon-sm"
-                aria-label={viewerFullscreen ? "Exit fullscreen" : "Fullscreen"}
-                aria-pressed={viewerFullscreen}
-                onClick={() => setViewerFullscreen((f) => !f)}
-              >
-                {viewerFullscreen ? <Minimize2 className="size-4" aria-hidden /> : <Maximize2 className="size-4" aria-hidden />}
-              </Button>
-            </PanelHeader>
-            <div className="min-h-0 flex-1 overflow-auto">{viewer}</div>
-          </section>
+            <section
+              ref={viewerRef}
+              role={viewerFullscreen ? "dialog" : "region"}
+              aria-modal={viewerFullscreen ? true : undefined}
+              data-testid="panel-viewer"
+              aria-label="Result Viewer"
+              className={
+                viewerFullscreen
+                  ? "fixed inset-0 z-50 flex flex-col bg-background"
+                  : "flex h-full flex-col"
+              }
+            >
+              <PanelHeader title="Result Viewer">
+                <Button
+                  ref={fullscreenButtonRef}
+                  variant="ghost"
+                  size="icon-sm"
+                  aria-label={viewerFullscreen ? "Exit fullscreen" : "Fullscreen"}
+                  aria-pressed={viewerFullscreen}
+                  onClick={() => setViewerFullscreen((f) => !f)}
+                >
+                  {viewerFullscreen ? <Minimize2 className="size-4" aria-hidden /> : <Maximize2 className="size-4" aria-hidden />}
+                </Button>
+              </PanelHeader>
+              <div className="min-h-0 flex-1 overflow-auto">{viewer}</div>
+            </section>
+          </FocusScope>
         </Panel>
         <Separator className="w-px bg-border transition-colors hover:bg-ring data-[separator=active]:bg-ring" aria-label="Resize AI Chat" />
         <Panel

@@ -182,7 +182,10 @@ export function ResultViewer({ workbenchId, canWrite, tabs: t, onSaved }: Props)
       ))}
 
       <Dialog open={!!confirmClose} onOpenChange={(o) => !o && setConfirmClose(null)}>
-        <DialogContent>
+        <DialogContent onCloseAutoFocus={(event) => {
+          event.preventDefault();
+          focusActiveSoon();
+        }}>
           <DialogHeader>
             <DialogTitle>Discard unsaved changes?</DialogTitle>
             <DialogDescription className="break-words">
