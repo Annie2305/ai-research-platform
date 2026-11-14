@@ -138,6 +138,13 @@ The UI-facing `messages` table from v0.2 becomes a **read-model view** over tran
 
 Token deltas (`message_update`) go only to the Redis Stream (ADR-008).
 
+**As built (ticket 10).**
+- The user entry is written by the **API**, `committed`, in the transaction that creates the `queued` run (not by the worker at run start). It is durable before the 202 response, and Redis never holds the only copy of a message. The worker then calls `agent.continue()` on the loaded transcript, so Pi emits no event for it.
+- The run's **leading system message is not stored**. It is rebuilt from the run's configuration (system prompt and tools) at every run, so each run's prompt comes from its own configuration snapshot (ticket 13), and §9.1 finding 1's "a stored leading system message wins" never applies. Any later system message Pi emits (tool-change declarations) is stored with `entry_kind = system`; the transcript API leaves those out.
+- `turn_index` counts Pi turns per session. A run's user entry shares the index of the run's first turn.
+- Strings with `\u0000` or unpaired surrogates are stored with each such character replaced by U+FFFD (finding 7). The in-memory run keeps the original; a resumed session sees the replacement.
+- `runAgentTurn` lives in `@arp/agent-runtime` (`src/run-turn.ts`); the worker's sink and the transcript store are in `apps/api/src/agent-worker/runner.ts` and `apps/api/src/chat/transcript-store.ts`.
+
 ### 6.3 Interrupted turns: repair before reuse
 
 A turn is *interrupted* if the run ends (`cancelled`, `failed`, `worker_lost`) while that turn still has `provisional` entries. Before the transcript is loaded into `initialState.messages` for the next run, the transcript store **repairs** it:
@@ -235,3 +242,4 @@ If any spike fails, the issue is escalated as an architecture change (dev rule 1
 |---|---|---|
 | 2026-11-13 | 1.5.2 | Initial verification and pin |
 | 2026-11-14 | 1.5.2 | Spikes S-1a to S-1d run as regression tests in `@arp/agent-runtime` (ticket 08). All pass; S-1c per-provider captures await provider approval. Findings in §9.1. |
+| 2026-11-14 | 1.5.2 | Ticket 10: `runAgentTurn` and the development model in `@arp/agent-runtime`; the ESLint boundary rule (`npm run lint`) replaces the interim test as the primary guard. As-built persistence notes in §6.2. |
