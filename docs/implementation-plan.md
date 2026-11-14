@@ -3,7 +3,7 @@
 | | |
 |---|---|
 | **Spec** | [v0.4](./specs/ai-research-platform-spec.md). The phase table there is authoritative. This document breaks it down into work. |
-| **Status** | Phase 0 deliverable, draft for owner sign-off |
+| **Status** | Phase 0 deliverable, accepted with spec v0.4 (signed off 2026-11-13). Phase exits are recorded below as they happen. |
 | **Date** | 2026-11-13 |
 
 **Rules** [C]: implement one phase at a time; write unit and integration tests every phase; don't start a phase until the previous exit criterion passes; get approval before architecture changes.

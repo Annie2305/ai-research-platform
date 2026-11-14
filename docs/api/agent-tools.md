@@ -3,7 +3,7 @@
 | | |
 |---|---|
 | **Spec** | [v0.4](../specs/ai-research-platform-spec.md), AR-4 |
-| **Status** | Phase 0 contract, draft for owner sign-off |
+| **Status** | Phase 0 contract. Accepted with spec v0.4 (signed off 2026-11-13). Changes go through an ADR. |
 | **Date** | 2026-11-13 |
 | **Resolves** | R-04, R-15 (tool allowlist), R-08 (execution mode) |
 | **Related ADRs** | ADR-012, ADR-015, ADR-016, ADR-018, ADR-023 |

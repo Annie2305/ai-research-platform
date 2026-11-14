@@ -3,7 +3,7 @@
 | | |
 |---|---|
 | **Spec** | [v0.4](../specs/ai-research-platform-spec.md), AR-9 |
-| **Status** | Phase 0 deliverable, draft for owner sign-off. Columns are normative. Exact SQL types and indexes are finalised in the Phase 2 migration. |
+| **Status** | Phase 0 deliverable. Accepted with spec v0.4 (signed off 2026-11-13). Changes go through an ADR. Columns are normative. Exact SQL types and indexes are finalised in the Phase 2 migration. |
 | **Date** | 2026-11-13 |
 | **Resolves** | R-02, R-05, R-07, R-12, R-13, R-19 |
 | **Related ADRs** | ADR-004, ADR-013, ADR-014, ADR-020, ADR-022, ADR-023 |

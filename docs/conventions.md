@@ -1,0 +1,19 @@
+# Implementation conventions
+
+Decisions made during implementation that aren't in the spec. Every ticket executor must follow them. Moved here on 2026-11-14 from §2 of the Phase 1 implementation handoff (now [archived](archive/implementation-handoff-2026-11-13.md)).
+
+To add or change a convention, edit this table in the same commit as the code that establishes it.
+
+| Topic | Convention | Why |
+|---|---|---|
+| TypeScript | **5.9.3**, pinned | `openapi-typescript` 7.13 requires TS 5.x |
+| Versions | Every dependency pinned exactly (`.npmrc` `save-exact`) | Reproducibility |
+| Contract types | Never hand-edit `packages/shared-types/src/generated`. Change `docs/api/*.openapi.yaml`, then run `npm run generate`. Free-form objects need `additionalProperties: true`. | AR-11.5 |
+| Panels | `react-resizable-panels` **4.22** API (`Group`, `Panel`, `Separator`, `useDefaultLayout`). Sizes are **% strings**, because bare numbers mean pixels in v4. | Verified from the d.ts |
+| UI components | shadcn/ui (Radix base, `nova` preset). Add components with `npx -y shadcn@4.23.0 add <names> -y` in `apps/web`. The `shadcn` package stays in **devDependencies**. | Runtime `npm audit --omit=dev`: 0 vulnerabilities |
+| Fonts | System font stack. **No `next/font/google`**. | Builds must work on restricted networks (AP-06) |
+| Browser storage | Only through `apps/web/lib/browser-storage.ts` (guarded), for preferences only | PR-6.2 |
+| Mock identity | The mock API acts as the seeded researcher. Override with the `x-mock-user` header. Seed: `CoWoS-AP6` (owner), `Shared Methods` (viewer), `CoWoS-AP3` (not a member), plus AC-05 hostile fixtures. | AC-01, AC-05 test data |
+| Byte serving | The mock already enforces ADR-017: API-origin bytes are attachments with `nosniff` and CSP sandbox, active types become `application/octet-stream`, previews come only from the content origin, media types are sniffed by the server. **New file routes must reuse `sendFileBytesAsAttachment` and the content-origin helpers.** | ADR-017 |
+| E2E | Dedicated ports (web 13000, mock API 18080, content 18081). Fresh seed every run. Use exact or anchored selectors: `getByLabel(..., { exact: true })`, `hasText: /^…/`. Menu items are the exception: their text includes icon whitespace and the shortcut label (" OpenEnter"), so match them with an unanchored regex. | Avoid collisions and flaky matching |
+| Accessibility | Every control has an accessible name. Tests select by role and name. | Testable UI |

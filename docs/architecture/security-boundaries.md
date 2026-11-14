@@ -3,7 +3,7 @@
 | | |
 |---|---|
 | **Spec** | [v0.4](../specs/ai-research-platform-spec.md) |
-| **Status** | Phase 0 deliverable, draft for owner sign-off |
+| **Status** | Phase 0 deliverable. Accepted with spec v0.4 (signed off 2026-11-13). Changes go through an ADR. |
 | **Date** | 2026-11-13 |
 | **Resolves** | Review findings R-14, R-15, R-16, R-17, R-18 (see [review resolution](./review-resolution.md)) |
 | **Related ADRs** | ADR-007, ADR-009, ADR-010, ADR-016, ADR-017, ADR-018, ADR-020, ADR-023 |

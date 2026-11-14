@@ -1,12 +1,14 @@
 # Implementation Handoff — transition to ticket-based execution
 
+> **Archived 2026-11-14.** This is the Phase 1 handoff from conversation-driven work to tickets, kept for history. Its §2 conventions now live in [docs/conventions.md](../conventions.md). Current state is in `.scratch/mvp/handoff.md`.
+
 | | |
 |---|---|
 | **Date** | 2026-11-13 |
 | **Branch** | `feat/phase-1-frontend` (based on `docs/architecture-spec-v0.4`). Neither branch is merged or pushed; **no git remote is configured**. |
 | **Head** | `9328ae7` feat(web): three-column resizable layout and workbench switcher |
 | **Working tree** | Clean (0 uncommitted files) |
-| **Baseline** | [Spec v0.4](specs/ai-research-platform-spec.md) (signed off) · [Implementation plan](implementation-plan.md) (authoritative phase breakdown) · [ADR-001 to ADR-022](decisions/initial-adrs.md) |
+| **Baseline** | [Spec v0.4](../specs/ai-research-platform-spec.md) (signed off) · [Implementation plan](../implementation-plan.md) (authoritative phase breakdown) · [ADR-001 to ADR-022](../decisions/initial-adrs.md) |
 | **Purpose** | Hand off from conversation-driven implementation to ticket-based execution, **without regenerating the plan or duplicating work**. |
 
 ## 1. Progress by evidence
@@ -43,25 +45,11 @@
 | P1-S5 | **Mock AI Chat.** Session list; transcript rendering (user, assistant, tool-call and tool-result entries, `platform_interruption`); SSE `RunEvent` streaming from the mock; cancel button; `run_active` and `context_exceeded` error display. | PR-3.1 to PR-3.8, AC-03 (UI part) |
 | P1-S6 | **Phase 1 E2E completion.** AC-05 hostile fixtures against the mock content origin (HTML, SVG, disguised PNG, Markdown with script, direct navigation to content URLs); a primary-workflow demo path; Phase 1 exit check. | AC-05, Phase 1 exit |
 
-**Phases 2–5:** defined in [implementation-plan.md](implementation-plan.md), where they're already broken into numbered steps with exit ACs. **They are not restated here, to avoid duplication.** Phase 6 is post-MVP.
+**Phases 2–5:** defined in [implementation-plan.md](../implementation-plan.md), where they're already broken into numbered steps with exit ACs. **They are not restated here, to avoid duplication.** Phase 6 is post-MVP.
 
 ## 2. Decisions and conventions established during implementation
 
-These aren't in the spec. A ticket executor must follow them.
-
-| Topic | Convention | Why |
-|---|---|---|
-| TypeScript | **5.9.3**, pinned | `openapi-typescript` 7.13 requires TS 5.x |
-| Versions | Every dependency pinned exactly (`.npmrc` `save-exact`) | Reproducibility |
-| Contract types | Never hand-edit `packages/shared-types/src/generated`. Change `docs/api/*.openapi.yaml`, then run `npm run generate`. Free-form objects need `additionalProperties: true`. | AR-11.5 |
-| Panels | `react-resizable-panels` **4.22** API (`Group`, `Panel`, `Separator`, `useDefaultLayout`). Sizes are **% strings**, because bare numbers mean pixels in v4. | Verified from the d.ts |
-| UI components | shadcn/ui (Radix base, `nova` preset). Add components with `npx -y shadcn@4.23.0 add <names> -y` in `apps/web`. The `shadcn` package stays in **devDependencies**. | Runtime `npm audit --omit=dev`: 0 vulnerabilities |
-| Fonts | System font stack. **No `next/font/google`**. | Builds must work on restricted networks (AP-06) |
-| Browser storage | Only through `apps/web/lib/browser-storage.ts` (guarded), for preferences only | PR-6.2 |
-| Mock identity | The mock API acts as the seeded researcher. Override with the `x-mock-user` header. Seed: `CoWoS-AP6` (owner), `Shared Methods` (viewer), `CoWoS-AP3` (not a member), plus AC-05 hostile fixtures. | AC-01, AC-05 test data |
-| Byte serving | The mock already enforces ADR-017: API-origin bytes are attachments with `nosniff` and CSP sandbox, active types become `application/octet-stream`, previews come only from the content origin, media types are sniffed by the server. **New file routes must reuse `sendFileBytesAsAttachment` and the content-origin helpers.** | ADR-017 |
-| E2E | Dedicated ports (web 13000, mock API 18080, content 18081). Fresh seed every run. Use exact or anchored selectors: `getByLabel(..., { exact: true })`, `hasText: /^…/`. | Avoid collisions and flaky matching |
-| Accessibility | Every control has an accessible name. Tests select by role and name. | Testable UI |
+Moved to [docs/conventions.md](../conventions.md).
 
 ## 3. Blockers and open items
 
@@ -76,7 +64,7 @@ These aren't in the spec. A ticket executor must follow them.
 
 ## 4. Input for `to-tickets`
 
-**Source:** this handoff §1 "Remaining", plus [implementation-plan.md](implementation-plan.md) Phases 2–5.
+**Source:** this handoff §1 "Remaining", plus [implementation-plan.md](../implementation-plan.md) Phases 2–5.
 **Already done; must not be ticketed:** Phase 0, P1 slices 1 and 2, the contract fix.
 **Tickets published (2026-11-13):** 29 tickets in `.scratch/mvp/issues/` (01–29, dependency order; 07, 20 and 23 are `ready-for-human` decisions). **Work from those tickets from now on; don't regenerate them.** The table below is the input they were created from. P1-S3 → tickets 01–02, P1-S4 → 03–04, P1-S5 → 05, P1-S6 → 06.
 

@@ -1,6 +1,6 @@
 # D-09：Library 上限提案
 
-日期：2026-11-14。**已於 2026-11-14 獲 Product Owner 確認：採用本提案的數字、計數規則與 context 餘裕配套，四個數字可依需求調高。規格與 ADR 已記錄；實作與驗證已由 [票單 30](../../.scratch/mvp/issues/30-library-scopes-skills-prompts.md) 完成，票單 31–33 尚未開始。** D-07 已決定的單一 skill 32 KiB 不變。
+日期：2026-11-14。**已於 2026-11-14 獲 Product Owner 確認：採用本提案的數字、計數規則與 context 餘裕配套，四個數字可依需求調高。規格與 ADR 已記錄；實作與驗證已由 [票單 30](../../.scratch/mvp/issues/30-library-scopes-skills-prompts.md) 完成，票單 31–33 亦已完成（2026-11-14）。** D-07 已決定的單一 skill 32 KiB 不變。
 
 ## 建議值與草案比較
 

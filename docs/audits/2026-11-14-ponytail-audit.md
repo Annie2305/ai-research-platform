@@ -6,7 +6,7 @@
 | **Commit** | `c6ee9ab` (branch `Annie2305/claude`) |
 | **Scope** | Whole repo: `apps/mock-api`, `apps/web`, tests |
 | **Checks run** | `npm run typecheck`: exit 0. `npm test`: 41 / 41 passed. Findings 3, 4 and 7 were reproduced with a scratch script. The BOM loss (finding 2) was reproduced in Node. |
-| **Status** | Report only. Nothing fixed yet. See [Routing](#routing) for where each finding goes. |
+| **Status** | Partly fixed (2026-11-14). #1–#5, #8 and #13 were closed by tickets 42 and 14; #6 (ticket 17) and #7, #9–#12 (ticket 15) remain open. See [Routing](#routing). |
 
 **What this repo does:** A multi-workbench AI research platform in Phase 1. A Next.js UI with three columns (File Explorer, Result Viewer, AI Chat) runs against an in-memory mock API with synthetic data.
 
