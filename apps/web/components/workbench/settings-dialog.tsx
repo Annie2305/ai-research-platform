@@ -6,14 +6,15 @@ import { api, ApiRequestError } from "@/lib/api";
 import { snapshotInput } from "@/lib/library";
 import { clearDraft, draftKey, readDraft, writeDraft } from "@/lib/drafts";
 import { Button } from "@/components/ui/button";
-import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogTrigger } from "@/components/ui/dialog";
+import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription } from "@/components/ui/dialog";
 
 type S = PlatformComponents["schemas"];
 type Input = S["AgentConfigSnapshotInput"];
 type Loaded = { current: S["AgentConfigVersion"]; history: S["AgentConfigVersion"][]; models: S["CatalogModel"][] };
 /** An unsaved edit with the version it was based on, so a save still sends that version's If-Match. */
 type SettingsDraft = { data: Loaded; input: Input; baseline: Input; error: string; problems: string[]; conflict: boolean };
-export function SettingsDialog({ workbenchId, owner, open, onOpenChange, onOpenLibrary }: { workbenchId: string; owner: boolean; open: boolean; onOpenChange: (open: boolean) => void; onOpenLibrary: () => void }) {
+/** Opened from the shell's Settings action; `onCloseAutoFocus` returns focus to whatever opened it (there is no DialogTrigger). */
+export function SettingsDialog({ workbenchId, owner, open, onOpenChange, onOpenLibrary, onCloseAutoFocus }: { workbenchId: string; owner: boolean; open: boolean; onOpenChange: (open: boolean) => void; onOpenLibrary: () => void; onCloseAutoFocus?: (event: Event) => void }) {
   const key = draftKey(workbenchId, "settings");
   const [data, setData] = useState<Loaded | null>(null);
   const [input, setInput] = useState<Input | null>(null);
@@ -67,8 +68,7 @@ export function SettingsDialog({ workbenchId, owner, open, onOpenChange, onOpenL
   }
   const control = "w-full rounded-md border bg-background px-3 py-2 text-sm";
   return <Dialog open={open} onOpenChange={onOpenChange}>
-    <DialogTrigger asChild><Button variant="ghost">Settings</Button></DialogTrigger>
-    <DialogContent className="configuration-panel flex flex-col overflow-hidden sm:max-w-2xl" onCloseAutoFocus={event => { if (switchingToLibrary.current) event.preventDefault(); }}>
+    <DialogContent className="configuration-panel flex flex-col overflow-hidden sm:max-w-2xl" onCloseAutoFocus={event => { if (switchingToLibrary.current) event.preventDefault(); else onCloseAutoFocus?.(event); }}>
       <DialogHeader className="shrink-0 border-b pb-4 pr-8"><DialogTitle>Settings</DialogTitle><DialogDescription>Model, instructions and response preferences for this workbench.</DialogDescription></DialogHeader>
       <div className="configuration-scroll min-h-0 flex-1 space-y-4 overflow-y-auto pr-1">
       {error && <p role="alert" className="text-sm text-destructive">{error}</p>}

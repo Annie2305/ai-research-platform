@@ -4,7 +4,7 @@ import { useCallback, useEffect, useState } from "react";
 import { api, ApiRequestError } from "@/lib/api";
 import { itemEnabled, itemInput, libraryError, snapshotInput, toggleItem, type LibraryItem, type LibraryConfig, type Schemas, type SnapshotInput } from "@/lib/library";
 import { Button } from "@/components/ui/button";
-import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
+import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { clearDraft, draftKey, readDraft, writeDraft } from "@/lib/drafts";
 import { LibraryAuthor, authorDraftKey, libraryControl } from "./library-author";
 
@@ -15,7 +15,8 @@ type Review = { before: SnapshotInput; after: SnapshotInput; name: string };
 type LibraryDraft = { items: LibraryItem[]; config: Config | null; models: Schemas["CatalogModel"][]; updates: Schemas["BundleUpdates"]["items"]; draft: SnapshotInput; review: Review | null; dirty: boolean; error: string; problems: string[]; conflict: boolean };
 const sections = [{ kind: "bundle", name: "Bundles" }, { kind: "skill", name: "Skills" }, { kind: "tool", name: "Tools" }, { kind: "prompt", name: "Prompts" }] as const;
 
-export function LibraryDialog({ workbenchId, role, onSaved, open, onOpenChange }: { workbenchId: string; role?: string; onSaved: () => void; open: boolean; onOpenChange: (open: boolean) => void }) {
+/** Opened from the shell's Library action; `onCloseAutoFocus` returns focus to whatever opened it (there is no DialogTrigger). */
+export function LibraryDialog({ workbenchId, role, onSaved, open, onOpenChange, onCloseAutoFocus }: { workbenchId: string; role?: string; onSaved: () => void; open: boolean; onOpenChange: (open: boolean) => void; onCloseAutoFocus?: (event: Event) => void }) {
   const owner = role === "owner";
   const canAuthor = owner || role === "editor";
   const key = draftKey(workbenchId, "library");
@@ -113,8 +114,7 @@ export function LibraryDialog({ workbenchId, role, onSaved, open, onOpenChange }
       : { ...common, kind, tool_kind: "preset", base_tool: { tool_id: base?.item_id ?? "", version: base?.version ?? "1.0.0" }, fixed_arguments: {}, input_schema: base?.kind === "tool" ? base.input_schema : { type: "object", additionalProperties: false, properties: {} } } });
   }
   return <Dialog open={open} onOpenChange={onOpenChange}>
-    <DialogTrigger asChild><Button variant="ghost">Library</Button></DialogTrigger>
-    <DialogContent className="configuration-panel flex flex-col overflow-hidden sm:max-w-4xl">
+    <DialogContent className="configuration-panel flex flex-col overflow-hidden sm:max-w-4xl" onCloseAutoFocus={onCloseAutoFocus}>
       <DialogHeader className="shrink-0 border-b pb-4 pr-8"><DialogTitle>Library</DialogTitle><DialogDescription>Discover, author and enable reusable items. Save your configuration to make them available in chat.</DialogDescription></DialogHeader>
       <div className="shrink-0 space-y-3">
         <input aria-label="Search Library" type="search" placeholder="Find a bundle, skill, tool or prompt…" className={libraryControl} value={query} onChange={e => setQuery(e.target.value)} />

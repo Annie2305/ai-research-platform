@@ -147,9 +147,18 @@ test.describe("moving items (ticket 02, PR-5.3)", () => {
     await item(page, src).dragTo(item(page, dst).locator("> div"));
     await expect(item(page, src)).toHaveAttribute("aria-level", "2");
     const rootDrop = page.getByTestId("explorer-root-drop");
-    await rootDrop.evaluate((el) => (el.parentElement!.scrollTop = el.parentElement!.scrollHeight)); // the empty space is at the bottom
-    const box = (await rootDrop.boundingBox())!;
-    await item(page, src).dragTo(rootDrop, { targetPosition: { x: 20, y: box.height - 8 } });
+    // The empty space is at the bottom of the tree. Drag by hand: dragTo would scroll a long tree's drop zone back to its top.
+    const start = (await item(page, src).locator("> div").boundingBox())!;
+    await page.mouse.move(start.x + 20, start.y + start.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(start.x + 24, start.y + start.height / 2 + 4); // start the drag before scrolling the source away
+    const point = await rootDrop.evaluate((el) => {
+      el.parentElement!.scrollTop = el.parentElement!.scrollHeight;
+      const zone = el.getBoundingClientRect();
+      return { x: zone.left + 20, y: Math.min(zone.bottom, el.parentElement!.getBoundingClientRect().bottom) - 8 };
+    });
+    await page.mouse.move(point.x, point.y, { steps: 5 });
+    await page.mouse.up();
     await expect(page.getByRole("status").filter({ hasText: /^Moved / })).toHaveText(`Moved ${src} to /.`);
     await expect(item(page, src)).toHaveAttribute("aria-level", "1");
   });

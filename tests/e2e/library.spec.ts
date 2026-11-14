@@ -153,5 +153,6 @@ for (const name of ["Settings", "Library"] as const) test(`${name} keeps its fra
   expect(compact!.x + compact!.width).toBeLessThanOrEqual(390);
   await dialog.getByRole("button", { name: "Close", exact: true }).click();
   await expect(dialog).toHaveCount(0);
-  await expect(page.getByRole("button", { name, exact: true })).toBeFocused();
+  // HC-02: at 390 px the header action lives in the More actions menu, so focus returns there.
+  await expect(page.getByRole("button", { name: "More actions", exact: true })).toBeFocused();
 });

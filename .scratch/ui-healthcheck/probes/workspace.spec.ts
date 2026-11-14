@@ -34,8 +34,11 @@ test("compact workspace geometry", async ({ page }, info) => {
     }),
     panels: [...document.querySelectorAll('[data-testid^="panel-"]')].map(panel => ({ name: panel.getAttribute("data-testid"), width: panel.getBoundingClientRect().width })),
   }));
-  expect(geometry.header.some(button => button.right > geometry.viewport)).toBe(true);
-  await evidence(page, info, geometry);
+  // HC-02 fixed: one pane at a time behind Files/Results/Chat tabs; secondary actions sit in a More actions menu.
+  expect(geometry.documentWidth).toBeLessThanOrEqual(geometry.viewport);
+  expect(geometry.header.filter(button => button.x < 0 || button.right > geometry.viewport)).toEqual([]);
+  await expect(page.getByRole("tablist", { name: "Workspace panes", exact: true })).toBeVisible();
+  await evidence(page, info, { ...geometry, compactPanes: true });
 });
 
 test("configuration draft dismissal", async ({ page }, info) => {
