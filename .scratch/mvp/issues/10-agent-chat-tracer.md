@@ -48,3 +48,14 @@
 | `docker compose up --build` | all services healthy; a curl chat run succeeded through the agent-worker; `down -v` afterwards |
 | `npm run build -w @arp/web` | succeeds |
 | `npm audit --omit=dev` | 0 vulnerabilities (dev-only advisories exist in eslint's and shadcn's dependencies) |
+
+- 2026-11-14 (independent review, Opus 5.5, of `c4378c2`): **Approve with notes.** No authorisation hole; nothing ticket 11 can't recover from. Access checks, `run_active` from the unique index, the claim guard, replay-to-live cursor, transcript rows and trigger, sequential tools, and attribution were checked and found sound.
+  **Ticket 10 defects, both small, not yet fixed (give them to the ticket 11 agent first):**
+  1. A run can end on SSE with no terminal event. The worker writes the terminal status (`apps/api/src/agent-worker/runner.ts:185`) before adding the terminal event (`:191`). If the stream read times out in that gap, or the final write fails, `apps/api/src/run-events.ts:86-90` closes the stream and the UI stays on "reconnecting". Fix: send `cursor_expired` with `data.run` in that case.
+  2. SSE connections can leak. The close listener (`run-events.ts:61`) is registered after `await ownRun` (`:35`), so a disconnect during that check is missed and the read loop plus its Redis connection live until the run ends. Use `res.on('close')` and check `req.raw.destroyed`. There is also no cap on SSE connections per user.
+  **For ticket 11:**
+  3. Queued runs can get stuck for good (API crash between COMMIT and `queue.add` at `apps/api/src/chat.ts:222-225`; claim failing on a database error at `runner.ts:79` with `attempts: 1`; Redis losing the job). The session is then blocked: send and delete return `run_active`. Ticket 11 needs a sweep of old queued runs, not only expired leases.
+  4. `loadMessages` (`apps/api/src/transcript-store.ts:87`) passes provisional rows from failed runs to the next run; repair must also handle a committed user entry with no reply.
+  5. The first stream write and its EXPIRE are separate commands (`runner.ts:60-63`); use MULTI.
+  6. Membership is checked only when the SSE stream connects.
+  **Nice-to-haves:** the lint rule and the regex test both miss `import()` with a template literal and aliased `require`; `sendMessage`'s 503 `internal` isn't in the contract; `cursor_expired` falls back to `data: {}` when `getRun` fails (`run-events.ts:67`); the U+FFFD replacement would break signed thinking blocks with real providers (ticket 13); test gaps: "close doesn't cancel" passes trivially until a cancel path exists, mid-run replay may finish before reconnect at a 3 ms delay, the `run_active` test doesn't race two sends, and `TEST_REDIS_URL` pointed at the Compose Redis lets the Compose worker steal test jobs.
