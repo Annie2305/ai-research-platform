@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useState, type ReactNode } from "react";
 import { api, ApiRequestError } from "@/lib/api";
 import { itemEnabled, itemInput, libraryError, snapshotInput, toggleItem, type LibraryItem, type LibraryConfig, type Schemas, type SnapshotInput } from "@/lib/library";
 import { Button } from "@/components/ui/button";
@@ -13,6 +13,7 @@ type Author = { input: Schemas["LibraryItemInput"]; itemId?: string };
 type Review = { before: SnapshotInput; after: SnapshotInput; name: string };
 /** An unsaved snapshot draft with the configuration it was based on, so a save still sends that version's If-Match. */
 type LibraryDraft = { items: LibraryItem[]; config: Config | null; models: Schemas["CatalogModel"][]; updates: Schemas["BundleUpdates"]["items"]; draft: SnapshotInput; review: Review | null; dirty: boolean; error: string; problems: string[]; conflict: boolean };
+const savedNotice = "Configuration saved.";
 const sections = [{ kind: "bundle", name: "Bundles" }, { kind: "skill", name: "Skills" }, { kind: "tool", name: "Tools" }, { kind: "prompt", name: "Prompts" }] as const;
 
 /** Opened from the shell's Library action; `onCloseAutoFocus` returns focus to whatever opened it (there is no DialogTrigger). */
@@ -30,6 +31,7 @@ export function LibraryDialog({ workbenchId, role, onSaved, open, onOpenChange, 
   const [review, setReview] = useState<Review | null>(null);
   const [author, setAuthor] = useState<Author | null>(null);
   const [busy, setBusy] = useState(false);
+  const [saving, setSaving] = useState(false);
   const [dirty, setDirty] = useState(false);
   const [error, setError] = useState("");
   const [problems, setProblems] = useState<string[]>([]);
@@ -82,10 +84,10 @@ export function LibraryDialog({ workbenchId, role, onSaved, open, onOpenChange, 
   }
   async function save() {
     if (!draft || !owner) return;
-    setBusy(true); setError(""); setProblems([]);
+    setBusy(true); setSaving(true); setError(""); setProblems([]); setNotice("");
     try {
       const saved = await api.saveAgentConfig(workbenchId, config?.version ?? 0, draft);
-      setConfig(saved); setDraft(snapshotInput(saved.snapshot!)); setDirty(false); setNotice("Configuration saved.");
+      setConfig(saved); setDraft(snapshotInput(saved.snapshot!)); setDirty(false); setNotice(savedNotice);
       onSaved(); setUpdates((await api.bundleUpdates(workbenchId)).items);
     } catch (e) {
       setError(libraryError(e));
@@ -93,7 +95,7 @@ export function LibraryDialog({ workbenchId, role, onSaved, open, onOpenChange, 
         setConflict(e.error.code === "version_conflict");
         setProblems((e.error.details as { problems?: string[] } | undefined)?.problems ?? []);
       }
-    } finally { setBusy(false); }
+    } finally { setBusy(false); setSaving(false); }
   }
   async function fork(item: LibraryItem) {
     setBusy(true); setItemError(null);
@@ -121,12 +123,8 @@ export function LibraryDialog({ workbenchId, role, onSaved, open, onOpenChange, 
         <nav aria-label="Library sections" className="flex flex-wrap gap-1">{sections.map(section => <a key={section.kind} href={`#library-${section.kind}`} className="rounded-md px-3 py-1.5 text-sm text-muted-foreground hover:bg-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring">{section.name}</a>)}</nav>
       </div>
       <div className="configuration-scroll min-h-0 flex-1 space-y-4 overflow-y-auto pr-1">
-      {(busy || notice) && <p role="status">{busy ? "Loading…" : notice}</p>}
-      {error && <p role="alert" className="text-destructive">{error}</p>}
-      {(conflict || (!draft && !busy)) && <Button onClick={discard}>Reload Library</Button>}
       {draft && <>
         {query.trim() && <p role="status">{items.filter(i => `${i.name} ${i.description} ${i.version} ${i.scope}`.toLowerCase().includes(query.toLowerCase().trim())).length} matching items</p>}
-        <p>Saved configuration version: {config?.version ?? 0}{dirty && " · Unsaved draft"}{!owner && (canAuthor ? " · Editors can author; an owner must save the configuration." : " · Read-only")}</p>
         {owner && !config && <label>Initial model<select aria-label="Draft model" className={libraryControl} disabled={busy || conflict || !!review} value={draft.model.catalog_entry_id} onChange={e => { setDraft({ ...draft, model: { catalog_entry_id: e.target.value } }); setDirty(true); }}>
           {!models.some(m => m.status === "approved" && m.id === draft.model.catalog_entry_id) && <option value={draft.model.catalog_entry_id}>Choose an approved model</option>}
           {models.filter(m => m.status === "approved").map(m => <option key={m.id} value={m.id}>{m.provider_id} / {m.model_id}</option>)}
@@ -174,12 +172,47 @@ export function LibraryDialog({ workbenchId, role, onSaved, open, onOpenChange, 
         </section>)}
         <section aria-label="Configuration review" className="space-y-2 border-t pt-3"><h3 className="font-semibold">Configuration review</h3>
           <DraftChanges before={config?.snapshot ? snapshotInput(config.snapshot) : { ...draft, tools: [], skills: [], prompts: [], bundles: [] }} after={draft} items={items} />
-          {owner && <div className="flex gap-2"><Button disabled={!dirty || busy || conflict || !!review || !draft.model.catalog_entry_id} onClick={() => void save()}>Save configuration</Button><Button variant="outline" disabled={busy} onClick={discard}>Discard draft and reload</Button></div>}
         </section>
       </>}
       </div>
+      <LibraryFooter version={config?.version ?? 0} state={saveState({ draft: !!draft, saving, conflict, failed: !!error && !!draft, dirty, review: !!review, saved: notice === savedNotice })} access={owner ? "owner" : canAuthor ? "editor" : "viewer"}
+        status={busy || notice ? (saving ? "Saving configuration…" : busy ? "Loading…" : notice) : ""} error={error}
+        onReload={conflict || (!draft && !busy) ? discard : undefined}
+        actions={owner && draft ? <>
+          <Button disabled={!dirty || busy || conflict || !!review || !draft.model.catalog_entry_id} aria-describedby="library-save-state" onClick={() => void save()}>Save configuration</Button>
+          <Button variant="outline" disabled={busy} aria-describedby="library-save-state" onClick={discard}>Discard draft and reload</Button>
+        </> : null} />
     </DialogContent>
   </Dialog>;
+}
+
+type SaveState = "loading" | "saving" | "conflict" | "failed" | "review" | "unsaved" | "saved" | "clean";
+function saveState(s: { draft: boolean; saving: boolean; conflict: boolean; failed: boolean; dirty: boolean; review: boolean; saved: boolean }): SaveState {
+  if (s.saving) return "saving";
+  if (!s.draft) return "loading";
+  if (s.conflict) return "conflict";
+  if (s.failed) return "failed";
+  if (s.review) return "review";
+  if (s.dirty) return "unsaved";
+  return s.saved ? "saved" : "clean";
+}
+const stateLabels: Record<SaveState, string> = {
+  loading: "", saving: " · Unsaved draft · Saving…", conflict: " · Unsaved draft · Version conflict: reload to continue",
+  failed: " · Unsaved draft · Save failed", review: " · Bundle review pending", unsaved: " · Unsaved draft", saved: " · Saved", clean: " · No unsaved changes",
+};
+const accessNotes = { owner: "", editor: " · Editors can author; an owner must save the configuration.", viewer: " · Read-only" };
+
+/** Stays below the scrolling catalogue/review so draft state and the save actions are always on screen; it is a flex sibling, so it never overlaps content or focus. */
+function LibraryFooter({ version, state, access, status, error, onReload, actions }: { version: number; state: SaveState; access: keyof typeof accessNotes; status: string; error: string; onReload?: () => void; actions: ReactNode }) {
+  const tone = state === "conflict" || state === "failed" ? "text-destructive" : state === "unsaved" || state === "review" || state === "saving" ? "text-foreground" : "text-muted-foreground";
+  return <footer aria-label="Configuration save" className="shrink-0 space-y-2 border-t pt-3 text-sm">
+    {status && <p role="status">{status}</p>}
+    {error && <p role="alert" className="max-h-24 overflow-y-auto text-destructive">{error}</p>}
+    <div className="flex flex-wrap items-center justify-between gap-2">
+      {state !== "loading" && <p id="library-save-state" className={tone}><span className="text-muted-foreground">Saved configuration version: {version}</span>{stateLabels[state]}{accessNotes[access]}</p>}
+      {(onReload || actions) && <div className="flex flex-wrap gap-2">{onReload && <Button onClick={onReload}>Reload Library</Button>}{actions}</div>}
+    </div>
+  </footer>;
 }
 
 function DraftChanges({ before, after, items }: { before: SnapshotInput; after: SnapshotInput; items: LibraryItem[] }) {
