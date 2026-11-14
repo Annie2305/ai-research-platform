@@ -37,6 +37,26 @@ async function save(wb: { as: string; id: string }, tools: { tool_id: string; ve
 }
 
 describe("preset Library and closed handlers (ADR-023, AC-20)", () => {
+  it("forks preset versions with provenance, preserves the source, and applies scope and role checks", async () => {
+    const wb = await setup();
+    const body = preset();
+    const first = await create(wb, body);
+    const path = `/api/v1/workbenches/${wb.id}/library/items/${first.json.item_id}/fork`;
+    const fork = await req("POST", path, { as: wb.as, body: { version: "1.0.0" } });
+    expect(fork.status, JSON.stringify(fork.json)).toBe(201);
+    expect(fork.json.item_id).toMatch(/^wt_/);
+    expect(fork.json.item_id).not.toBe(first.json.item_id);
+    expect(fork.json).toMatchObject({ ...body, scope: "workbench", forked_from: { item_id: first.json.item_id, version: "1.0.0" } });
+    expect((await req("POST", `/api/v1/library/items/${fork.json.item_id}/versions`, { as: wb.as, body: { ...body, name: "forked_lookup", version: "1.0.1", fixed_arguments: { query: "local query" } } })).status).toBe(201);
+    expect((await req("GET", `/api/v1/library/items/${first.json.item_id}/versions/1.0.0`, { as: wb.as })).json.fixed_arguments).toEqual(body.fixed_arguments);
+    const other = await setup();
+    expect((await req("POST", `/api/v1/workbenches/${other.id}/library/items/${first.json.item_id}/fork`, { as: other.as, body: { version: "1.0.0" } })).status).toBe(404);
+    expect((await req("POST", `/api/v1/workbenches/${wb.id}/library/items/mock_lookup/fork`, { as: wb.as, body: { version: "1.0.0" } })).status).toBe(422);
+    await s.pool.query("UPDATE workbench_members SET role='editor' WHERE workbench_id=$1 AND user_id=$2", [wb.id, wb.userId]);
+    expect((await req("POST", path, { as: wb.as, body: { version: "1.0.0" } })).status).toBe(201);
+    await s.pool.query("UPDATE workbench_members SET role='viewer' WHERE workbench_id=$1 AND user_id=$2", [wb.id, wb.userId]);
+    expect((await req("POST", path, { as: wb.as, body: { version: "1.0.0" } })).status).toBe(403);
+  });
   it("permits owner/editor authoring, admin platform registration and immutable versions; rejects viewers", async () => {
     const wb = await setup();
     const first = await create(wb);

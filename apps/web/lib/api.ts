@@ -1,4 +1,5 @@
 import type { PlatformComponents } from "@arp/shared-types";
+import type { LibraryConfig } from "./library";
 type ConfigSchemas = PlatformComponents["schemas"];
 import type { AgentRun, ApiError, ContentUrl, File, FileVersion, Folder, FolderListing, Session, TranscriptEntry, User, Workbench, WorkbenchPage } from "@arp/shared-types";
 
@@ -32,12 +33,18 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
-  agentConfig: (id: string) => request<ConfigSchemas["AgentConfigVersion"]>(`/api/v1/workbenches/${id}/agent-config`),
+  library: (id: string) => request<ConfigSchemas["LibraryItemPage"]>(`/api/v1/workbenches/${id}/library/items`),
+  createLibraryItem: (id: string, input: ConfigSchemas["LibraryItemInput"]) => request<ConfigSchemas["LibraryItemVersion"]>(`/api/v1/workbenches/${id}/library/items`, { method: "POST", body: JSON.stringify(input) }),
+  versionLibraryItem: (id: string, input: ConfigSchemas["LibraryItemInput"]) => request<ConfigSchemas["LibraryItemVersion"]>(`/api/v1/library/items/${id}/versions`, { method: "POST", body: JSON.stringify(input) }),
+  forkLibraryItem: (workbenchId: string, id: string, version: string) => request<ConfigSchemas["LibraryItemVersion"]>(`/api/v1/workbenches/${workbenchId}/library/items/${id}/fork`, { method: "POST", body: JSON.stringify({ version }) }),
+  applyBundle: (workbenchId: string, id: string, version: string, draft: ConfigSchemas["AgentConfigSnapshotInput"]) => request<ConfigSchemas["BundleDraft"]>(`/api/v1/workbenches/${workbenchId}/library/items/${id}/apply`, { method: "POST", body: JSON.stringify({ version, draft }) }),
+  bundleUpdates: (id: string) => request<ConfigSchemas["BundleUpdates"]>(`/api/v1/workbenches/${id}/agent-config/bundle-updates`),
+  agentConfig: (id: string) => request<LibraryConfig>(`/api/v1/workbenches/${id}/agent-config`),
   agentConfigHistory: (id: string) => request<ConfigSchemas["AgentConfigVersion"][]>(`/api/v1/workbenches/${id}/agent-config/versions`),
   models: () => request<ConfigSchemas["CatalogModel"][]>("/api/v1/catalog/models"),
   tools: () => request<ConfigSchemas["ToolDefinition"][]>("/api/v1/catalog/tools"),
   skills: () => request<ConfigSchemas["Skill"][]>("/api/v1/catalog/skills"),
-  saveAgentConfig: (id: string, version: number, input: ConfigSchemas["AgentConfigSnapshotInput"]) => request<ConfigSchemas["AgentConfigVersion"]>(`/api/v1/workbenches/${id}/agent-config`, { method: "PUT", headers: { "if-match": `"${version}"` }, body: JSON.stringify(input) }),
+  saveAgentConfig: (id: string, version: number, input: ConfigSchemas["AgentConfigSnapshotInput"]) => request<LibraryConfig>(`/api/v1/workbenches/${id}/agent-config`, { method: "PUT", headers: { "if-match": `"${version}"` }, body: JSON.stringify(input) }),
   me: () => request<User>("/api/v1/me"),
   listWorkbenches: () => request<WorkbenchPage>("/api/v1/workbenches"),
   getWorkbench: (id: string) => request<Workbench>(`/api/v1/workbenches/${encodeURIComponent(id)}`),

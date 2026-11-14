@@ -252,10 +252,10 @@ export class Library {
       if (source.owner_workbench_id && source.owner_workbench_id !== workbenchId) throw notFound();
       await this.checkVersionVisibility(tx, p, source, version, workbenchId);
       const content = await this.readVersion(tx, source, version);
-      if (source.kind !== "skill" && source.kind !== "prompt") throw validationFailed("Only skills and prompts can be forked here");
+      if (source.kind !== "skill" && source.kind !== "prompt" && !(source.kind === "tool" && "tool_kind" in content && content.tool_kind === "preset")) throw validationFailed("Only skills, prompts and preset tools can be forked here");
       if (content.status !== "approved") throw validationFailed("Cannot fork a withdrawn version");
       await this.quota(tx, workbenchId);
-      const identity: Identity = { item_id: `${source.kind === "skill" ? "ws" : "wp"}_${uuidv7().replace(/-/g, "")}`, kind: source.kind, owner_workbench_id: workbenchId, forked_from: { item_id: itemId, version } };
+      const identity: Identity = { item_id: `${source.kind === "skill" ? "ws" : source.kind === "tool" ? "wt" : "wp"}_${uuidv7().replace(/-/g, "")}`, kind: source.kind, owner_workbench_id: workbenchId, forked_from: { item_id: itemId, version } };
       await tx.query("INSERT INTO library_items(item_id,kind,owner_workbench_id,forked_from,created_by) VALUES($1,$2,$3,$4::jsonb,$5)", [identity.item_id,identity.kind,workbenchId,JSON.stringify(identity.forked_from),p.id]);
       return this.insertVersion(tx, p, identity, { ...content, kind: source.kind, version: "1.0.0" } as ItemInput);
     });

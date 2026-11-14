@@ -302,7 +302,7 @@ paths:
     post:
       tags: [library]
       operationId: forkLibraryItem
-      description: Owner/editor copies an authorised skill or prompt version into a new workbench identity at version 1.0.0, recording forked_from. Builtin tools cannot be forked. No source version is changed.
+      description: Owner/editor copies an authorised skill, prompt or preset tool version into a new workbench identity at version 1.0.0, recording forked_from. Builtin tools cannot be forked. No source version is changed.
       requestBody:
         required: true
         content: { application/json: { schema: { type: object, additionalProperties: false, required: [version], properties: { version: { $ref: "#/components/schemas/LibraryVersion" } } } } }
@@ -986,7 +986,13 @@ components:
         - { $ref: "#/components/schemas/LibraryPromptInput" }
         - { $ref: "#/components/schemas/LibraryBundleInput" }
         - { $ref: "#/components/schemas/LibraryPresetInput" }
-      discriminator: { propertyName: kind }
+      discriminator:
+        propertyName: kind
+        mapping:
+          skill: '#/components/schemas/LibrarySkillInput'
+          prompt: '#/components/schemas/LibraryPromptInput'
+          bundle: '#/components/schemas/LibraryBundleInput'
+          tool: '#/components/schemas/LibraryPresetInput'
     PresetBaseTool:
       type: object
       additionalProperties: false
@@ -1178,7 +1184,13 @@ components:
         - { $ref: "#/components/schemas/LibraryPromptVersion" }
         - { $ref: "#/components/schemas/LibraryToolVersion" }
         - { $ref: "#/components/schemas/LibraryBundleVersion" }
-      discriminator: { propertyName: kind }
+      discriminator:
+        propertyName: kind
+        mapping:
+          skill: '#/components/schemas/LibrarySkillVersion'
+          prompt: '#/components/schemas/LibraryPromptVersion'
+          bundle: '#/components/schemas/LibraryBundleVersion'
+          tool: '#/components/schemas/LibraryToolVersion'
     LibraryItemPage:
       type: object
       required: [items]

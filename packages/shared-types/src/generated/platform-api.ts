@@ -301,7 +301,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** @description Owner/editor copies an authorised skill or prompt version into a new workbench identity at version 1.0.0, recording forked_from. Builtin tools cannot be forked. No source version is changed. */
+        /** @description Owner/editor copies an authorised skill, prompt or preset tool version into a new workbench identity at version 1.0.0, recording forked_from. Builtin tools cannot be forked. No source version is changed. */
         post: operations["forkLibraryItem"];
         delete?: never;
         options?: never;
@@ -1246,7 +1246,7 @@ export interface components {
              * @description discriminator enum property added by openapi-typescript
              * @enum {string}
              */
-            kind: "LibraryPresetInput";
+            kind: "tool";
             /** @constant */
             tool_kind: "preset";
             version: components["schemas"]["LibraryVersion"];
@@ -1265,7 +1265,7 @@ export interface components {
              * @description discriminator enum property added by openapi-typescript
              * @enum {string}
              */
-            kind: "LibrarySkillInput";
+            kind: "skill";
             version: components["schemas"]["LibraryVersion"];
             name: string;
             description: string;
@@ -1282,7 +1282,7 @@ export interface components {
              * @description discriminator enum property added by openapi-typescript
              * @enum {string}
              */
-            kind: "LibraryPromptInput";
+            kind: "prompt";
             version: components["schemas"]["LibraryVersion"];
             name: string;
             description: string;
@@ -1298,7 +1298,7 @@ export interface components {
              * @description discriminator enum property added by openapi-typescript
              * @enum {string}
              */
-            kind: "LibraryBundleInput";
+            kind: "bundle";
             version: components["schemas"]["LibraryVersion"];
             name: string;
             description: string;
@@ -1348,7 +1348,7 @@ export interface components {
              * @description discriminator enum property added by openapi-typescript
              * @enum {string}
              */
-            kind: "LibraryBundleVersion";
+            kind: "bundle";
         };
         BundleDraft: {
             draft: components["schemas"]["AgentConfigSnapshotInput"];
@@ -1402,7 +1402,7 @@ export interface components {
              * @description discriminator enum property added by openapi-typescript
              * @enum {string}
              */
-            kind: "LibrarySkillVersion";
+            kind: "skill";
         };
         LibraryPromptVersion: components["schemas"]["LibraryItemCommon"] & {
             /** @constant */
@@ -1418,7 +1418,7 @@ export interface components {
              * @description discriminator enum property added by openapi-typescript
              * @enum {string}
              */
-            kind: "LibraryPromptVersion";
+            kind: "prompt";
         };
         LibraryToolVersion: components["schemas"]["LibraryItemCommon"] & {
             /** @constant */
@@ -1442,7 +1442,7 @@ export interface components {
              * @description discriminator enum property added by openapi-typescript
              * @enum {string}
              */
-            kind: "LibraryToolVersion";
+            kind: "tool";
         };
         LibraryItemVersion: components["schemas"]["LibrarySkillVersion"] | components["schemas"]["LibraryPromptVersion"] | components["schemas"]["LibraryToolVersion"] | components["schemas"]["LibraryBundleVersion"];
         LibraryItemPage: {

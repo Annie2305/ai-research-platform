@@ -103,7 +103,13 @@ Library skills and prompts are immutable versions in platform scope (admin-autho
 An owner enables prompt versions by adding `prompts: [{ prompt_id, version }]` to a normal snapshot save. New saves
 use `agent-config-snapshot/2`; schema 1 remains readable. Rendering order is base → skills → Library system prompts
 → workbench instructions. Message templates are returned by the API and never rendered into the system prompt.
-Existing Settings preserves prompt and bundle references; Library authoring and template insertion UI arrive in ticket 33.
+Open **Library** from the workbench header to browse scope, versions and enabled items. Owners can review a bundle's
+changes, add them to an unsaved draft, toggle items, then **Save configuration**. Saved bundle provenance shows
+customisation and available updates; updates require an explicit review and save. A stale save requires reloading.
+Owners and editors can create, version and fork skills, prompts and preset tools; viewers have read-only access.
+In chat, **Insert prompt** offers approved message templates enabled in the saved configuration, asks for their
+variables and appends the filled text to the message draft. Settings continues to preserve prompt and bundle references.
+The Library uses the real API; its browser fault/permission tests use route fixtures in the mock suite.
 
 Domain Bundles use the same authoring/version/history routes with `kind: "bundle"`, `domain`, `name`, `description`,
 `version` and `manifest: { skills: [], tools: [], prompts: [], parameters?, limits? }`. Every reference must be

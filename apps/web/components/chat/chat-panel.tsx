@@ -7,6 +7,7 @@ import { Button } from "@/components/ui/button";
 import { MarkdownView } from "@/components/viewer/markdown-view";
 import { ApiRequestError, api } from "@/lib/api";
 import { cn } from "@/lib/utils";
+import { PromptPicker } from "./prompt-picker";
 
 /**
  * AI Chat (PR-3.1 to PR-3.8), against the mock or the real API (ticket 10): the persisted transcript, a live run streamed over SSE
@@ -14,6 +15,7 @@ import { cn } from "@/lib/utils";
  * `context_exceeded` errors. Viewers get no composer (PR-1.4).
  */
 interface Props {
+  workbenchId: string;
   sessionId: string | null;
   canWrite: boolean;
   onCreate: () => void;
@@ -33,7 +35,7 @@ interface LiveRun {
 
 const numberFormat = new Intl.NumberFormat();
 
-export function ChatPanel({ sessionId, canWrite, onCreate, onSessionChanged, refreshSignal = 0 }: Props) {
+export function ChatPanel({ workbenchId, sessionId, canWrite, onCreate, onSessionChanged, refreshSignal = 0 }: Props) {
   const [session, setSession] = useState<Session | null>(null);
   const [entries, setEntries] = useState<TranscriptEntry[]>([]);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -294,6 +296,7 @@ export function ChatPanel({ sessionId, canWrite, onCreate, onSessionChanged, ref
 
       {canWrite ? (
         <form onSubmit={submit} className="shrink-0 border-t border-border/60 bg-card/50 p-3">
+          <PromptPicker key={workbenchId} workbenchId={workbenchId} onInsert={text => setDraft(previous => previous ? `${previous}\n${text}` : text)} />
           {sendError && (
             <p role="alert" className="mb-1.5 flex items-start gap-1.5 text-xs text-destructive">
               <CircleAlert className="mt-px size-3.5 shrink-0" aria-hidden />
