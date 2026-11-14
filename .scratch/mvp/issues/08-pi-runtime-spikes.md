@@ -42,3 +42,5 @@
 
 `npm run typecheck` fails in `@arp/web` **only** because of macOS sync-conflict duplicates in gitignored build output (`apps/web/.next/types/routes.d 2.ts` and other `* 2.*` files, dated 2026-11-13, not created by this ticket). I left them in place. `tsc` with the web config while excluding `* 2.ts` exits 0. Deleting those duplicates (or rebuilding `.next`) restores a clean `npm run typecheck`.
 
+
+- 2026-11-14 (independent review, Opus 5.5): **Approve with notes**, no defects. 27/27 twice. Follow-ups, none blocking: (1) S-1a's overlap assertion (`test/s1a-concurrency.test.ts:82`, `startsBeforeFirstEnd > 1`) passes trivially and would not catch a global lock inside Pi; assert instead that one run's provider request or tool execution is logged between two of another run's. (2) S-1b's `KNOWN_UNDEFINED` (`test/s1b-json-roundtrip.test.ts:38`) allows `usage: undefined` on any role, not only `toolResult`. (3) The spike table and §9.1 now say the provider fixtures are hand-written (fixed in the docs). Follow-ups 1 and 2 are handed to ticket 10, which works in the same package.
