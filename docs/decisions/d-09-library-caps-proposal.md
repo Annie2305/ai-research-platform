@@ -1,6 +1,6 @@
 # D-09：Library 上限提案
 
-日期：2026-11-14。**已於 2026-11-14 獲 Product Owner 確認：採用本提案的數字、計數規則與 context 餘裕配套，四個數字可依需求調高。規格與 ADR 已記錄；程式尚未實作，本次僅落地決策，未啟動票單 30–33。** D-07 已決定的單一 skill 32 KiB 不變。
+日期：2026-11-14。**已於 2026-11-14 獲 Product Owner 確認：採用本提案的數字、計數規則與 context 餘裕配套，四個數字可依需求調高。規格與 ADR 已記錄；實作與驗證已由 [票單 30](../../.scratch/mvp/issues/30-library-scopes-skills-prompts.md) 完成，票單 31–33 尚未開始。** D-07 已決定的單一 skill 32 KiB 不變。
 
 ## 建議值與草案比較
 
@@ -47,15 +47,15 @@ KiB 一律指 UTF-8 bytes / 1024，並非字數。以下是初始平台上限，
 
 「剩餘」已扣最大輸出，供**歷史對話、當次訊息、tool calls/results、檢索證據與協定額外負擔共同使用**，不是保證可聊幾輪。工具 schema 的 1/2 KiB 是情境假設，未量測且不是新上限；中文、JSON 與不同 tokenizer 的比例會變。未啟用的 message templates 不占固定 context；送出後的變數展開內容會占。Script 原始碼與 bundle manifest 不應整份當作工具描述送給模型。
 
-**不能只靠這四項 cap 保證放得下。** [ticket 12](../../.scratch/mvp/issues/12-context-fail-fast.md) 的現行 admission 在 [chat.ts](../../apps/api/src/chat/chat.ts) 使用 `last_input_tokens + ceil(message_bytes/3) + max_output_tokens <= contextWindow`；新 session 的前項為 0，未另估完整初始 system/tools，配置變更也可能使舊量測失準。[ticket 13](../../.scratch/mvp/issues/13-agent-config-snapshots.md) 的 snapshot 驗證目前只加總 skills bytes，D-09/system prompts 尚未實作。因此 byte/count cap 都過關仍可能在第一輪 overflow。
+**研究時發現的缺口（已由票單 30 處理）：不能只靠這四項 cap 保證放得下。** [ticket 12](../../.scratch/mvp/issues/12-context-fail-fast.md) 在票單 30 前的 admission 於 [chat.ts](../../apps/api/src/chat/chat.ts) 使用 `last_input_tokens + ceil(message_bytes/3) + max_output_tokens <= contextWindow`；當時新 session 的前項為 0，未另估完整初始 system/tools，配置變更也可能使舊量測失準。[ticket 13](../../.scratch/mvp/issues/13-agent-config-snapshots.md) 當時的 snapshot 驗證只加總 skills bytes，D-09/system prompts 尚未實作。因此 byte/count cap 都過關仍可能在第一輪 overflow。
 
-**已確認、待實作的配套要求：**在 snapshot 儲存及首次送出／切換配置時，計入完整 system 與模型實際會收到的工具描述/schema，要求 **固定輸入 tokens＋輸出保留量 ≤ contextWindow 的 50%**，至少留下另一半給對話與工具結果。優先用可用的模型 token 計數；若沒有，暫以 UTF-8 bytes 當 tokens 作保守估算並明示可能過度拒絕，仍非跨 provider 的精確保證。這可能使填滿 96 KiB 的配置在某些模型上被拒絕，是模型適配檢查，不是自動放寬 D-07。不能以 `/3` 壓力情境計算取代此驗證。
+**已確認、票單 30 已實作的配套要求：**在 snapshot 儲存及首次送出／切換配置時，計入完整 system 與模型實際會收到的工具描述/schema，要求 **固定輸入 tokens＋輸出保留量 ≤ contextWindow 的 50%**，至少留下另一半給對話與工具結果。優先用可用的模型 token 計數；若沒有，暫以 UTF-8 bytes 當 tokens 作保守估算並明示可能過度拒絕，仍非跨 provider 的精確保證。這可能使填滿 96 KiB 的配置在某些模型上被拒絕，是模型適配檢查，不是自動放寬 D-07。不能以 `/3` 壓力情境計算取代此驗證。
 
 沿用 [ADR-019](initial-adrs.md#adr-019--fail-fast-context-window-policy)：admission 超限回 `409 context_exceeded`，不建立 run/entry；provider 回報超限則結束並修復該 turn。**不截斷、不壓縮、不自動換模型**；使用者縮小配置／證據範圍，或選擇可用的較大模型並開新聊天。單一長迴圈也會消耗 context，Library 上限不承諾任意輪數。
 
 ## 決策與後續驗證
 
-1. **已確認：8 KiB / 96 KiB / 32 tools / 100 items**、完整 system 計數與 50% 對話空間配套；已記錄規格與 ADR，程式尚未實作。
+1. **已確認：8 KiB / 96 KiB / 32 tools / 100 items**、完整 system 計數與 50% 對話空間配套；已記錄規格與 ADR，票單 30 已完成 API／runtime 實作。
 2. **已確認：**以項目身分而非版本計數，withdrawn 仍占額度。新版本不受數量 cap 限制，版本歷史總儲存量需要另一個政策；不能為騰名額刪除仍被舊 snapshot 引用的版本。
 3. 公司 gateway 的 approved 模型、實際 context／輸出上限及 token-count 方法尚未確認。請以一份最長的中英混合 Process Window 範本及實際 tool schemas 驗證 8 KiB／工具估值；若單份範本確實需要超過 8 KiB，再調升至草案 16 KiB。
 

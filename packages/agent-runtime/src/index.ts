@@ -44,12 +44,15 @@ export {
   type ProviderModelOptions,
 } from "./providers.ts";
 export {
+  PLATFORM_BASE_PROMPT,
+  promptContentSha256,
   renderedBytes,
   renderSkill,
   renderSystemPrompt,
   skillContentSha256,
   SKILL_MAX_RENDERED_BYTES,
   SKILLS_MAX_TOTAL_RENDERED_BYTES,
+  type RenderablePrompt,
   type RenderableSkill,
   type SystemPromptParts,
 } from "./prompt.ts";

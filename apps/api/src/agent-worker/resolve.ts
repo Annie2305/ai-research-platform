@@ -1,4 +1,4 @@
-import { createDevelopmentModel, createProviderModel, DEVELOPMENT_API, renderSystemPrompt, type PlatformTool } from "@arp/agent-runtime";
+import { createDevelopmentModel, createProviderModel, DEVELOPMENT_API, type PlatformTool } from "@arp/agent-runtime";
 import type pg from "pg";
 import { loadRunConfiguration, RunConfigError } from "../agent-config/agent-config.ts";
 import { builtinTool } from "../catalog/builtin-tools.ts";
@@ -6,16 +6,15 @@ import { KEYLESS_PLACEHOLDER, resolveSecret, secretRefProblems, type ModelPolicy
 import { MOCK_TOOL_ID } from "./mock-tool.ts";
 import type { ResolvedRun, RunResolver } from "./runner.ts";
 
-/** The platform base prompt (AR-5.4): first in every system prompt, before skills and workbench instructions. */
-export const PLATFORM_BASE_PROMPT =
-  "You are the AI Research Platform agent working inside one research workbench. Use only the tools you are given, " +
-  "say when a tool fails or a result is uncertain, and never invent data, files or results.";
+export { PLATFORM_BASE_PROMPT } from "@arp/agent-runtime";
+import { loadLibraryCaps, type LibraryCaps } from "../library/caps.ts";
 
 export interface SnapshotResolverOptions {
   pool: pg.Pool;
   policy: ModelPolicy;
   /** Where `env:` secret references resolve. Default `process.env`. */
   env?: NodeJS.ProcessEnv;
+  libraryCaps?: LibraryCaps;
   /** Development model pacing (local and CI). */
   devStreamDelayMs?: number;
   /** Development knob for the mock tool. */
@@ -30,7 +29,7 @@ export interface SnapshotResolverOptions {
 export function snapshotResolver(options: SnapshotResolverOptions): RunResolver {
   const env = options.env ?? process.env;
   return async (run): Promise<ResolvedRun> => {
-    const config = await loadRunConfiguration(options.pool, options.policy, run.agent_config_version_id);
+    const config = await loadRunConfiguration(options.pool, options.policy, run.agent_config_version_id, options.libraryCaps ?? loadLibraryCaps(env));
     const { snapshot, entry } = config;
 
     const tools: PlatformTool[] = snapshot.tools.map((t) => {
@@ -61,11 +60,7 @@ export function snapshotResolver(options: SnapshotResolverOptions): RunResolver 
       });
     }
 
-    const systemPrompt = renderSystemPrompt({
-      basePrompt: PLATFORM_BASE_PROMPT,
-      skills: config.skills,
-      ...(snapshot.parameters.workbench_prompt ? { workbenchPrompt: snapshot.parameters.workbench_prompt } : {}),
-    });
+    const systemPrompt = config.systemPrompt;
     return {
       model,
       tools,

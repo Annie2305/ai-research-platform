@@ -1,0 +1,228 @@
+import { uuidv7 } from "../ids.ts";
+import { promptContentSha256, renderedBytes, renderSkill, skillContentSha256, SKILL_MAX_RENDERED_BYTES } from "@arp/agent-runtime";
+import type pg from "pg";
+import { ApiProblem, forbidden, notFound, validationFailed } from "../errors.ts";
+import type { Principal } from "../identity/dev-auth.ts";
+import { inTransaction } from "../db/pool.ts";
+import { authorize } from "../workbench/authorization.ts";
+import { loadLibraryCaps, type LibraryCaps } from "./caps.ts";
+
+type Db = Pick<pg.Pool, "query"> | Pick<pg.PoolClient, "query">;
+type Kind = "skill" | "prompt" | "tool" | "bundle";
+export interface ItemInput {
+  kind: "skill" | "prompt";
+  name: string;
+  description: string;
+  version: string;
+  body_md?: string;
+  text_resources?: Record<string, string>;
+  allowed_tools?: string[];
+  prompt_kind?: "system" | "message";
+  body?: string;
+  variables?: string[];
+}
+interface Identity {
+  item_id: string;
+  kind: Kind;
+  owner_workbench_id: string | null;
+  forked_from: { item_id: string; version: string } | null;
+}
+
+/** Explicit version reads include withdrawn content for history; only snapshot validation decides usability. */
+export class Library {
+  constructor(private readonly pool: pg.Pool, private readonly caps: LibraryCaps = loadLibraryCaps()) {}
+
+  private async identity(db: Db, p: Principal, itemId: string, mutate = false): Promise<Identity> {
+    const row = (await db.query<Identity>("SELECT * FROM library_items WHERE item_id = $1", [itemId])).rows[0];
+    if (!row) throw notFound();
+    if (row.owner_workbench_id) await authorize(db, p.id, row.owner_workbench_id, mutate ? "library.write" : "workbench.read");
+    else if (mutate && !p.is_platform_admin) throw forbidden("Platform Admin only");
+    // Old platform skills may have a listed-workbench visibility restriction. Do not expose their identities.
+    if (row.kind === "skill" && !row.owner_workbench_id && !p.is_platform_admin) {
+      const visible = await db.query(
+        `SELECT 1 FROM skills s WHERE s.skill_id=$1 AND (s.visibility='all' OR EXISTS (
+           SELECT 1 FROM skill_visibility v JOIN workbench_members m ON m.workbench_id=v.workbench_id
+           WHERE v.skill_id=s.skill_id AND m.user_id=$2)) LIMIT 1`, [itemId, p.id],
+      );
+      if (!visible.rowCount) throw notFound();
+    }
+    return row;
+  }
+
+  private async readVersion(db: Db, identity: Identity, version: string) {
+    const { kind, item_id } = identity;
+    const table = kind === "skill" ? "skills" : kind === "prompt" ? "prompts" : kind === "tool" ? "tool_definitions" : null;
+    if (!table) throw notFound(); // Domain Bundle versions arrive in ticket 31.
+    const column = kind === "skill" ? "skill_id" : kind === "prompt" ? "prompt_id" : "tool_id";
+    const row = (await db.query(`SELECT * FROM ${table} WHERE ${column}=$1 AND version=$2`, [item_id, version])).rows[0];
+    if (!row) throw notFound();
+    const common = {
+      item_id, kind, scope: identity.owner_workbench_id ? "workbench" : "platform",
+      owner_workbench_id: identity.owner_workbench_id, forked_from: identity.forked_from,
+      version: row.version, name: row.name, description: row.description, status: row.status,
+      created_at: row.created_at.toISOString(), content_sha256: row.content_sha256,
+    };
+    if (kind === "skill") return { ...common, skill_id: item_id, body_md: row.body_md, text_resources: row.text_resources, allowed_tools: row.allowed_tools, rendered_bytes: row.rendered_bytes };
+    if (kind === "prompt") return { ...common, prompt_id: item_id, prompt_kind: row.kind, body: row.body, variables: row.variables };
+    return { ...common, tool_id: item_id, tool_kind: row.kind, input_schema: row.input_schema, output_schema: row.output_schema, required_permission: row.required_permission };
+  }
+
+  async get(p: Principal, itemId: string, version: string) {
+    const identity = await this.identity(this.pool, p, itemId);
+    // Visibility is version-specific for old platform skills, not just identity-specific.
+    await this.checkVersionVisibility(this.pool, p, identity, version);
+    return this.readVersion(this.pool, identity, version);
+  }
+
+  private async checkVersionVisibility(db: Db, p: Principal, identity: Identity, version: string, workbenchId?: string) {
+    if (identity.kind !== "skill" || identity.owner_workbench_id || p.is_platform_admin) return;
+    const visible = await db.query(
+      `SELECT 1 FROM skills s WHERE s.skill_id=$1 AND s.version=$2 AND (s.visibility='all' OR EXISTS (
+        SELECT 1 FROM skill_visibility v JOIN workbench_members m ON m.workbench_id=v.workbench_id
+        WHERE v.skill_id=s.skill_id AND m.user_id=$3 AND ($4::uuid IS NULL OR v.workbench_id=$4)))`,
+      [identity.item_id, version, p.id, workbenchId ?? null],
+    );
+    if (!visible.rowCount) throw notFound();
+  }
+
+  private async versions(db: Db, p: Principal, identity: Identity, workbenchId?: string) {
+    const table = identity.kind === "skill" ? "skills" : identity.kind === "prompt" ? "prompts" : identity.kind === "tool" ? "tool_definitions" : null;
+    if (!table) return [];
+    const column = identity.kind === "skill" ? "skill_id" : identity.kind === "prompt" ? "prompt_id" : "tool_id";
+    const rows = (await db.query<{ version: string }>(`SELECT version FROM ${table} WHERE ${column}=$1 ORDER BY created_at,version`, [identity.item_id])).rows;
+    const out = [];
+    for (const row of rows) {
+      try { await this.checkVersionVisibility(db, p, identity, row.version, workbenchId); }
+      catch (e) { if (e instanceof ApiProblem && e.status === 404) continue; throw e; }
+      out.push(await this.readVersion(db, identity, row.version));
+    }
+    return out;
+  }
+
+  async list(p: Principal, workbenchId: string) {
+    await authorize(this.pool, p.id, workbenchId, "workbench.read");
+    const identities = (await this.pool.query<Identity>(
+      "SELECT * FROM library_items WHERE owner_workbench_id IS NULL OR owner_workbench_id=$1 ORDER BY kind,item_id", [workbenchId],
+    )).rows;
+    const items = [];
+    for (const identity of identities) items.push(...await this.versions(this.pool, p, identity, workbenchId));
+    return { items };
+  }
+
+  async listVersions(p: Principal, itemId: string) {
+    const identity = await this.identity(this.pool, p, itemId);
+    return { items: await this.versions(this.pool, p, identity) };
+  }
+
+  private validate(input: ItemInput) {
+    const text = (value: unknown, field: string, blank = false): string => {
+      if (typeof value !== "string" || (!blank && !value.trim()) || value.includes("\0") || Buffer.from(value).toString("utf8") !== value) throw validationFailed(`${field} must be valid UTF-8 text without NUL`);
+      return value;
+    };
+    text(input.name, "name"); text(input.description, "description");
+    if (!/^\d+\.\d+\.\d+$/.test(input.version)) throw validationFailed("version must be semver");
+    if (input.kind === "skill") {
+      text(input.body_md, "body_md");
+      for (const [path, value] of Object.entries(input.text_resources ?? {})) {
+        if (!path || path.startsWith("/") || path.split("/").includes("..")) throw validationFailed("text_resources must use safe relative paths");
+        text(path, "resource path"); text(value, `text_resources.${path}`, true);
+      }
+    } else {
+      text(input.body, "body");
+      const bytes = Buffer.byteLength(input.body!, "utf8");
+      if (bytes > this.caps.promptMaxBytes) throw new ApiProblem(422, "config_invalid", "Prompt exceeds the Library cap", { used_bytes: bytes, max_bytes: this.caps.promptMaxBytes });
+      const vars = input.variables ?? [];
+      if (new Set(vars).size !== vars.length) throw validationFailed("variables must be unique");
+      if (input.prompt_kind === "system" && vars.length) throw validationFailed("Only message prompts have variables");
+      if (input.prompt_kind === "message") {
+        const referenced = [...input.body!.matchAll(/\{\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*\}\}/g)].map((m) => m[1]!);
+        if (referenced.some((v) => !vars.includes(v)) || vars.some((v) => !referenced.includes(v))) throw validationFailed("variables must match the message template placeholders");
+      }
+    }
+  }
+
+  private async quota(db: Db, workbenchId: string) {
+    // All authors of local identities serialize on the workbench, including simultaneous forks.
+    await db.query("SELECT id FROM workbenches WHERE id=$1 FOR UPDATE", [workbenchId]);
+    const { rows } = await db.query<{ count: string }>("SELECT count(*) FROM library_items WHERE owner_workbench_id=$1", [workbenchId]);
+    const count = Number(rows[0]!.count);
+    if (count >= this.caps.itemsMax) throw new ApiProblem(422, "config_invalid", "Workbench Library item quota reached", { used_items: count, max_items: this.caps.itemsMax });
+  }
+
+  private async insertVersion(db: Db, p: Principal, identity: Identity, input: ItemInput) {
+    this.validate(input);
+    if (input.kind !== identity.kind) throw validationFailed("A Library Item's kind cannot change");
+    try {
+      if (input.kind === "skill") {
+        const skill = { skillId: identity.item_id, version: input.version, body: input.body_md!, resources: input.text_resources ?? {} };
+        const bytes = renderedBytes(renderSkill(skill));
+        if (bytes > SKILL_MAX_RENDERED_BYTES) throw new ApiProblem(422, "config_invalid", "Skill exceeds the D-07 cap", { used_bytes: bytes, max_bytes: SKILL_MAX_RENDERED_BYTES });
+        await db.query(
+          `INSERT INTO skills(skill_id,version,owner_workbench_id,name,description,body_md,text_resources,allowed_tools,content_sha256,rendered_bytes,status,created_by)
+           VALUES($1,$2,$3,$4,$5,$6,$7::jsonb,$8,$9,$10,'approved',$11)`,
+          [identity.item_id,input.version,identity.owner_workbench_id,input.name,input.description,input.body_md,JSON.stringify(input.text_resources ?? {}),input.allowed_tools ?? [],skillContentSha256(skill),bytes,p.id],
+        );
+      } else {
+        const prompt = { promptId: identity.item_id, version: input.version, kind: input.prompt_kind!, body: input.body!, variables: input.variables ?? [] };
+        await db.query(
+          `INSERT INTO prompts(prompt_id,version,owner_workbench_id,name,description,kind,body,variables,content_sha256,status,created_by)
+           VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,'approved',$10)`,
+          [identity.item_id,input.version,identity.owner_workbench_id,input.name,input.description,prompt.kind,prompt.body,prompt.variables,promptContentSha256(prompt),p.id],
+        );
+      }
+    } catch (e) {
+      if ((e as { code?: string }).code === "23505") throw new ApiProblem(409, "conflict", "This Library Item version already exists; create a new version");
+      throw e;
+    }
+    return this.readVersion(db, identity, input.version);
+  }
+
+  async create(p: Principal, workbenchId: string | null, input: ItemInput) {
+    this.validate(input);
+    if (workbenchId) await authorize(this.pool, p.id, workbenchId, "library.write");
+    else if (!p.is_platform_admin) throw forbidden("Platform Admin only");
+    return inTransaction(this.pool, async (tx) => {
+      if (workbenchId) { await authorize(tx, p.id, workbenchId, "library.write"); await this.quota(tx, workbenchId); }
+      const identity: Identity = { item_id: workbenchId ? `${input.kind === "skill" ? "ws" : "wp"}_${uuidv7().replace(/-/g, "")}` : `${input.kind}-${uuidv7()}`, kind: input.kind, owner_workbench_id: workbenchId, forked_from: null };
+      await tx.query("INSERT INTO library_items(item_id,kind,owner_workbench_id,created_by) VALUES($1,$2,$3,$4)", [identity.item_id,identity.kind,workbenchId,p.id]);
+      return this.insertVersion(tx, p, identity, input);
+    });
+  }
+
+  async createVersion(p: Principal, itemId: string, input: ItemInput) {
+    return inTransaction(this.pool, async (tx) => {
+      const identity = await this.identity(tx, p, itemId, true);
+      return this.insertVersion(tx, p, identity, input);
+    });
+  }
+
+  async fork(p: Principal, workbenchId: string, itemId: string, version: string) {
+    await authorize(this.pool, p.id, workbenchId, "library.write");
+    return inTransaction(this.pool, async (tx) => {
+      await authorize(tx, p.id, workbenchId, "library.write");
+      const source = await this.identity(tx, p, itemId);
+      // An item owned by a different workbench never enters the target scope, even for a member of both.
+      if (source.owner_workbench_id && source.owner_workbench_id !== workbenchId) throw notFound();
+      await this.checkVersionVisibility(tx, p, source, version, workbenchId);
+      const content = await this.readVersion(tx, source, version);
+      if (source.kind !== "skill" && source.kind !== "prompt") throw validationFailed("Only skills and prompts can be forked here");
+      if (content.status !== "approved") throw validationFailed("Cannot fork a withdrawn version");
+      await this.quota(tx, workbenchId);
+      const identity: Identity = { item_id: `${source.kind === "skill" ? "ws" : "wp"}_${uuidv7().replace(/-/g, "")}`, kind: source.kind, owner_workbench_id: workbenchId, forked_from: { item_id: itemId, version } };
+      await tx.query("INSERT INTO library_items(item_id,kind,owner_workbench_id,forked_from,created_by) VALUES($1,$2,$3,$4::jsonb,$5)", [identity.item_id,identity.kind,workbenchId,JSON.stringify(identity.forked_from),p.id]);
+      return this.insertVersion(tx, p, identity, { ...content, kind: source.kind, version: "1.0.0" } as ItemInput);
+    });
+  }
+
+  async withdraw(p: Principal, itemId: string, version: string) {
+    return inTransaction(this.pool, async (tx) => {
+      const identity = await this.identity(tx, p, itemId, true);
+      if (identity.kind !== "skill" && identity.kind !== "prompt") throw validationFailed("Only skills and prompts can be withdrawn here");
+      await this.readVersion(tx, identity, version);
+      const table = identity.kind === "skill" ? "skills" : "prompts";
+      const column = identity.kind === "skill" ? "skill_id" : "prompt_id";
+      await tx.query(`UPDATE ${table} SET status='withdrawn' WHERE ${column}=$1 AND version=$2`, [itemId,version]);
+      return this.readVersion(tx, identity, version);
+    });
+  }
+}

@@ -2,7 +2,9 @@ import type { AgentRun, Session, TranscriptEntry } from "@arp/shared-types";
 import type { Queue } from "bullmq";
 import type pg from "pg";
 import type { Redis } from "ioredis";
-import { modelProblems, type ModelPolicy } from "../catalog/model-policy.ts";
+import { loadRunConfiguration, RunConfigError } from "../agent-config/agent-config.ts";
+import { loadLibraryCaps, type LibraryCaps } from "../library/caps.ts";
+import { type ModelPolicy } from "../catalog/model-policy.ts";
 import { enqueueAgentRun, type AgentRunJob } from "../agent/redis.ts";
 import { safeText } from "../db/jsonb.ts";
 import { inTransaction } from "../db/pool.ts";
@@ -110,6 +112,7 @@ export class Chat {
     private readonly queue: Queue<AgentRunJob>,
     private readonly redis?: Redis,
     private readonly modelPolicy?: ModelPolicy,
+    private readonly libraryCaps: LibraryCaps = loadLibraryCaps(),
   ) {}
 
   /**
@@ -129,11 +132,19 @@ export class Chat {
     if (!r?.version_id || !r.pi_model) {
       throw new ApiProblem(422, "config_invalid", "This workbench has no agent configuration yet; an owner must save one", { problems: ["no agent configuration"] });
     }
-    const problems = r.status === "revoked" ? ["the configured model has been revoked"] : this.modelPolicy ? modelProblems(r.pi_model, this.modelPolicy) : [];
-    if (problems.length) throw new ApiProblem(422, "config_invalid", "The workbench's agent configuration can't be used; an owner must save a valid one", { problems });
-    const contextWindow = Number(r.pi_model.contextWindow);
-    const maxOutputTokens = Math.min(Number(r.pi_model.maxTokens), r.max_output_tokens ? Number(r.max_output_tokens) : Infinity);
-    return { versionId: r.version_id, contextWindow, maxOutputTokens };
+    try {
+      // Revalidate the exact snapshot before creating a run, including scope, withdrawal and first-turn context.
+      const config = await loadRunConfiguration(tx, this.modelPolicy ?? { development: true, allowedOrigins: null }, r.version_id, this.libraryCaps);
+      return {
+        versionId: r.version_id,
+        contextWindow: Number(config.entry.pi_model.contextWindow),
+        maxOutputTokens: config.usage.outputReserveTokens,
+        fixedInputTokens: config.usage.fixedInputTokens,
+      };
+    } catch (e) {
+      if (!(e instanceof RunConfigError)) throw e;
+      throw new ApiProblem(422, "config_invalid", "The workbench's agent configuration can't be used; an owner must save a valid one", { problems: [e.message] });
+    }
   }
 
   // ---------------------------------------------------------------- sessions
@@ -239,17 +250,24 @@ export class Chat {
         });
       }
       // Failed, cancelled and errored runs can record 0; only real measurements count.
-      const { rows: usageRows } = await tx.query<{ usage: Record<string, unknown> }>(
-        `SELECT usage FROM agent_runs WHERE session_id = $1 AND status IN ('succeeded', 'failed', 'cancelled')
+      const { rows: usageRows } = await tx.query<{ usage: Record<string, unknown>; agent_config_version_id: string }>(
+        `SELECT usage, agent_config_version_id FROM agent_runs WHERE session_id = $1 AND status IN ('succeeded', 'failed', 'cancelled')
            AND (usage->>'last_input_tokens')::bigint > 0
          ORDER BY ended_at DESC LIMIT 1`,
         [sessionId],
       );
       const lastInputTokens = Number(usageRows[0]?.usage.last_input_tokens ?? 0);
+      // Old measurements include the old fixed prompt. Keep that conservative history estimate when switching
+      // snapshots, and add the new fixed input instead of pretending the previous model's measurement still fits.
+      const measured = usageRows[0];
+      const inputTokens = measured && measured.agent_config_version_id !== config.versionId
+        ? lastInputTokens + config.fixedInputTokens
+        : Math.max(lastInputTokens, config.fixedInputTokens);
       const estimatedTokens = Math.ceil(Buffer.byteLength(text, "utf8") / 3);
-      if (lastInputTokens + estimatedTokens + config.maxOutputTokens > config.contextWindow) {
+      if (inputTokens + estimatedTokens + config.maxOutputTokens > config.contextWindow) {
         throw new ApiProblem(409, "context_exceeded", "This message would exceed the model context window; start a new chat", {
           last_input_tokens: lastInputTokens,
+          fixed_input_tokens: config.fixedInputTokens,
           estimated_message_tokens: estimatedTokens,
           max_output_tokens: config.maxOutputTokens,
           context_window: config.contextWindow,

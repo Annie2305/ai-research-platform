@@ -101,6 +101,7 @@ describe("migrations (AR-9.1)", () => {
         { version: "0001", name: "0001_identity_and_workbenches.sql" },
         { version: "0002", name: "0002_sessions_transcripts_runs.sql" },
         { version: "0003", name: "0003_catalog_and_agent_config.sql" },
+        { version: "0004", name: "0004_library.sql" },
       ]);
     } finally {
       await pool.end();

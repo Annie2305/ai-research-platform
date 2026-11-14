@@ -213,6 +213,122 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/workbenches/{workbenchId}/library/items": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                workbenchId: components["parameters"]["WorkbenchId"];
+            };
+            cookie?: never;
+        };
+        /** @description Members may list all visible versions, including withdrawn versions. Includes platform items and this workbench's items; listed platform skills retain their visibility restrictions. */
+        get: operations["listLibraryItems"];
+        put?: never;
+        /** @description Owner or editor only. Creates a new skill or prompt identity and its first immutable version. Workbench identity quota counts forks and withdrawn identities, but not revisions or platform references (D-09). */
+        post: operations["createWorkbenchLibraryItem"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/library/items": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** @description Platform Admin only. Creates a platform-scope skill or prompt identity and its first immutable version. Legacy catalogue reads and skill archive registration remain available. */
+        post: operations["registerLibraryItem"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/library/items/{itemId}/versions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                itemId: components["schemas"]["LibraryItemId"];
+            };
+            cookie?: never;
+        };
+        /** @description Lists exact versions of an item the caller can see, including withdrawn versions. Inaccessible and unknown identities both return not_found. */
+        get: operations["listLibraryItemVersions"];
+        put?: never;
+        /** @description Creates an immutable version of an existing skill or prompt. kind must match the identity. Requires platform-admin status for platform items, or owner/editor membership for workbench items. A revision consumes no additional identity quota. */
+        post: operations["createLibraryItemVersion"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/library/items/{itemId}/versions/{version}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                itemId: components["schemas"]["LibraryItemId"];
+                version: components["schemas"]["LibraryVersion"];
+            };
+            cookie?: never;
+        };
+        get: operations["getLibraryItemVersion"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/workbenches/{workbenchId}/library/items/{itemId}/fork": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                workbenchId: components["parameters"]["WorkbenchId"];
+                itemId: components["schemas"]["LibraryItemId"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** @description Owner/editor copies an authorised skill or prompt version into a new workbench identity at version 1.0.0, recording forked_from. Builtin tools cannot be forked. No source version is changed. */
+        post: operations["forkLibraryItem"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/library/items/{itemId}/versions/{version}/withdraw": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                itemId: components["schemas"]["LibraryItemId"];
+                version: components["schemas"]["LibraryVersion"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** @description Bodyless request for a skill or prompt version (tool versions are read-only here; bundle authoring arrives separately). Changes only status to withdrawn; content and historical references remain immutable. Requires platform-admin status for platform items, or owner/editor membership for workbench items. New runs referencing the withdrawn version fail with config_invalid. */
+        post: operations["withdrawLibraryItemVersion"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/workbenches/{workbenchId}/agent-config": {
         parameters: {
             query?: never;
@@ -223,7 +339,7 @@ export interface paths {
             cookie?: never;
         };
         get: operations["getCurrentAgentConfig"];
-        /** @description Owner only. Creates a new immutable version. `If-Match` must equal the current version's ETag, the quoted version number (`"0"` before the first save). */
+        /** @description Owner only. Creates a new immutable schema-2 version. D-09 caps and fixed-input/output headroom are checked against the selected model; caps are platform settings rather than fixed request-array limits. `If-Match` must equal the current version's ETag, the quoted version number (`"0"` before the first save). */
         put: operations["saveAgentConfig"];
         post?: never;
         delete?: never;
@@ -1076,6 +1192,125 @@ export interface components {
             /** @enum {string} */
             status?: "approved" | "withdrawn";
         };
+        /** @description Opaque stable identity. Existing platform slugs are preserved; new workbench identities are server-generated and scope is never inferred from the ID alone. */
+        LibraryItemId: string;
+        /** @description Immutable semantic version; forks start at 1.0.0. */
+        LibraryVersion: string;
+        LibraryItemInput: components["schemas"]["LibrarySkillInput"] | components["schemas"]["LibraryPromptInput"];
+        LibrarySkillInput: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            kind: "LibrarySkillInput";
+            version: components["schemas"]["LibraryVersion"];
+            name: string;
+            description: string;
+            /** @description Rendered body plus text resources and wrappers must fit the D-07 32 KiB per-skill cap. */
+            body_md: string;
+            /** @description Text-only supporting resources by relative path. */
+            text_resources?: {
+                [key: string]: string;
+            };
+            allowed_tools?: string[];
+        };
+        LibraryPromptInput: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            kind: "LibraryPromptInput";
+            version: components["schemas"]["LibraryVersion"];
+            name: string;
+            description: string;
+            /** @enum {string} */
+            prompt_kind: "system" | "message";
+            /** @description UTF-8 byte length is checked against the configurable D-09 prompt cap (default 8 KiB); never truncated. */
+            body: string;
+            /** @description Named message-template variables must exactly match body placeholders. System prompts have no variables. */
+            variables?: string[];
+        };
+        LibraryForkReference: {
+            item_id: components["schemas"]["LibraryItemId"];
+            version: components["schemas"]["LibraryVersion"];
+        };
+        LibraryItemCommon: {
+            item_id: components["schemas"]["LibraryItemId"];
+            /** @enum {string} */
+            kind: "skill" | "prompt" | "tool";
+            /** @enum {string} */
+            scope: "platform" | "workbench";
+            /** Format: uuid */
+            owner_workbench_id: string | null;
+            version: components["schemas"]["LibraryVersion"];
+            name: string;
+            description: string;
+            /** @enum {string} */
+            status: "approved" | "withdrawn";
+            forked_from: components["schemas"]["LibraryForkReference"] | null;
+            /** Format: uuid */
+            created_by?: string | null;
+            /** Format: date-time */
+            created_at?: string;
+        };
+        LibrarySkillVersion: components["schemas"]["LibraryItemCommon"] & {
+            /** @constant */
+            kind?: "skill";
+            skill_id: string;
+            body_md: string;
+            text_resources: {
+                [key: string]: string;
+            };
+            allowed_tools: string[];
+            content_sha256: string;
+            rendered_bytes: number;
+        } & {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            kind: "LibrarySkillVersion";
+        };
+        LibraryPromptVersion: components["schemas"]["LibraryItemCommon"] & {
+            /** @constant */
+            kind?: "prompt";
+            prompt_id: string;
+            /** @enum {string} */
+            prompt_kind: "system" | "message";
+            body: string;
+            variables: string[];
+            content_sha256: string;
+        } & {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            kind: "LibraryPromptVersion";
+        };
+        LibraryToolVersion: components["schemas"]["LibraryItemCommon"] & {
+            /** @constant */
+            kind?: "tool";
+            tool_id: string;
+            /** @enum {string} */
+            tool_kind?: "builtin" | "preset" | "script";
+            input_schema: {
+                [key: string]: unknown;
+            };
+            output_schema: {
+                [key: string]: unknown;
+            };
+            required_permission: string;
+        } & {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            kind: "LibraryToolVersion";
+        };
+        LibraryItemVersion: components["schemas"]["LibrarySkillVersion"] | components["schemas"]["LibraryPromptVersion"] | components["schemas"]["LibraryToolVersion"];
+        LibraryItemPage: {
+            items: components["schemas"]["LibraryItemVersion"][];
+        };
         AgentConfigSnapshotInput: {
             model: {
                 catalog_entry_id: components["schemas"]["Uuid"];
@@ -1084,6 +1319,7 @@ export interface components {
                 /** @enum {string} */
                 thinking_level?: "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
                 max_output_tokens?: number;
+                /** @description Counts toward the configurable complete rendered-system byte cap (default 96 KiB). */
                 workbench_prompt?: string;
             };
             tools: {
@@ -1092,6 +1328,11 @@ export interface components {
             }[];
             skills: {
                 skill_id: string;
+                version: string;
+            }[];
+            /** @description Optional for schema-1 clients; saved snapshots use schema 2. Only enabled system prompts are rendered into system text. */
+            prompts?: {
+                prompt_id: string;
                 version: string;
             }[];
             limits?: {
@@ -1104,7 +1345,7 @@ export interface components {
             id?: components["schemas"]["Uuid"];
             workbench_id?: components["schemas"]["Uuid"];
             version?: number;
-            /** @description Normative shape: data-model.md §3 (schema agent-config-snapshot/1) */
+            /** @description Normative shape: docs/architecture/data-model.md §3. New snapshots use agent-config-snapshot/2 with prompts and bundles; historical schema 1 snapshots remain readable. */
             snapshot?: {
                 [key: string]: unknown;
             };
@@ -1863,6 +2104,235 @@ export interface operations {
             422: components["responses"]["Error"];
         };
     };
+    listLibraryItems: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                workbenchId: components["parameters"]["WorkbenchId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Visible Library versions */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LibraryItemPage"];
+                };
+            };
+            404: components["responses"]["Error"];
+        };
+    };
+    createWorkbenchLibraryItem: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                workbenchId: components["parameters"]["WorkbenchId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["LibraryItemInput"];
+            };
+        };
+        responses: {
+            /** @description Created */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LibraryItemVersion"];
+                };
+            };
+            403: components["responses"]["Error"];
+            404: components["responses"]["Error"];
+            /** @description validation_failed or config_invalid (D-07/D-09 cap) */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+        };
+    };
+    registerLibraryItem: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["LibraryItemInput"];
+            };
+        };
+        responses: {
+            /** @description Registered */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LibraryItemVersion"];
+                };
+            };
+            403: components["responses"]["Error"];
+            422: components["responses"]["Error"];
+        };
+    };
+    listLibraryItemVersions: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                itemId: components["schemas"]["LibraryItemId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Versions */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LibraryItemPage"];
+                };
+            };
+            404: components["responses"]["Error"];
+        };
+    };
+    createLibraryItemVersion: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                itemId: components["schemas"]["LibraryItemId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["LibraryItemInput"];
+            };
+        };
+        responses: {
+            /** @description New version */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LibraryItemVersion"];
+                };
+            };
+            403: components["responses"]["Error"];
+            404: components["responses"]["Error"];
+            /** @description conflict (immutable version already exists) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            422: components["responses"]["Error"];
+        };
+    };
+    getLibraryItemVersion: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                itemId: components["schemas"]["LibraryItemId"];
+                version: components["schemas"]["LibraryVersion"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Exact immutable version */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LibraryItemVersion"];
+                };
+            };
+            404: components["responses"]["Error"];
+        };
+    };
+    forkLibraryItem: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                workbenchId: components["parameters"]["WorkbenchId"];
+                itemId: components["schemas"]["LibraryItemId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    version: components["schemas"]["LibraryVersion"];
+                };
+            };
+        };
+        responses: {
+            /** @description Fork */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LibraryItemVersion"];
+                };
+            };
+            403: components["responses"]["Error"];
+            404: components["responses"]["Error"];
+            422: components["responses"]["Error"];
+        };
+    };
+    withdrawLibraryItemVersion: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                itemId: components["schemas"]["LibraryItemId"];
+                version: components["schemas"]["LibraryVersion"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Withdrawn version */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LibraryItemVersion"];
+                };
+            };
+            403: components["responses"]["Error"];
+            404: components["responses"]["Error"];
+            422: components["responses"]["Error"];
+        };
+    };
     getCurrentAgentConfig: {
         parameters: {
             query?: never;
@@ -1922,7 +2392,7 @@ export interface operations {
                     "application/json": components["schemas"]["Error"];
                 };
             };
-            /** @description `config_invalid` (unapproved model, unknown tool version, a skill whose tools aren't enabled, or skill size cap exceeded) */
+            /** @description `config_invalid` (unapproved/invisible/withdrawn references, missing required tools, duplicate tool names, D-07/D-09 cap or model-context headroom exceeded) */
             422: {
                 headers: {
                     [name: string]: unknown;

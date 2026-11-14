@@ -1,8 +1,7 @@
 /**
  * System prompt assembly (AR-5.4, ADR-021, pi-integration §7).
  *
- * Order: platform base prompt, then enabled skills in a `<skills>` block, then the workbench prompt. (`system`
- * prompts from the Library go between skills and the workbench prompt; they arrive with ADR-023, ticket 30.)
+ * Order: platform base prompt, enabled skills, enabled Library system prompts, then workbench instructions.
  * Rendering is byte-deterministic for a given snapshot, so an unchanged configuration keeps provider prompt caches.
  */
 import { createHash } from "node:crypto";
@@ -38,16 +37,39 @@ export function skillContentSha256(skill: RenderableSkill): string {
   return createHash("sha256").update(renderSkill(skill), "utf8").digest("hex");
 }
 
+export const PLATFORM_BASE_PROMPT =
+  "You are the AI Research Platform agent working inside one research workbench. Use only the tools you are given, " +
+  "say when a tool fails or a result is uncertain, and never invent data, files or results.";
+
+export interface RenderablePrompt {
+  promptId: string;
+  version: string;
+  kind: "system" | "message";
+  body: string;
+  variables: string[];
+}
+
+/** Hash all immutable prompt content, including its ordered variable declaration. */
+export function promptContentSha256(prompt: RenderablePrompt): string {
+  return createHash("sha256").update(JSON.stringify([prompt.promptId, prompt.version, prompt.kind, prompt.body, prompt.variables]), "utf8").digest("hex");
+}
+
 export interface SystemPromptParts {
   basePrompt: string;
   /** In snapshot order. */
   skills: RenderableSkill[];
+  prompts?: RenderablePrompt[];
   workbenchPrompt?: string;
 }
 
 export function renderSystemPrompt(parts: SystemPromptParts): string {
   const sections = [parts.basePrompt.trim()];
   if (parts.skills.length > 0) sections.push(["<skills>", ...parts.skills.map(renderSkill), "</skills>"].join("\n"));
+  const systemPrompts = (parts.prompts ?? []).filter((prompt) => prompt.kind === "system");
+  if (systemPrompts.length > 0) {
+    sections.push(["<prompts>", ...systemPrompts.map((prompt) =>
+      `<prompt name="${escapeAttr(prompt.promptId)}" version="${escapeAttr(prompt.version)}">\n${prompt.body.trim()}\n</prompt>`), "</prompts>"].join("\n"));
+  }
   const workbench = parts.workbenchPrompt?.trim();
   if (workbench) sections.push(`<workbench_instructions>\n${workbench}\n</workbench_instructions>`);
   return sections.join("\n\n");

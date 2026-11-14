@@ -1,3 +1,4 @@
+import type { LibraryCaps } from "../src/library/caps.ts";
 import { DEVELOPMENT_MODEL_POLICY } from "../src/agent-worker/worker.ts";
 import type { AddressInfo } from "node:net";
 import type { FastifyInstance } from "fastify";
@@ -23,12 +24,12 @@ export interface TestServer {
 }
 
 /** The real app on a real port against the run's PostgreSQL database and Redis. No default dev user. */
-export async function startServer(): Promise<TestServer> {
+export async function startServer(options: { libraryCaps?: LibraryCaps } = {}): Promise<TestServer> {
   const pool = createPool(inject("databaseUrl"));
   const redis = createRedis(inject("redisUrl"), "test-api");
   const queueConnection = createRedis(inject("redisUrl"), "test-api-queue");
   const agentQueue = createAgentRunQueue(queueConnection);
-  const app = buildApp({ pool, redis, agentQueue, authenticate: createDevAuthenticator(pool, undefined), modelPolicy: DEVELOPMENT_MODEL_POLICY });
+  const app = buildApp({ pool, redis, agentQueue, authenticate: createDevAuthenticator(pool, undefined), modelPolicy: DEVELOPMENT_MODEL_POLICY, ...options });
   await app.listen({ host: "127.0.0.1", port: 0 });
   const base = `http://127.0.0.1:${(app.server.address() as AddressInfo).port}`;
   return {

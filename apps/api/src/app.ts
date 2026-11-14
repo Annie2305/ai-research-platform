@@ -6,6 +6,9 @@ import type pg from "pg";
 import type { User } from "@arp/shared-types";
 import type { AgentRunJob } from "./agent/redis.ts";
 import { AgentConfigs, etagOf, type SnapshotInput } from "./agent-config/agent-config.ts";
+import { Library } from "./library/library.ts";
+import { registerLibraryRoutes } from "./library/routes.ts";
+import { loadLibraryCaps, type LibraryCaps } from "./library/caps.ts";
 import { Catalog } from "./catalog/catalog.ts";
 import type { ModelPolicy } from "./catalog/model-policy.ts";
 import { Chat } from "./chat/chat.ts";
@@ -30,6 +33,7 @@ export interface AppDeps {
   /** Which model endpoints this deployment may use (`loadModelPolicy`). */
   modelPolicy: ModelPolicy;
   logger?: FastifyServerOptions["logger"];
+  libraryCaps?: LibraryCaps;
 }
 
 /** An inbound `X-Request-Id` is kept when it's safe to log and echo; otherwise the API assigns one. */
@@ -39,7 +43,7 @@ const INBOUND_REQUEST_ID = /^[A-Za-z0-9._:-]{1,128}$/;
  * The app API listener (component-architecture §1). Conventions from the contract header:
  * every response carries `X-Request-Id`, errors use the `Error` envelope, and every `/api/v1` route is authenticated.
  */
-export function buildApp({ pool, redis, agentQueue, authenticate, modelPolicy, logger = false }: AppDeps): FastifyInstance {
+export function buildApp({ pool, redis, agentQueue, authenticate, modelPolicy, logger = false, libraryCaps = loadLibraryCaps() }: AppDeps): FastifyInstance {
   const app = Fastify({
     logger,
     requestIdHeader: false,
@@ -100,9 +104,10 @@ export function buildApp({ pool, redis, agentQueue, authenticate, modelPolicy, l
         req.principal = await authenticate(req.headers);
       });
       registerRoutes(v1, new Workbenches(pool));
-      registerChatRoutes(v1, new Chat(pool, agentQueue, redis, modelPolicy), redis);
+      registerChatRoutes(v1, new Chat(pool, agentQueue, redis, modelPolicy, libraryCaps), redis);
       registerCatalogRoutes(v1, new Catalog(pool, modelPolicy));
-      registerAgentConfigRoutes(v1, new AgentConfigs(pool, modelPolicy));
+      registerAgentConfigRoutes(v1, new AgentConfigs(pool, modelPolicy, libraryCaps));
+      registerLibraryRoutes(v1, new Library(pool, libraryCaps));
     },
     { prefix: "/api/v1" },
   );
@@ -348,11 +353,12 @@ function registerAgentConfigRoutes(v1: FastifyInstance, configs: AgentConfigs) {
               properties: {
                 thinking_level: { type: "string", enum: ["off", "minimal", "low", "medium", "high", "xhigh", "max"] },
                 max_output_tokens: { type: "integer", minimum: 1 },
-                workbench_prompt: { type: "string", maxLength: 16384 },
+                workbench_prompt: { type: "string" },
               },
             },
-            tools: { type: "array", maxItems: 32, items: ref },
-            skills: { type: "array", maxItems: 64, items: skillRef },
+            tools: { type: "array", items: ref },
+            skills: { type: "array", items: skillRef },
+            prompts: { type: "array", items: { type: "object", required: ["prompt_id", "version"], additionalProperties: false, properties: { prompt_id: { type: "string" }, version: { type: "string" } } } },
             limits: {
               type: "object",
               additionalProperties: false,

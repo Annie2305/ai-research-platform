@@ -237,7 +237,7 @@ describe("agent configuration snapshots (ADR-014, PR-2.3, PR-2.4)", () => {
     const v1 = await save(owner, workbenchId, '"0"', { model: { catalog_entry_id: entry.id }, tools: [{ tool_id: "mock_lookup", version: "1.0.0" }] });
     expect(v1.status, JSON.stringify(v1.json)).toBe(201);
     expect(v1.headers.get("etag")).toBe('"1"');
-    expect(v1.json.snapshot).toMatchObject({ schema: "agent-config-snapshot/1", model: { catalog_entry_id: entry.id, provider_id: "company-gateway", revision: 1 } });
+    expect(v1.json.snapshot).toMatchObject({ schema: "agent-config-snapshot/2", prompts: [], bundles: [], model: { catalog_entry_id: entry.id, provider_id: "company-gateway", revision: 1 } });
     expect(v1.json.snapshot_sha256).toMatch(/^[0-9a-f]{64}$/);
 
     const stale = await save(owner, workbenchId, '"0"', { model: { catalog_entry_id: entry.id } });

@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: AI Research Platform API
-  version: 0.4.2
+  version: 0.4.3
   summary: Public REST and SSE API of the AI Research Platform (v1 routes).
   description: |
     Phase 0 contract for spec v0.4. The frontend (Phase 1 mocks included) and all integration tests use only this API.
@@ -28,6 +28,7 @@ tags:
   - { name: members }
   - { name: grants }
   - { name: catalog }
+  - { name: library }
   - { name: agent-config }
   - { name: files }
   - { name: folders }
@@ -228,6 +229,102 @@ paths:
         "201": { description: Registered, content: { application/json: { schema: { $ref: "#/components/schemas/Skill" } } } }
         "422": { $ref: "#/components/responses/Error" }
 
+  # ---------------------------------------------------------------- Library (ADR-023, D-09)
+  /api/v1/workbenches/{workbenchId}/library/items:
+    parameters: [ { $ref: "#/components/parameters/WorkbenchId" } ]
+    get:
+      tags: [library]
+      operationId: listLibraryItems
+      description: Members may list all visible versions, including withdrawn versions. Includes platform items and this workbench's items; listed platform skills retain their visibility restrictions.
+      responses:
+        "200": { description: Visible Library versions, content: { application/json: { schema: { $ref: "#/components/schemas/LibraryItemPage" } } } }
+        "404": { $ref: "#/components/responses/Error" }
+    post:
+      tags: [library]
+      operationId: createWorkbenchLibraryItem
+      description: Owner or editor only. Creates a new skill or prompt identity and its first immutable version. Workbench identity quota counts forks and withdrawn identities, but not revisions or platform references (D-09).
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: "#/components/schemas/LibraryItemInput" } } }
+      responses:
+        "201": { description: Created, content: { application/json: { schema: { $ref: "#/components/schemas/LibraryItemVersion" } } } }
+        "403": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+        "422": { description: "validation_failed or config_invalid (D-07/D-09 cap)", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+  /api/v1/library/items:
+    post:
+      tags: [library]
+      operationId: registerLibraryItem
+      description: Platform Admin only. Creates a platform-scope skill or prompt identity and its first immutable version. Legacy catalogue reads and skill archive registration remain available.
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: "#/components/schemas/LibraryItemInput" } } }
+      responses:
+        "201": { description: Registered, content: { application/json: { schema: { $ref: "#/components/schemas/LibraryItemVersion" } } } }
+        "403": { $ref: "#/components/responses/Error" }
+        "422": { $ref: "#/components/responses/Error" }
+  /api/v1/library/items/{itemId}/versions:
+    parameters: [ { name: itemId, in: path, required: true, schema: { $ref: "#/components/schemas/LibraryItemId" } } ]
+    get:
+      tags: [library]
+      operationId: listLibraryItemVersions
+      description: Lists exact versions of an item the caller can see, including withdrawn versions. Inaccessible and unknown identities both return not_found.
+      responses:
+        "200": { description: Versions, content: { application/json: { schema: { $ref: "#/components/schemas/LibraryItemPage" } } } }
+        "404": { $ref: "#/components/responses/Error" }
+    post:
+      tags: [library]
+      operationId: createLibraryItemVersion
+      description: Creates an immutable version of an existing skill or prompt. kind must match the identity. Requires platform-admin status for platform items, or owner/editor membership for workbench items. A revision consumes no additional identity quota.
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: "#/components/schemas/LibraryItemInput" } } }
+      responses:
+        "201": { description: New version, content: { application/json: { schema: { $ref: "#/components/schemas/LibraryItemVersion" } } } }
+        "403": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+        "409": { description: "conflict (immutable version already exists)", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+        "422": { $ref: "#/components/responses/Error" }
+  /api/v1/library/items/{itemId}/versions/{version}:
+    parameters:
+      - { name: itemId, in: path, required: true, schema: { $ref: "#/components/schemas/LibraryItemId" } }
+      - { name: version, in: path, required: true, schema: { $ref: "#/components/schemas/LibraryVersion" } }
+    get:
+      tags: [library]
+      operationId: getLibraryItemVersion
+      responses:
+        "200": { description: Exact immutable version, content: { application/json: { schema: { $ref: "#/components/schemas/LibraryItemVersion" } } } }
+        "404": { $ref: "#/components/responses/Error" }
+  /api/v1/workbenches/{workbenchId}/library/items/{itemId}/fork:
+    parameters:
+      - { $ref: "#/components/parameters/WorkbenchId" }
+      - { name: itemId, in: path, required: true, schema: { $ref: "#/components/schemas/LibraryItemId" } }
+    post:
+      tags: [library]
+      operationId: forkLibraryItem
+      description: Owner/editor copies an authorised skill or prompt version into a new workbench identity at version 1.0.0, recording forked_from. Builtin tools cannot be forked. No source version is changed.
+      requestBody:
+        required: true
+        content: { application/json: { schema: { type: object, additionalProperties: false, required: [version], properties: { version: { $ref: "#/components/schemas/LibraryVersion" } } } } }
+      responses:
+        "201": { description: Fork, content: { application/json: { schema: { $ref: "#/components/schemas/LibraryItemVersion" } } } }
+        "403": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+        "422": { $ref: "#/components/responses/Error" }
+  /api/v1/library/items/{itemId}/versions/{version}/withdraw:
+    parameters:
+      - { name: itemId, in: path, required: true, schema: { $ref: "#/components/schemas/LibraryItemId" } }
+      - { name: version, in: path, required: true, schema: { $ref: "#/components/schemas/LibraryVersion" } }
+    post:
+      tags: [library]
+      operationId: withdrawLibraryItemVersion
+      description: Bodyless request for a skill or prompt version (tool versions are read-only here; bundle authoring arrives separately). Changes only status to withdrawn; content and historical references remain immutable. Requires platform-admin status for platform items, or owner/editor membership for workbench items. New runs referencing the withdrawn version fail with config_invalid.
+      responses:
+        "200": { description: Withdrawn version, content: { application/json: { schema: { $ref: "#/components/schemas/LibraryItemVersion" } } } }
+        "403": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+        "422": { $ref: "#/components/responses/Error" }
+
   # ---------------------------------------------------------------- agent config (ADR-014)
   /api/v1/workbenches/{workbenchId}/agent-config:
     parameters: [ { $ref: "#/components/parameters/WorkbenchId" } ]
@@ -240,7 +337,7 @@ paths:
     put:
       tags: [agent-config]
       operationId: saveAgentConfig
-      description: Owner only. Creates a new immutable version. `If-Match` must equal the current version's ETag, the quoted version number (`"0"` before the first save).
+      description: Owner only. Creates a new immutable schema-2 version. D-09 caps and fixed-input/output headroom are checked against the selected model; caps are platform settings rather than fixed request-array limits. `If-Match` must equal the current version's ETag, the quoted version number (`"0"` before the first save).
       parameters: [ { name: If-Match, in: header, required: true, schema: { type: string } } ]
       requestBody:
         required: true
@@ -248,7 +345,7 @@ paths:
       responses:
         "201": { description: New version, content: { application/json: { schema: { $ref: "#/components/schemas/AgentConfigVersion" } } } }
         "409": { description: "`version_conflict`", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
-        "422": { description: "`config_invalid` (unapproved model, unknown tool version, a skill whose tools aren't enabled, or skill size cap exceeded)", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+        "422": { description: "`config_invalid` (unapproved/invisible/withdrawn references, missing required tools, duplicate tool names, D-07/D-09 cap or model-context headroom exceeded)", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
   /api/v1/workbenches/{workbenchId}/agent-config/versions:
     parameters: [ { $ref: "#/components/parameters/WorkbenchId" } ]
     get:
@@ -841,6 +938,116 @@ components:
         content_sha256: { type: string }
         rendered_bytes: { type: integer }
         status: { type: string, enum: [approved, withdrawn] }
+    LibraryItemId:
+      type: string
+      minLength: 1
+      description: Opaque stable identity. Existing platform slugs are preserved; new workbench identities are server-generated and scope is never inferred from the ID alone.
+    LibraryVersion:
+      type: string
+      pattern: '^\d+\.\d+\.\d+$'
+      description: Immutable semantic version; forks start at 1.0.0.
+    LibraryItemInput:
+      oneOf:
+        - { $ref: "#/components/schemas/LibrarySkillInput" }
+        - { $ref: "#/components/schemas/LibraryPromptInput" }
+      discriminator: { propertyName: kind }
+    LibrarySkillInput:
+      type: object
+      additionalProperties: false
+      required: [kind, version, name, description, body_md]
+      properties:
+        kind: { type: string, const: skill }
+        version: { $ref: "#/components/schemas/LibraryVersion" }
+        name: { type: string, minLength: 1, maxLength: 120 }
+        description: { type: string, minLength: 1, maxLength: 2000 }
+        body_md: { type: string, minLength: 1, description: Rendered body plus text resources and wrappers must fit the D-07 32 KiB per-skill cap. }
+        text_resources: { type: object, additionalProperties: { type: string }, description: Text-only supporting resources by relative path. }
+        allowed_tools: { type: array, uniqueItems: true, items: { type: string, pattern: '^[a-z][a-z0-9_]{2,47}$' } }
+    LibraryPromptInput:
+      type: object
+      additionalProperties: false
+      required: [kind, version, name, description, prompt_kind, body]
+      properties:
+        kind: { type: string, const: prompt }
+        version: { $ref: "#/components/schemas/LibraryVersion" }
+        name: { type: string, minLength: 1, maxLength: 120 }
+        description: { type: string, minLength: 1, maxLength: 2000 }
+        prompt_kind: { type: string, enum: [system, message] }
+        body: { type: string, minLength: 1, description: UTF-8 byte length is checked against the configurable D-09 prompt cap (default 8 KiB); never truncated. }
+        variables: { type: array, uniqueItems: true, items: { type: string, pattern: '^[A-Za-z_][A-Za-z0-9_]{0,63}$' }, description: Named message-template variables must exactly match body placeholders. System prompts have no variables. }
+    LibraryForkReference:
+      type: object
+      required: [item_id, version]
+      properties:
+        item_id: { $ref: "#/components/schemas/LibraryItemId" }
+        version: { $ref: "#/components/schemas/LibraryVersion" }
+    LibraryItemCommon:
+      type: object
+      required: [item_id, kind, scope, owner_workbench_id, version, name, description, status, forked_from]
+      properties:
+        item_id: { $ref: "#/components/schemas/LibraryItemId" }
+        kind: { type: string, enum: [skill, prompt, tool] }
+        scope: { type: string, enum: [platform, workbench] }
+        owner_workbench_id: { type: [string, "null"], format: uuid }
+        version: { $ref: "#/components/schemas/LibraryVersion" }
+        name: { type: string }
+        description: { type: string }
+        status: { type: string, enum: [approved, withdrawn] }
+        forked_from:
+          anyOf:
+            - { $ref: "#/components/schemas/LibraryForkReference" }
+            - { type: "null" }
+        created_by: { type: [string, "null"], format: uuid }
+        created_at: { type: string, format: date-time }
+    LibrarySkillVersion:
+      allOf:
+        - { $ref: "#/components/schemas/LibraryItemCommon" }
+        - type: object
+          required: [skill_id, body_md, text_resources, allowed_tools, content_sha256, rendered_bytes]
+          properties:
+            kind: { type: string, const: skill }
+            skill_id: { type: string }
+            body_md: { type: string }
+            text_resources: { type: object, additionalProperties: { type: string } }
+            allowed_tools: { type: array, items: { type: string } }
+            content_sha256: { type: string }
+            rendered_bytes: { type: integer }
+    LibraryPromptVersion:
+      allOf:
+        - { $ref: "#/components/schemas/LibraryItemCommon" }
+        - type: object
+          required: [prompt_id, prompt_kind, body, variables, content_sha256]
+          properties:
+            kind: { type: string, const: prompt }
+            prompt_id: { type: string }
+            prompt_kind: { type: string, enum: [system, message] }
+            body: { type: string }
+            variables: { type: array, items: { type: string } }
+            content_sha256: { type: string }
+    LibraryToolVersion:
+      allOf:
+        - { $ref: "#/components/schemas/LibraryItemCommon" }
+        - type: object
+          description: Read-only builtin tool metadata in ticket 30; custom-tool authoring arrives in later tickets.
+          required: [tool_id, input_schema, output_schema, required_permission]
+          properties:
+            kind: { type: string, const: tool }
+            tool_id: { type: string }
+            tool_kind: { type: string, enum: [builtin, preset, script] }
+            input_schema: { type: object, additionalProperties: true }
+            output_schema: { type: object, additionalProperties: true }
+            required_permission: { type: string }
+    LibraryItemVersion:
+      oneOf:
+        - { $ref: "#/components/schemas/LibrarySkillVersion" }
+        - { $ref: "#/components/schemas/LibraryPromptVersion" }
+        - { $ref: "#/components/schemas/LibraryToolVersion" }
+      discriminator: { propertyName: kind }
+    LibraryItemPage:
+      type: object
+      required: [items]
+      properties:
+        items: { type: array, items: { $ref: "#/components/schemas/LibraryItemVersion" } }
     AgentConfigSnapshotInput:
       type: object
       additionalProperties: false
@@ -852,9 +1059,10 @@ components:
           properties:
             thinking_level: { type: string, enum: [off, minimal, low, medium, high, xhigh, max] }
             max_output_tokens: { type: integer, minimum: 1 }
-            workbench_prompt: { type: string, maxLength: 16384 }
+            workbench_prompt: { type: string, description: Counts toward the configurable complete rendered-system byte cap (default 96 KiB). }
         tools: { type: array, items: { type: object, required: [tool_id, version], properties: { tool_id: { type: string }, version: { type: string } } } }
         skills: { type: array, items: { type: object, required: [skill_id, version], properties: { skill_id: { type: string }, version: { type: string } } } }
+        prompts: { type: array, items: { type: object, required: [prompt_id, version], properties: { prompt_id: { type: string }, version: { type: string } } }, description: Optional for schema-1 clients; saved snapshots use schema 2. Only enabled system prompts are rendered into system text. }
         limits: { type: object, properties: { python: { type: object, properties: { job_timeout_s: { type: integer, minimum: 1 } } } } }
     AgentConfigVersion:
       type: object
@@ -862,7 +1070,7 @@ components:
         id: { $ref: "#/components/schemas/Uuid" }
         workbench_id: { $ref: "#/components/schemas/Uuid" }
         version: { type: integer }
-        snapshot: { type: object, additionalProperties: true, description: "Normative shape: data-model.md §3 (schema agent-config-snapshot/1)" }
+        snapshot: { type: object, additionalProperties: true, description: "Normative shape: docs/architecture/data-model.md §3. New snapshots use agent-config-snapshot/2 with prompts and bundles; historical schema 1 snapshots remain readable." }
         snapshot_sha256: { type: string }
         created_by: { $ref: "#/components/schemas/Uuid" }
         created_at: { type: string, format: date-time }

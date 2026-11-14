@@ -10,7 +10,7 @@ A multi-workbench agentic research platform built on the Pi agent runtime.
 
 ## Current phase
 
-**Phase 2: Backend and Pi agent.** Identity and workbenches run on the real API (`apps/api`, PostgreSQL). Everything else still runs on the stateful mock API. **Synthetic data only.**
+**Phase 2: Backend and Pi agent.** Identity, workbenches, chat, model configuration and the Library API run on the real API (`apps/api`, PostgreSQL/Redis). File workflows still use the stateful mock API. **Synthetic data only.**
 
 ## Development
 
@@ -82,6 +82,48 @@ without a snapshot can't start runs (`config_invalid`).
   `google-generative-ai` with `secret_ref: "env:MODEL_SECRET_GOOGLE"`. An opt-in test drives Gemma 4 through the whole path:
   `ARP_LIVE_GOOGLE=1 GOOGLE_API_KEY=… npm test -w @arp/api -- live-google`. Provider requests that fail before any
   output (Gemma 4 returns HTTP 500 on roughly 40% of first attempts) are retried up to 3 times; agent runs never are.
+
+### Library API (ticket 30)
+
+Library skills and prompts are immutable versions in platform scope (admin-authored) or one workbench's scope
+(owner/editor-authored). A viewer can read its workbench's Library but cannot author or withdraw content.
+
+- `GET/POST /api/v1/workbenches/{id}/library/items`: list platform plus local versions, or create a local skill/prompt.
+  A skill supplies `kind: "skill"`, `name`, `description`, `version`, `body_md`, optional `text_resources` and
+  `allowed_tools`. A prompt supplies `kind: "prompt"`, `prompt_kind: "system" | "message"`, `name`, `description`,
+  `version`, `body` and optional `variables` (named `{{variables}}` in message templates).
+- Platform Admins create platform items with `POST /api/v1/library/items`. Legacy catalogue skill uploads stay supported.
+- `GET/POST /api/v1/library/items/{itemId}/versions` reads history or creates a new immutable version;
+  `GET .../versions/{version}` reads that exact version, including withdrawn content for history.
+- `POST /api/v1/workbenches/{id}/library/items/{itemId}/fork` with `{ "version": "1.0.0" }` copies a visible version
+  into a new local identity at version 1.0.0 and records `forked_from`. Cross-workbench copying is refused.
+- `POST /api/v1/library/items/{itemId}/versions/{version}/withdraw` withdraws a skill/prompt version. New runs using
+  it fail with `config_invalid`; old snapshots and transcripts stay readable.
+
+An owner enables prompt versions by adding `prompts: [{ prompt_id, version }]` to a normal snapshot save. New saves
+use `agent-config-snapshot/2`; schema 1 remains readable. Rendering order is base → skills → Library system prompts
+→ workbench instructions. Message templates are returned by the API and never rendered into the system prompt.
+Existing Settings preserves prompt references; Library authoring and template insertion UI arrive in ticket 33.
+
+D-09 limits are deployment settings. Set the **same values for API and agent-worker**, then restart both:
+
+| Environment setting | Default |
+|---|---:|
+| `LIBRARY_PROMPT_MAX_BYTES` | 8192 |
+| `LIBRARY_SYSTEM_MAX_BYTES` | 98304 |
+| `LIBRARY_MAX_TOOLS` | 32 |
+| `LIBRARY_MAX_WORKBENCH_ITEMS` | 100 |
+
+All values must be positive safe integers. Total system bytes include base text, all skills/resources, enabled
+system prompts, workbench instructions and wrappers. Each rendered skill still has the D-07 32 KiB cap. Local
+item quota counts identities across Library kinds, including withdrawn items; new versions and platform references
+do not add identities. Raising limits needs no code change; lowering requires a compatibility plan for existing configurations.
+
+Snapshot save and run admission reserve at least half of the selected model context for conversation/tool results:
+fixed system/tool definitions plus output reserve must fit within the other half. Current models have no configured
+token counter, so fixed-input estimates conservatively use UTF-8 bytes as tokens; this may reject content that a
+provider could fit. This estimate is not an exact cross-provider guarantee. Expanded messages and later conversation
+remain subject to admission/runtime `context_exceeded`; content is never truncated or compacted automatically.
 
 ### Workspace layout
 
