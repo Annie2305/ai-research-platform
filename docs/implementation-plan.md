@@ -75,6 +75,43 @@ Known limits carried forward (by design in Phase 1): the explorer refreshes afte
 
 Exit: AC-02, AC-03, AC-18, the mock-tool parts of AC-16, and the skill, prompt and bundle parts of AC-19.
 
+| Item | Status (2026-11-14) | Evidence |
+|---|---|---|
+| 1. API skeleton: request IDs, error envelope, dev auth with kill switch, membership authorisation | Done | Ticket 09 (`80a2954`) |
+| 2. Migrations | Done | 0001–0003 (tickets 09, 10, 13), 0004–0006 (tickets 30–32); 0007 is ticket 45 |
+| 3. Redis/BullMQ and the agent-worker | Done | Ticket 10 (`2ffaf74`, `b21fe51`) |
+| 4. `agent-runtime` on Pi 1.5.2, lint boundary, required attribution, scripted `streamFn` | Done | Ticket 08 (`448996d`) |
+| 5. Spikes S-1a to S-1d | Passed | Ticket 08 (`448996d`, `13d7b1c`) |
+| 6. Transcript store: provisional/committed entries, repair, `messages` view | Done | Tickets 10 and 11 (`2ffaf74`, `89573cc`) |
+| 7. Redis Streams to SSE with cursors; cancellation by pub/sub and polling | Done | Tickets 10 and 11 |
+| 8. Context admission check and runtime detection | Done | Ticket 12 (`89573cc`) |
+| 9. Configuration snapshot API and validation; skill registration and rendering | Done | Ticket 13 (`b128b3f`); D-07 (`47eb95c`) |
+| 10. A mock tool only | Done | Ticket 10 (`mock_lookup`); ticket 32 adds presets over it |
+| 11. Library (ADR-023) | Done | Tickets 30–33 (`fa8ba13`, `ed476ee`, `b73a148`, `2205601`) |
+
+**Acceptance criteria** (ticket 14). API tests are in `apps/api/test/`, E2E in `tests/e2e/`.
+
+| AC | Evidence |
+|---|---|
+| AC-02 | `agent-config.test.ts`: immutable snapshots with `If-Match` and `version_conflict`; `config_invalid` for unapproved models, unmet skill tool requirements and oversized skills; "runs use their own snapshot (AC-02)", including a disabled tool blocked before execution. |
+| AC-03 | `chat.test.ts` "agent runs (AC-03)": SSE tokens and tool events, disconnect doesn't cancel, gap-free replay, `cursor_expired` with persisted state, one row per message. `agent-runner.test.ts` "resume": the PostgreSQL transcript gives the same provider request as an uninterrupted Agent. E2E `chat-real.spec.ts`. |
+| AC-16, mock tool | (a) cancel: `agent-runner.test.ts` cancel during the tool (polling and pub/sub) and after the tool finished, each followed by a successful message. (b) worker killed: `worker-process.test.ts` SIGKILLs the real agent-worker process mid-tool; a second worker process sweeps the run to `worker_lost`, the transcript keeps the tool call with a synthetic result and an interruption entry, and the session continues. (f) `chat.test.ts` `run_active`. (g) `agent-runner.test.ts` cancel with pub/sub missed, completed by polling. Parts (c), (d) and (e) need `run_python` and the sandbox (Phase 5). |
+| AC-18 | `chat.test.ts` admission `409 context_exceeded` with no run; `agent-runner.test.ts` provider overflow → `context_exceeded`, repaired transcript, `run_failed{code: context_exceeded}` on the event stream; `library-admission.test.ts` counts snapshot input. |
+| AC-19, skills/prompts/bundles | `bundles.test.ts`: apply and save records the bundle with `customised: false`, removal makes it `true`; a newer bundle version changes no snapshot or run. `library-config.test.ts`: editor-authored skills and `system` prompts reach the system prompt in AR-5.4 order only after an owner saves; another workbench's items are `config_invalid`. `library.test.ts`: forks keep `forked_from` and never change the source; cross-workbench reads are `not_found`. E2E `library.spec.ts` (prompt picker fills variables) and `library-ui-real.spec.ts`. |
+
+**Exit check** (worktree commit after `5e43dcd`, 2026-11-14; `npm ci` from the lockfile):
+
+| Check | Command | Result |
+|---|---|---|
+| Typecheck and lint | `npm run typecheck`, `npm run lint` | exit 0 |
+| Unit and HTTP-seam tests | `npm test` | 212 passed, 1 skipped (live provider) |
+| E2E against the mocks | `NEXT_DIST_DIR=.next-e2e npm run test:e2e` | 82 / 82 passed |
+| E2E against the real backend | `npm run test:e2e:real` (own database and Redis db) | 29 / 29 passed |
+| Production build of the web app | `npm run build -w @arp/web` | succeeded |
+| Runtime dependency audit | `npm audit --omit=dev` | 0 vulnerabilities |
+
+**Phase 2 exit: met on 2026-11-14.** Users can chat with an agent that runs a mock tool against the real API, worker, PostgreSQL and Redis. Phase 3 starts with ticket 15.
+
 ## Phase 3 — Storage and traceability
 
 1. Storage module: staged writes, standalone writes, version allocation under row lock, per-workbench packing (two-step, uncompressed), GC, recovery.

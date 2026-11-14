@@ -203,6 +203,68 @@ describe("cancellation and interrupted turn repair (ADR-013, ADR-022)", () => {
     await expect(chatWithRedis.cancelRun(other.userId, run.id!)).rejects.toMatchObject({ code: "not_found" });
   });
 
+  // Audit 2026-11-14 #4, checked on the real backend (ticket 14): cancelling after the tool call has finished never
+  // leaves a toolCall without its tool_result, and the intro text before the tool call survives.
+  it.each([
+    ["while the follow-up text is streaming", "streaming"],
+    ["as the tool returns, before the follow-up request", "tool_return"],
+  ] as const)("cancelling after tool completion (%s) keeps the tool call, its real result and the intro text", async (_label, when) => {
+    const { userId, sessionId } = await sessionFor();
+    let slow = false;
+    let followUpStarted!: () => void;
+    const followUp = new Promise<void>((resolve) => { followUpStarted = resolve; });
+    const base = mockLookupTool();
+    const tool = {
+      ...base,
+      execute: async (args: Record<string, unknown>, ctx: { signal: AbortSignal | undefined }) => {
+        const result = await base.execute(args as never, ctx as never);
+        if (when === "tool_return") await pool.query("UPDATE agent_runs SET cancel_requested_at = now() WHERE id = $1", [runId]);
+        slow = true; // the follow-up response streams slowly enough to cancel mid-text
+        return result;
+      },
+    } as PlatformTool;
+    const script = createScriptedStreamFn(({ context }: ScriptedRequest): ScriptedResponse => {
+      if (context.messages.at(-1)?.role === "toolResult") {
+        followUpStarted();
+        return { content: [{ type: "text", text: "Here is what the workbench contains, described at some length so it is still streaming." }] };
+      }
+      return { content: [{ type: "text", text: "I'll check first." }, { type: "toolCall", id: "done_call", name: "mock_lookup", arguments: { query: "files" } }] };
+    }, { delayMs: () => (slow ? 40 : 0), chunkSize: 4 });
+    const run = await chat.sendMessage(userId, sessionId, "cancel after the tool", `cancel-after-tool-${when}`);
+    const runId = run.id!;
+    const running = executeRun({ ...deps(agentModel(scriptedModel(), script), [tool]), cancelPollMs: 10 }, runId);
+    if (when === "streaming") {
+      await followUp;
+      await new Promise((r) => setTimeout(r, 150)); // a few text deltas of the follow-up have been streamed
+      await pool.query("UPDATE agent_runs SET cancel_requested_at = now() WHERE id = $1", [runId]);
+    }
+    expect(await running).toMatchObject({ status: "cancelled" });
+
+    // The tool finished, so its execution and result are real, not synthetic.
+    expect((await pool.query("SELECT status FROM tool_executions WHERE agent_run_id = $1", [runId])).rows).toEqual([{ status: "succeeded" }]);
+    const entries = await pool.query<{ entry_kind: string; message: { content?: { type: string; text?: string; id?: string }[]; toolCallId?: string; isError?: boolean } }>(
+      "SELECT entry_kind, message FROM session_transcript_entries WHERE run_id = $1 AND status <> 'provisional' ORDER BY seq", [runId]);
+    const kinds = entries.rows.map((r) => r.entry_kind);
+    expect(kinds.slice(0, 3)).toEqual(["user", "assistant", "tool_result"]);
+    expect(kinds.at(-1)).toBe("platform_interruption");
+    expect(entries.rows[1]!.message.content).toEqual(expect.arrayContaining([
+      expect.objectContaining({ type: "text", text: "I'll check first." }),
+      expect.objectContaining({ type: "toolCall", id: "done_call" }),
+    ]));
+    expect(entries.rows[2]!.message).toMatchObject({ toolCallId: "done_call", isError: false });
+    expect(entries.rows.filter((r) => r.entry_kind === "tool_result")).toHaveLength(1);
+
+    // Every tool call in the stored history has exactly one result, and the next run gets a provider-valid history.
+    const next = createScriptedStreamFn(({ context }: ScriptedRequest): ScriptedResponse => {
+      const calls = context.messages.flatMap((m) => (m.role === "assistant" ? m.content.filter((c) => c.type === "toolCall").map((c) => c.id) : []));
+      const results = context.messages.flatMap((m) => (m.role === "toolResult" ? [m.toolCallId] : []));
+      expect(results.sort()).toEqual([...calls].sort());
+      return { content: [{ type: "text", text: "continuing" }] };
+    });
+    expect((await runMessage(userId, sessionId, "go on", agentModel(scriptedModel(), next))).outcome).toMatchObject({ status: "succeeded" });
+    expect(next.requests).toHaveLength(1);
+  });
+
   it("a worker lost mid-tool fails the run as worker_lost, keeps the tool call with a synthetic result, and fences the old worker", async () => {
     const { userId, sessionId } = await sessionFor();
     let started!: () => void;
@@ -301,6 +363,9 @@ describe("context window fail-fast (ADR-019)", () => {
       { content: [], errorMessage: "prompt is too long: 250000 tokens > 200000 maximum" },
     ])));
     expect(failed.outcome).toMatchObject({ status: "failed", failureCode: "context_exceeded" });
+    // AC-18: clients see the code on the run's event stream (relayed as SSE), not only in the stored run.
+    const streamed = (await redis.xrange(`run-events:${failed.runId}`, "-", "+")).map(([, f]) => JSON.parse(f[1]!));
+    expect(streamed.at(-1)).toMatchObject({ type: "run_failed", data: { code: "context_exceeded" } });
     const interrupted = await pool.query("SELECT entry_kind, status FROM session_transcript_entries WHERE run_id = $1 ORDER BY seq", [failed.runId]);
     expect(interrupted.rows.map((r) => r.entry_kind)).toEqual(["user", "assistant", "platform_interruption"]);
     expect(interrupted.rows[1].status).toBe("repaired");

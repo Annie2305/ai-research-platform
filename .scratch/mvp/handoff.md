@@ -1,14 +1,14 @@
 # Handoff: current state
 
-**Snapshot** of the project through ticket 45, the owner's workbench removal/font request and UI/UX healthcheck follow-up ticketing (2026-11-14). Read it before starting a ticket. When you finish one, **rewrite** the sections below in place so they stay true. Keep the file under 80 lines. Evidence (commands, pass counts) goes in the ticket's `## Comments`, not here. Past notes: `handoff-archive/`.
+**Snapshot** of the project through ticket 14, the Phase 2 exit, and the UI/UX healthcheck follow-up ticketing (2026-11-14). Read it before starting a ticket. When you finish one, **rewrite** the sections below in place so they stay true. Keep the file under 80 lines. Evidence (commands, pass counts) goes in the ticket's `## Comments`, not here. Past notes: `handoff-archive/`.
 
 ## Where things stand
 
 - **Branch** `feat/phase-2-backend` in `~/Desktop/ai-research-platform`, no remote. The Claude worktree's branch `Annie2305/claude` reaches it through `git merge --ff-only`.
-- **Done:** every ticket with `Status: done` (01–13, 30–33, 37, 40–42, 45). Phase 1 has exited. Phase 2 still needs its exit, 14.
-- **Next:** ticket **14**. Ticket 44 has no blockers and fits before or after it. UI/UX follow-ups HC-02–08 are filed in `.scratch/ui-healthcheck/tickets.md`: six ready-for-agent; HC-06 recovery needs-triage. Suggested UI order starts with HC-03/04 draft protection.
-- **Last verification** (HC-01): typecheck/lint pass; 201 unit tests pass after the known bundle-race targeted rerun, 1 live-provider skip; mock E2E 82/82; fullscreen audit probe 1/1. Evidence: `.scratch/ui-healthcheck/issues/01-fullscreen-accessibility.md`. Real E2E remains ticket 45’s 29/29 (no backend change).
-
+- **Done:** every ticket with `Status: done` (01–14, 30–33, 37, 40–42, 45). Phases 1 and 2 have exited; evidence is in `docs/implementation-plan.md`.
+- **Next:** ticket **15** (Phase 3, unified file storage). Ticket 44 has no blockers and fits before or after it. UI/UX follow-ups HC-02–08 are filed in `.scratch/ui-healthcheck/tickets.md`: six ready-for-agent; HC-06 recovery needs-triage. Suggested UI order starts with HC-03/04 draft protection.
+- **Last verification** (ticket 14): typecheck/lint pass; 212 unit tests pass, 1 live-provider skip; mock E2E 82/82; real E2E 29/29; web build and `npm audit --omit=dev` clean. Evidence: ticket 14's comments.
+- **Ticket 14 follow-up candidate:** the worker writes the terminal status before the terminal event, so an SSE reader whose block times out in that gap gets `cursor_expired` (with state) instead of the terminal event. Recoverable; one more short read would close it.
 - **Library:** searchable header dialog browses bundles/skills/tools/prompts, scope/versions and enabled state. Owners preview bundle changes, customise drafts and save with If-Match; provenance shows customisation and explicit updates. Owners/editors create/version/fork skills, prompts and presets; viewers read only. Chat inserts saved templates with variables. Bundle authoring/withdrawal remains API-only. Settings owns model/instructions/parameters, preserves item references and links to Library; item switches live only in Library. Stable modal frames, opacity-only transitions and reduced-motion support replace zoom/blur. Review: `33-design-review.md`. Schema 1 stays readable; saves use schema 2. D-09 enforced. Contract 0.4.5; migration 0006. Phase 2 handlers: mock_lookup plus preset dispatcher. Underfill is 34.
 - **Workbench removal:** owner-only typed-name confirmation; soft delete retains records and conceals access, blocks active runs and races safely with admission. Empty home offers creation. Contract 0.4.6; migration 0007. Font stacks include Linux CJK/monospace fallbacks; fonts are client-side, not bundled. UX findings/skill mapping: `.scratch/ui-healthcheck/report.md`; HC-01 fullscreen focus is fixed; draft preservation is the highest-priority open UI finding.
 
@@ -32,9 +32,10 @@
 
 These aren't in the README. Run instructions for the real stack are in the README; use those.
 
+- **Worktree `node_modules`:** the Claude worktree's install can fall behind the lockfile; run `npm ci` there if imports like `pg` fail.
 - **Owner files:** `.gitignore`, `.claude/`, `.trail/`, `skills-lock.json` and the uncommitted `docs/architecture/*` files belong to the Product Owner. Leave them out of every commit.
 - **E2E next to the preview:** set `NEXT_DIST_DIR=.next-e2e`. Give the real suite its own database and Redis db (for example `arp_e2e_ticket42` and Redis db 8). The preview worker on db 0 would otherwise take the test jobs.
-- **Sequence unit tests before E2E:** the import-boundary scanner traverses `.next-e2e` and can hit `ENOENT` or time out. The bundle immutability test also races worker status transitions when comparing an entire run row; ticket 33 records targeted reruns.
+- **Sequence unit tests before E2E:** the import-boundary scanner traverses `.next-e2e` and can hit `ENOENT` or time out. API test files share one database and Redis queue, so an in-process worker from one file can take another file's runs: compare a run's stable fields, not its whole row (ticket 14 fixed the bundle test this way). `worker-process.test.ts` spawns real worker processes on Redis db 9 for that reason.
 - **E2E shares one mock store:** use unique names (`tests/e2e/helpers.ts`), exact selectors, and close Radix menus before role-based checks.
 - **iCloud duplicates:** `* 2.*` files keep appearing because the Desktop folder syncs. `apps/web/tsconfig.json` excludes them; if the typecheck fails on one anyway, delete it.
 - **Machine:** closing the lid pauses every agent, so keep the Mac open and on power for unattended runs. Docker runs through Colima (`colima start` after a reboot). Node 22.23.5 comes from `/opt/homebrew/bin/node`.

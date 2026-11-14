@@ -126,14 +126,17 @@ describe("Domain Bundles (ticket 31)", () => {
     const session = await req("POST", "/sessions", { as: w.as, body: { workbench_id: w.id } });
     const run = await req("POST", `/sessions/${session.json.id}/messages`, { as: w.as, body: { text: "Use the bundle" } });
     expect(run.status).toBe(202);
-    const runBefore = (await s.pool.query("SELECT * FROM agent_runs WHERE id=$1", [run.json.id])).rows[0];
+    // Only the run's configuration reference: a worker from another test file shares the queue and may move its status.
+    const runConfig = "SELECT id, session_id, agent_config_version_id, created_at FROM agent_runs WHERE id=$1";
+    const runBefore = (await s.pool.query(runConfig, [run.json.id])).rows[0];
     for (const version of ["1.10.0", "1.9.0", "0.9.0"]) {
       expect((await req("POST", `/library/items/${b.item_id}/versions`, { as: w.as, body: bundle(manifest(), { version }) })).status).toBe(201);
     }
     expect((await req("GET", `${w.path}/bundle-updates`, { as: w.as })).json.items).toEqual([{ bundle_id: b.item_id, version: "1.0.0", latest_version: "1.10.0", update_available: true }]);
     expect((await req("GET", w.path, { as: w.as })).json).toEqual(saved.json);
     expect((await req("GET", `/agent-config-versions/${saved.json.id}`, { as: w.as })).json).toEqual(saved.json);
-    expect((await s.pool.query("SELECT * FROM agent_runs WHERE id=$1", [run.json.id])).rows[0]).toEqual(runBefore);
+    expect((await s.pool.query(runConfig, [run.json.id])).rows[0]).toEqual(runBefore);
+    expect(runBefore.agent_config_version_id).toBe(saved.json.id);
     expect((await req("POST", `/library/items/${b.item_id}/versions`, { as: w.as, body: bundle() })).status).toBe(409);
     await expect(s.pool.query("UPDATE domain_bundles SET manifest='{}' WHERE bundle_id=$1", [b.item_id])).rejects.toThrow(/only status/);
     expect((await req("GET", `/library/items/${b.item_id}/versions/1.0.0`, { as: w.as })).json).toEqual(b);
