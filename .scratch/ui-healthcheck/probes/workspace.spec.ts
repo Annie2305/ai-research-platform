@@ -63,9 +63,10 @@ test("chat draft switching", async ({ page }, info) => {
   await composer.fill("Unsent research question");
   await threads.getByRole("button", { name: "New chat", exact: true }).click();
   await threads.getByRole("button", { name: /^Audit draft source/ }).click();
-  await expect(composer).toHaveValue("");
+  // HC-04 fixed: the first chat's draft is restored after creating and leaving another chat.
+  await expect(composer).toHaveValue("Unsent research question");
   const labels = await threads.getByRole("button").allTextContents();
-  await evidence(page, info, { entered: "Unsent research question", composerAfterReturning: await composer.inputValue(), threadButtons: labels, draftPersistenceInCode: false });
+  await evidence(page, info, { entered: "Unsent research question", composerAfterReturning: await composer.inputValue(), threadButtons: labels, draftPersistenceInCode: true });
 });
 
 test("slow upload feedback and delete recovery", async ({ page }, info) => {

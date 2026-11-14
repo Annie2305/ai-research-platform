@@ -1,13 +1,13 @@
 # UI/UX healthcheck tickets
 
-Source: [2026-11-14 healthcheck report](report.md). One ticket per finding; HC numbers match the report. HC-01 and HC-03 are complete; HC-02 and HC-04–08 are filed and not implemented.
+Source: [2026-11-14 healthcheck report](report.md). One ticket per finding; HC numbers match the report. HC-01, HC-03 and HC-04 are complete; HC-02 and HC-05–08 are filed and not implemented.
 
 | Ticket | Scope | Severity | Status |
 | --- | --- | --- | --- |
 | [HC-01](issues/01-fullscreen-accessibility.md) | Keep fullscreen Result Viewer focus visible and scoped | Critical | done |
 | [HC-02](issues/02-compact-workspace-layout.md) | Keep workspace navigation and controls reachable on narrow screens | High | ready-for-agent |
 | [HC-03](issues/03-settings-library-draft-protection.md) | Protect unsaved Settings and Library drafts | High | done |
-| [HC-04](issues/04-chat-session-drafts.md) | Preserve unsent chat drafts per workbench and session | High | ready-for-agent |
+| [HC-04](issues/04-chat-session-drafts.md) | Preserve unsent chat drafts per workbench and session | High | done |
 | [HC-05](issues/05-upload-feedback.md) | Announce upload activity and per-file outcomes | Medium | ready-for-agent |
 | [HC-06](issues/06-deleted-file-recovery.md) | Define and implement recovery of deleted files and folders | High | needs-triage |
 | [HC-07](issues/07-scoped-file-search.md) | Add scoped filename/path search and file-type filters | Medium | ready-for-agent |

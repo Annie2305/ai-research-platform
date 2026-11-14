@@ -57,7 +57,7 @@ All four are already available; no installation is needed. Figma skills become u
 
 ## Verification and limits
 
-Five standalone audit probes originally reproduced the fullscreen, compact-layout, draft-loss, upload-feedback and recovery/search observations. The fullscreen probe now asserts the HC-01 fix and the configuration-draft probe asserts the HC-03 fix. The other probes deliberately assert current undesirable behavior: their passing confirms the finding, **not** product acceptance. Source: [probes/workspace.spec.ts](probes/workspace.spec.ts).
+Five standalone audit probes originally reproduced the fullscreen, compact-layout, draft-loss, upload-feedback and recovery/search observations. The fullscreen probe now asserts the HC-01 fix and the configuration-draft probe asserts the HC-03 fix, and the chat-draft probe asserts the HC-04 fix. The other probes deliberately assert current undesirable behavior: their passing confirms the finding, **not** product acceptance. Source: [probes/workspace.spec.ts](probes/workspace.spec.ts).
 
 Run from repo root: `NEXT_DIST_DIR=.next-e2e npx playwright test -c .scratch/ui-healthcheck/playwright.config.ts`. It starts disposable mock/web servers, creates synthetic files/chats and saves observations/screenshots under `artifacts/`. No real provider or preview data is used. The application regression suites are separate.
 
