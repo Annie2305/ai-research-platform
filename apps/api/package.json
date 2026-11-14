@@ -8,6 +8,7 @@
     "dev": "tsx watch src/main.ts",
     "worker": "tsx src/agent-worker/main.ts",
     "dev:worker": "tsx watch src/agent-worker/main.ts",
+    "job-worker": "tsx src/job-worker/main.ts",
     "db:migrate": "tsx src/cli/migrate.ts up",
     "db:reset": "tsx src/cli/migrate.ts reset",
     "db:seed": "tsx src/cli/seed-dev.ts",
@@ -20,12 +21,13 @@
   "dependencies": {
     "@arp/agent-runtime": "*",
     "@arp/shared-types": "*",
+    "@aws-sdk/client-s3": "3.1158.0",
+    "ajv": "8.20.0",
     "bullmq": "5.81.5",
     "fastify": "5.12.7",
     "ioredis": "5.11.1",
     "pg": "8.23.1",
-    "tsx": "4.23.15",
-    "ajv": "8.20.0"
+    "tsx": "4.23.15"
   },
   "devDependencies": {
     "@types/node": "22.20.5",

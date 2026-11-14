@@ -8,6 +8,7 @@ import type { User } from "@arp/shared-types";
 import type { AgentRunJob } from "./agent/redis.ts";
 import { AgentConfigs, etagOf, type SnapshotInput } from "./agent-config/agent-config.ts";
 import { Files } from "./files/files.ts";
+import type { Storage } from "./storage/storage.ts";
 import { registerFileRoutes } from "./files/routes.ts";
 import { Library } from "./library/library.ts";
 import { registerLibraryRoutes } from "./library/routes.ts";
@@ -37,6 +38,8 @@ export interface AppDeps {
   modelPolicy: ModelPolicy;
   logger?: FastifyServerOptions["logger"];
   libraryCaps?: LibraryCaps;
+  /** Unified File Storage; defaults to the process configuration (ADR-003). */
+  storage?: Storage;
 }
 
 /** An inbound `X-Request-Id` is kept when it's safe to log and echo; otherwise the API assigns one. */
@@ -46,7 +49,7 @@ const INBOUND_REQUEST_ID = /^[A-Za-z0-9._:-]{1,128}$/;
  * The app API listener (component-architecture §1). Conventions from the contract header:
  * every response carries `X-Request-Id`, errors use the `Error` envelope, and every `/api/v1` route is authenticated.
  */
-export function buildApp({ pool, redis, agentQueue, authenticate, modelPolicy, logger = false, libraryCaps = loadLibraryCaps() }: AppDeps): FastifyInstance {
+export function buildApp({ pool, redis, agentQueue, authenticate, modelPolicy, logger = false, libraryCaps = loadLibraryCaps(), storage }: AppDeps): FastifyInstance {
   const app = Fastify({
     logger,
     requestIdHeader: false,
@@ -106,7 +109,7 @@ export function buildApp({ pool, redis, agentQueue, authenticate, modelPolicy, l
       v1.addHook("onRequest", async (req) => {
         req.principal = await authenticate(req.headers);
       });
-      registerFileRoutes(v1, new Files(pool));
+      registerFileRoutes(v1, new Files(pool, storage));
       registerRoutes(v1, new Workbenches(pool));
       registerChatRoutes(v1, new Chat(pool, agentQueue, redis, modelPolicy, libraryCaps), redis);
       registerCatalogRoutes(v1, new Catalog(pool, modelPolicy));

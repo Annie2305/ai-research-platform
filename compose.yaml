@@ -1,7 +1,7 @@
 # Backend services for local development (component-architecture §3, ticket 09).
 #   docker compose up --build        # API on http://localhost:8080, then: npm run dev:web with PLATFORM_API_URL
 # Synthetic data only. Credentials here are for local use and are not secrets.
-# Later tickets add job-worker, sandbox-manager, mock-simulator and the S3-compatible store.
+# Later tickets add sandbox-manager and mock-simulator. The S3-compatible store is SeaweedFS (ticket 16).
 name: arp
 
 x-api-build: &api-build
@@ -9,6 +9,16 @@ x-api-build: &api-build
   dockerfile: apps/api/Dockerfile
 
 x-db-url: &db-url postgres://arp:arp-local-only@postgres:5432/arp
+
+# Unified File Storage (ADR-003): every service that reads or writes file bytes uses the same S3 bucket and policy.
+x-storage-env: &storage-env
+  STORAGE_BACKEND: s3
+  S3_BUCKET: arp
+  S3_ENDPOINT: http://s3:8333
+  S3_REGION: us-east-1
+  S3_FORCE_PATH_STYLE: "true"
+  AWS_ACCESS_KEY_ID: arp-local
+  AWS_SECRET_ACCESS_KEY: arp-local-only
 
 services:
   postgres:
@@ -33,6 +43,29 @@ services:
       interval: 5s
       timeout: 3s
       retries: 20
+    networks: [app]
+
+  # S3-compatible object store for local development (company S3 in production). Images of MinIO aren't published
+  # on Docker Hub any more; SeaweedFS (Apache-2.0) serves the S3 API used here: PUT, ranged GET, DELETE, ListObjectsV2.
+  s3:
+    image: chrislusf/seaweedfs:3.97
+    command: ["server", "-s3", "-dir=/data", "-master.volumeSizeLimitMB=64", "-volume.max=100"]
+    volumes:
+      - s3data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:8333/ || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+    networks: [app]
+
+  # One-shot: the bucket (pre-provisioned in production).
+  s3-init:
+    image: chrislusf/seaweedfs:3.97
+    entrypoint: ["sh", "-c", "echo 's3.bucket.create -name arp' | weed shell -master=s3:9333"]
+    depends_on:
+      s3: { condition: service_healthy }
+    restart: "no"
     networks: [app]
 
   # One-shot: versioned migrations, then the synthetic dev seed (refused outside local and ci).
@@ -60,12 +93,14 @@ services:
       API_PORT: "8080"
       # Agent-run queue and run event streams (ticket 10).
       REDIS_URL: redis://redis:6379
+      <<: *storage-env
     ports:
-      - "127.0.0.1:8080:8080"
+      - "127.0.0.1:${ARP_API_PORT:-8080}:8080"
     depends_on:
       postgres: { condition: service_healthy }
       redis: { condition: service_healthy }
       migrate: { condition: service_completed_successfully }
+      s3-init: { condition: service_completed_successfully }
     healthcheck:
       test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8080/healthz').then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"]
       interval: 5s
@@ -86,10 +121,29 @@ services:
       DEPLOYMENT_ENV: local
       # Required, no implicit default (pi-integration §4.1, open decision D-01). `none` sends no attribution headers.
       AGENT_PROVIDER_ATTRIBUTION: none
+      <<: *storage-env
     depends_on:
       postgres: { condition: service_healthy }
       redis: { condition: service_healthy }
       migrate: { condition: service_completed_successfully }
+      s3-init: { condition: service_completed_successfully }
+    networks: [app]
+
+  # Packs staged small files into per-workbench objects, cleans up staged bytes, detects and collects orphans, and
+  # logs backlog metrics (ticket 16). Stateless between passes; safe to SIGKILL (AC-07).
+  job-worker:
+    build: *api-build
+    init: true
+    command: ["/app/node_modules/.bin/tsx", "src/job-worker/main.ts"]
+    environment:
+      DATABASE_URL: *db-url
+      DEPLOYMENT_ENV: local
+      STORAGE_PACK_INTERVAL_MS: "10000"
+      <<: *storage-env
+    depends_on:
+      postgres: { condition: service_healthy }
+      migrate: { condition: service_completed_successfully }
+      s3-init: { condition: service_completed_successfully }
     networks: [app]
 
 networks:
@@ -99,3 +153,4 @@ networks:
 
 volumes:
   pgdata: {}
+  s3data: {}

@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: AI Research Platform API
-  version: 0.4.6
+  version: 0.4.7
   summary: Public REST and SSE API of the AI Research Platform (v1 routes).
   description: |
     Phase 0 contract for spec v0.4. The frontend (Phase 1 mocks included) and all integration tests use only this API.
@@ -537,6 +537,7 @@ paths:
         "201": { description: New version, content: { application/json: { schema: { $ref: "#/components/schemas/FileVersion" } } } }
         "403": { $ref: "#/components/responses/Error" }
         "409": { description: "`version_conflict`", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+        "503": { description: "`staging_capacity_exceeded` (retryable)", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
   /api/v1/files/{fileId}/copy:
     parameters: [ { $ref: "#/components/parameters/FileId" } ]
     post:
@@ -549,6 +550,7 @@ paths:
         content: { application/json: { schema: { type: object, required: [destination_workbench_id, path], properties: { destination_workbench_id: { $ref: "#/components/schemas/Uuid" }, path: { $ref: "#/components/schemas/Path" }, version: { type: integer, minimum: 1 } } } } }
       responses:
         "201": { description: New file, version 1, content: { application/json: { schema: { $ref: "#/components/schemas/FileVersion" } } } }
+        "503": { description: "`staging_capacity_exceeded` (retryable)", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
   /api/v1/files/{fileId}/versions:
     parameters: [ { $ref: "#/components/parameters/FileId" } ]
     get:
@@ -576,6 +578,7 @@ paths:
       responses:
         "201": { description: New version with a `restored_from` edge, content: { application/json: { schema: { $ref: "#/components/schemas/FileVersion" } } } }
         "403": { $ref: "#/components/responses/Error" }
+        "503": { description: "`staging_capacity_exceeded` (retryable)", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
   /api/v1/files/{fileId}/versions/{versionId}/preview-token:
     parameters: [ { $ref: "#/components/parameters/FileId" }, { $ref: "#/components/parameters/VersionId" } ]
     post:

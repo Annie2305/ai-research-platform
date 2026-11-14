@@ -14,6 +14,8 @@ declare module "vitest" {
     databaseUrl: string;
     /** A Redis for this test run (agent queue and run event streams). */
     redisUrl: string;
+    /** The run's object store: a throwaway directory, or a fresh prefix-free bucket on TEST_S3_ENDPOINT (MinIO). */
+    objectStore: { kind: "filesystem"; root: string } | { kind: "s3"; endpoint: string; bucket: string; region: string };
   }
 }
 
@@ -54,6 +56,23 @@ export default async function setup(project: TestProject) {
   }
   project.provide("redisUrl", redisUrl);
 
+  // TEST_S3_ENDPOINT (+ AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY) runs storage against S3-compatible MinIO, in a bucket
+  // created for this run. Otherwise objects go to a throwaway directory.
+  let removeObjects = async () => {};
+  const s3Endpoint = process.env.TEST_S3_ENDPOINT?.trim();
+  if (s3Endpoint) {
+    const { CreateBucketCommand, S3Client } = await import("@aws-sdk/client-s3");
+    const bucket = `arp-test-${process.pid}-${Date.now().toString(36)}`;
+    const client = new S3Client({ endpoint: s3Endpoint, region: "us-east-1", forcePathStyle: true });
+    await client.send(new CreateBucketCommand({ Bucket: bucket }));
+    client.destroy();
+    project.provide("objectStore", { kind: "s3", endpoint: s3Endpoint, bucket, region: "us-east-1" });
+  } else {
+    const root = mkdtempSync(join(tmpdir(), "arp-api-test-objects-"));
+    project.provide("objectStore", { kind: "filesystem", root });
+    removeObjects = async () => rmSync(root, { recursive: true, force: true });
+  }
+
   const dbName = `arp_test_${process.pid}_${Date.now().toString(36)}`;
   try {
     const databaseUrl = await createDatabase(serverUrl, dbName);
@@ -75,5 +94,6 @@ export default async function setup(project: TestProject) {
     await dropDatabase(serverUrl!, dbName).catch((e) => console.error("drop test database:", e));
     stopServer();
     stopRedis();
+    await removeObjects();
   };
 }

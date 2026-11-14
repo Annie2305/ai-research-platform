@@ -5,6 +5,7 @@ import { loadModelPolicy } from "./catalog/model-policy.ts";
 import { ConfigError, loadConfig } from "./config.ts";
 import { createPool } from "./db/pool.ts";
 import { createDevAuthenticator } from "./identity/dev-auth.ts";
+import { configureStorage, storageSetupFromEnv } from "./storage/default.ts";
 
 /** API entry point. Configuration is checked before anything connects or listens (dev auth kill switch, AR-13.2). */
 async function main() {
@@ -13,6 +14,7 @@ async function main() {
   try {
     config = loadConfig();
     modelPolicy = loadModelPolicy();
+    configureStorage(storageSetupFromEnv()); // object store and staging policy (ADR-003)
   } catch (e) {
     if (e instanceof ConfigError) {
       console.error(`api: ${e.message}`);

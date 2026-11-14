@@ -34,8 +34,9 @@ workbenches with the same IDs (`DEV_SEED` in `@arp/shared-types`). Real workbenc
 mock fixture files are separate. File metadata, bytes and preview-token requests always go to the same backend.
 Content-origin previews for real files arrive in ticket 17; attachment downloads already use safe byte-serving headers.
 
-**With Docker:** `docker compose up --build` starts PostgreSQL, Redis, a one-shot migrate-and-seed job and the API on
-`:8080`. Then run the mock on another port and point the web app at both:
+**With Docker:** `docker compose up --build` starts PostgreSQL, Redis, an S3-compatible store (SeaweedFS) with a
+one-shot bucket job, a one-shot migrate-and-seed job, the job-worker and the API on `:8080` (`ARP_API_PORT` changes
+the host port). Then run the mock on another port and point the web app at both:
 
 ```sh
 MOCK_API_PORT=8090 npm run dev:mock
@@ -49,6 +50,7 @@ npm run db:local -w @arp/api -- start             # throwaway server on :55432, 
 export DATABASE_URL=postgres://postgres@127.0.0.1:55432/arp DEPLOYMENT_ENV=local
 npm run db:migrate -w @arp/api && npm run db:seed -w @arp/api
 AUTH_MODE=dev DEV_AUTH_DEFAULT_USER=researcher npm run dev:api   # API on :8080
+npm run job-worker -w @arp/api                    # optional: packs staged files (same DATABASE_URL and storage env)
 # then the mock and web commands above
 npm run db:local -w @arp/api -- stop
 ```
@@ -94,8 +96,39 @@ Concurrent writes allocate consecutive versions under a file row lock; stale UI 
 The Library publishes `list_files`, `read_file`, `write_file` and `search_files` (1.0.0). Enable them explicitly in a saved
 snapshot. Each invocation rechecks permissions and stays inside its run's workbench, including when the caller belongs
 to other workbenches. Tool inputs and outputs use logical paths and IDs. UTF-8 `write_file` is limited to 1 MiB;
-uploads and UI saves to 50 MiB. Until ticket 16 adds S3 placement, all accepted bytes use PostgreSQL staging.
+uploads and UI saves to 50 MiB.
 Resource grants (ticket 25) are not implemented on the real backend yet; its shared listing is empty.
+
+### Object storage and packing (ticket 16)
+
+Small versions (below `STORAGE_MIN_OBJECT_BYTES + STORAGE_OBJECT_MARGIN_BYTES`, default 256 KiB + 32 KiB) commit with
+their bytes staged in PostgreSQL and are readable at once. The **job-worker** packs each workbench's staged versions,
+oldest first, into one S3 object of at least that size (never mixing workbenches), reads it back, verifies it, flips
+the versions to packed in one transaction and then deletes the staged bytes. Larger versions are uploaded and verified
+as standalone objects before their metadata commits. Every read verifies SHA-256; packed reads are ranged GETs.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `STORAGE_BACKEND` | `filesystem` | `s3`, or `filesystem` (a directory standing in for S3; only with `DEPLOYMENT_ENV` local/ci) |
+| `S3_BUCKET`, `S3_REGION`, `S3_ENDPOINT`, `S3_FORCE_PATH_STYLE` | —, `us-east-1`, AWS, `false` | S3 target; credentials come from the AWS default chain (`AWS_ACCESS_KEY_ID`… or the platform's role) |
+| `STORAGE_FS_ROOT` | `<tmp>/arp-object-store` | Filesystem store directory |
+| `STORAGE_MIN_OBJECT_BYTES`, `STORAGE_OBJECT_MARGIN_BYTES` | 262144, 32768 | Minimum object size and safety margin; also the standalone threshold |
+| `STORAGE_PACK_MAX_BYTES` | 64 MiB | Largest pack |
+| `STORAGE_STAGING_MAX_BYTES`, `STORAGE_STAGING_WORKBENCH_MAX_BYTES` | 2 GiB, 256 MiB | Staging capacity; beyond it small writes get retryable 503 `staging_capacity_exceeded` |
+| `STORAGE_RETENTION_SLA_SECONDS` | 86400 | Staged age that raises the `retention_sla_breached` alert (the fallback, F-05, is still open) |
+| `STORAGE_ORPHAN_GRACE_SECONDS` | 3600 | Age at which an uncommitted upload is an orphan for GC |
+| `STORAGE_PACK_INTERVAL_MS` | 10000 | job-worker pass interval |
+
+Set the **same storage values for the API, agent-worker and job-worker**. Every job-worker pass logs a JSON
+`storage metrics` line (backlog versions/bytes, oldest staged age, staging utilisation, orphans); alerts
+(`staging_capacity_high` at 80 %, `retention_sla_breached`, `orphaned_objects`) are logged at `warn`. Development
+defaults are documented here because the spec leaves them open; production values need storage-policy approval.
+
+**Tests.** `TEST_S3_ENDPOINT=http://127.0.0.1:58333 AWS_ACCESS_KEY_ID=… AWS_SECRET_ACCESS_KEY=… npm test -w @arp/api`
+runs the API suite against S3 (a fresh bucket per run), for example a SeaweedFS container:
+`docker run -d -p 127.0.0.1:58333:8333 chrislusf/seaweedfs:3.97 server -s3 -dir=/data -volume.max=200`. Without it,
+objects go to a throwaway directory. `apps/api/scripts/compose-storage-sigkill.sh` is the Compose-level AC-07 test:
+it SIGKILLs the job-worker container mid-pack and verifies every committed version after a restart.
 
 ### Library API (tickets 30–31)
 

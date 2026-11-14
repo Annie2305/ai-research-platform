@@ -1,3 +1,5 @@
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { defineConfig } from "@playwright/test";
 import base from "./playwright.config";
 
@@ -20,6 +22,14 @@ const REDIS_URL = process.env.E2E_REDIS_URL;
 if (!REDIS_URL) throw new Error("E2E_REDIS_URL is required (a Redis this run may write to). See playwright.real-backend.config.ts.");
 
 const REAL_API_PORT = 18090;
+// Unified File Storage (ticket 16), shared by the API, agent-worker and job-worker. A 4 KiB object minimum makes the
+// job-worker pack and place standalone objects underneath the UI workflows, so reads are checked after packing too.
+const STORAGE = {
+  STORAGE_BACKEND: "filesystem",
+  STORAGE_FS_ROOT: process.env.E2E_STORAGE_FS_ROOT ?? join(tmpdir(), "arp-e2e-objects"),
+  STORAGE_MIN_OBJECT_BYTES: "4096",
+  STORAGE_OBJECT_MARGIN_BYTES: "0",
+};
 
 type WebServer = Exclude<NonNullable<typeof base.webServer>, unknown[]>;
 const [mock, web] = base.webServer as WebServer[];
@@ -41,6 +51,7 @@ export default defineConfig({
         API_HOST: "127.0.0.1",
         API_PORT: String(REAL_API_PORT),
         LOG_LEVEL: "warn",
+        ...STORAGE,
       },
       reuseExistingServer: false,
       timeout: 60_000,
@@ -49,7 +60,14 @@ export default defineConfig({
       // Starts after the API has reset and migrated the database; it has no HTTP port, so wait for its log line.
       command: "npm run worker -w @arp/api",
       wait: { stdout: /agent-worker started/ },
-      env: { DATABASE_URL, REDIS_URL, DEPLOYMENT_ENV: "ci", AGENT_PROVIDER_ATTRIBUTION: "none", AGENT_DEV_STREAM_DELAY_MS: "25" },
+      env: { DATABASE_URL, REDIS_URL, DEPLOYMENT_ENV: "ci", AGENT_PROVIDER_ATTRIBUTION: "none", AGENT_DEV_STREAM_DELAY_MS: "25", ...STORAGE },
+      reuseExistingServer: false,
+      timeout: 60_000,
+    },
+    {
+      command: "npm run job-worker -w @arp/api",
+      wait: { stdout: /job-worker started/ },
+      env: { DATABASE_URL, DEPLOYMENT_ENV: "ci", STORAGE_PACK_INTERVAL_MS: "1000", ...STORAGE },
       reuseExistingServer: false,
       timeout: 60_000,
     },
