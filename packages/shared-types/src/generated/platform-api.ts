@@ -223,7 +223,7 @@ export interface paths {
             cookie?: never;
         };
         get: operations["getCurrentAgentConfig"];
-        /** @description Owner only. Creates a new immutable version. `If-Match` must equal the current version's ETag. */
+        /** @description Owner only. Creates a new immutable version. `If-Match` must equal the current version's ETag, the quoted version number (`"0"` before the first save). */
         put: operations["saveAgentConfig"];
         post?: never;
         delete?: never;

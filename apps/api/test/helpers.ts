@@ -1,3 +1,4 @@
+import { DEVELOPMENT_MODEL_POLICY } from "../src/agent-worker/worker.ts";
 import type { AddressInfo } from "node:net";
 import type { FastifyInstance } from "fastify";
 import type pg from "pg";
@@ -27,7 +28,7 @@ export async function startServer(): Promise<TestServer> {
   const redis = createRedis(inject("redisUrl"), "test-api");
   const queueConnection = createRedis(inject("redisUrl"), "test-api-queue");
   const agentQueue = createAgentRunQueue(queueConnection);
-  const app = buildApp({ pool, redis, agentQueue, authenticate: createDevAuthenticator(pool, undefined) });
+  const app = buildApp({ pool, redis, agentQueue, authenticate: createDevAuthenticator(pool, undefined), modelPolicy: DEVELOPMENT_MODEL_POLICY });
   await app.listen({ host: "127.0.0.1", port: 0 });
   const base = `http://127.0.0.1:${(app.server.address() as AddressInfo).port}`;
   return {

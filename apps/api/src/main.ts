@@ -1,5 +1,7 @@
 import { createAgentRunQueue, createRedis } from "./agent/redis.ts";
 import { buildApp } from "./app.ts";
+import { syncBuiltinTools } from "./catalog/builtin-tools.ts";
+import { loadModelPolicy } from "./catalog/model-policy.ts";
 import { ConfigError, loadConfig } from "./config.ts";
 import { createPool } from "./db/pool.ts";
 import { createDevAuthenticator } from "./identity/dev-auth.ts";
@@ -7,8 +9,10 @@ import { createDevAuthenticator } from "./identity/dev-auth.ts";
 /** API entry point. Configuration is checked before anything connects or listens (dev auth kill switch, AR-13.2). */
 async function main() {
   let config;
+  let modelPolicy;
   try {
     config = loadConfig();
+    modelPolicy = loadModelPolicy();
   } catch (e) {
     if (e instanceof ConfigError) {
       console.error(`api: ${e.message}`);
@@ -18,6 +22,7 @@ async function main() {
   }
 
   const pool = createPool(config.databaseUrl);
+  await syncBuiltinTools(pool); // builtin tool definitions are published from code on deploy (AR-4.4)
   const redis = createRedis(config.redisUrl, "api");
   const agentQueue = createAgentRunQueue(createRedis(config.redisUrl, "api-queue"));
   const app = buildApp({
@@ -25,6 +30,7 @@ async function main() {
     redis,
     agentQueue,
     authenticate: createDevAuthenticator(pool, config.devAuthDefaultSubject),
+    modelPolicy,
     logger: { level: process.env.LOG_LEVEL ?? "info" },
   });
 

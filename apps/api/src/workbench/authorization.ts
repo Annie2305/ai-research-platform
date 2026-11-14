@@ -13,7 +13,7 @@ import { isUuid } from "../ids.ts";
  * Phase 2 enforces membership (ADR-007, F-09); the contract already marks workbench updates owner-only.
  * The full PR-1.4 role matrix grows here action by action.
  */
-export type WorkbenchAction = "workbench.read" | "workbench.update" | "session.create" | "agent.run";
+export type WorkbenchAction = "workbench.read" | "workbench.update" | "session.create" | "agent.run" | "agent_config.write";
 
 const ALLOWED_ROLES: Record<WorkbenchAction, readonly Role[]> = {
   "workbench.read": ["owner", "editor", "viewer"],
@@ -21,6 +21,8 @@ const ALLOWED_ROLES: Record<WorkbenchAction, readonly Role[]> = {
   // Chat (PR-1.4 role matrix, PR-3.2): viewers can read the workbench but not chat with the agent.
   "session.create": ["owner", "editor"],
   "agent.run": ["owner", "editor"],
+  // Saving an agent configuration snapshot is owner-only (contract saveAgentConfig, PR-1.4).
+  "agent_config.write": ["owner"],
 };
 
 type Queryable = Pick<pg.Pool, "query"> | Pick<pg.PoolClient, "query">;

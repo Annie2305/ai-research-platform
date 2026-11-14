@@ -93,7 +93,7 @@ export interface RunUsage {
 
 export interface RunOutcome {
   status: "succeeded" | "failed" | "cancelled";
-  failureCode?: "provider_error" | "context_exceeded" | "internal";
+  failureCode?: "provider_error" | "context_exceeded" | "config_invalid" | "internal";
   errorMessage?: string;
   usage: RunUsage;
 }
@@ -112,6 +112,8 @@ export interface RunAgentTurnInput {
   gate?: ToolCallGate;
   /** Aborting this signal aborts the run (cancellation, ticket 11). */
   signal?: AbortSignal;
+  /** From the snapshot parameters; ignored by models without reasoning. Default `off`. */
+  thinkingLevel?: "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
 }
 
 function toAgentTool(tool: PlatformTool): AgentTool<any> {
@@ -152,6 +154,7 @@ export async function runAgentTurn(input: RunAgentTurnInput): Promise<RunOutcome
   const toolNames = new Set(input.tools.map((t) => t.name));
   const agent = createRunAgent({
     model: input.model.model,
+    ...(input.thinkingLevel && input.model.model.reasoning ? { thinkingLevel: input.thinkingLevel } : {}),
     systemPrompt: input.systemPrompt,
     tools: input.tools.map(toAgentTool),
     messages: input.transcript as unknown as AgentMessage[],
@@ -220,7 +223,9 @@ export async function runAgentTurn(input: RunAgentTurnInput): Promise<RunOutcome
         await input.sink.toolFinished({
           toolCallId: event.toolCallId,
           toolName: event.toolName,
-          status: blocked.has(event.toolCallId) ? "blocked" : event.isError ? "failed" : "succeeded",
+          // A tool outside this run's set never reaches beforeToolCall (Pi answers "not found" first); it was
+          // still refused before execution, so it is recorded as blocked like a gate denial.
+          status: blocked.has(event.toolCallId) || !toolNames.has(event.toolName) ? "blocked" : event.isError ? "failed" : "succeeded",
           summary: textOf(result?.content),
           details: result?.details === undefined ? null : structuredClone(result.details),
           durationMs: event.durationMs,

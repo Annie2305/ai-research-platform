@@ -240,7 +240,7 @@ paths:
     put:
       tags: [agent-config]
       operationId: saveAgentConfig
-      description: Owner only. Creates a new immutable version. `If-Match` must equal the current version's ETag.
+      description: Owner only. Creates a new immutable version. `If-Match` must equal the current version's ETag, the quoted version number (`"0"` before the first save).
       parameters: [ { name: If-Match, in: header, required: true, schema: { type: string } } ]
       requestBody:
         required: true

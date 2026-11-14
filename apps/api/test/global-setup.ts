@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { TestProject } from "vitest/node";
 import { migrateUp } from "../src/db/migrate.ts";
+import { syncBuiltinTools } from "../src/catalog/builtin-tools.ts";
 import { createPool } from "../src/db/pool.ts";
 import { createDatabase, dropDatabase, freePort, startLocalPostgres } from "../scripts/local-postgres.ts";
 import { startLocalRedis } from "../scripts/local-redis.ts";
@@ -59,6 +60,7 @@ export default async function setup(project: TestProject) {
     const pool = createPool(databaseUrl);
     try {
       await migrateUp(pool);
+      await syncBuiltinTools(pool);
     } finally {
       await pool.end();
     }

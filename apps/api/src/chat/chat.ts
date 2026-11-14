@@ -2,7 +2,7 @@ import type { AgentRun, Session, TranscriptEntry } from "@arp/shared-types";
 import type { Queue } from "bullmq";
 import type pg from "pg";
 import type { Redis } from "ioredis";
-import { DEVELOPMENT_MODEL_LIMITS } from "@arp/agent-runtime";
+import { modelProblems, type ModelPolicy } from "../catalog/model-policy.ts";
 import { enqueueAgentRun, type AgentRunJob } from "../agent/redis.ts";
 import { safeText } from "../db/jsonb.ts";
 import { inTransaction } from "../db/pool.ts";
@@ -109,7 +109,32 @@ export class Chat {
     private readonly pool: pg.Pool,
     private readonly queue: Queue<AgentRunJob>,
     private readonly redis?: Redis,
+    private readonly modelPolicy?: ModelPolicy,
   ) {}
+
+  /**
+   * The workbench's current snapshot and the limits of its model (ADR-014, ADR-019). The run records this exact
+   * version. A workbench without a valid configuration can't start runs (`config_invalid`).
+   */
+  private async runConfiguration(tx: pg.PoolClient, workbenchId: string) {
+    const { rows } = await tx.query<{ version_id: string | null; pi_model: Record<string, unknown> | null; status: string | null; max_output_tokens: string | null }>(
+      `SELECT w.current_agent_config_version_id AS version_id, e.pi_model, e.status, v.snapshot -> 'parameters' ->> 'max_output_tokens' AS max_output_tokens
+       FROM workbenches w
+       LEFT JOIN agent_config_versions v ON v.id = w.current_agent_config_version_id
+       LEFT JOIN model_catalog_entries e ON e.id = (v.snapshot -> 'model' ->> 'catalog_entry_id')::uuid
+       WHERE w.id = $1`,
+      [workbenchId],
+    );
+    const r = rows[0];
+    if (!r?.version_id || !r.pi_model) {
+      throw new ApiProblem(422, "config_invalid", "This workbench has no agent configuration yet; an owner must save one", { problems: ["no agent configuration"] });
+    }
+    const problems = r.status === "revoked" ? ["the configured model has been revoked"] : this.modelPolicy ? modelProblems(r.pi_model, this.modelPolicy) : [];
+    if (problems.length) throw new ApiProblem(422, "config_invalid", "The workbench's agent configuration can't be used; an owner must save a valid one", { problems });
+    const contextWindow = Number(r.pi_model.contextWindow);
+    const maxOutputTokens = Math.min(Number(r.pi_model.maxTokens), r.max_output_tokens ? Number(r.max_output_tokens) : Infinity);
+    return { versionId: r.version_id, contextWindow, maxOutputTokens };
+  }
 
   // ---------------------------------------------------------------- sessions
   async listSessions(userId: string, workbenchId: string): Promise<Session[]> {
@@ -202,6 +227,7 @@ export class Chat {
       const active = await tx.query("SELECT 1 FROM agent_runs WHERE session_id = $1 AND status IN ('queued', 'running')", [sessionId]);
       if (active.rowCount) throw new ApiProblem(409, "run_active", "A run is already active in this session; wait for it or cancel it");
       await repairInterruptedTurns(tx, sessionId);
+      const config = await this.runConfiguration(tx, s.workbench_id);
       // A run that already overflowed means the session is full: the next message would overflow again (ADR-019).
       const { rows: lastRun } = await tx.query<{ failure_code: string | null }>(
         "SELECT failure_code FROM agent_runs WHERE session_id = $1 AND ended_at IS NOT NULL ORDER BY ended_at DESC LIMIT 1",
@@ -209,7 +235,7 @@ export class Chat {
       );
       if (lastRun[0]?.failure_code === "context_exceeded") {
         throw new ApiProblem(409, "context_exceeded", "This chat has reached the model context window; start a new chat", {
-          context_window: DEVELOPMENT_MODEL_LIMITS.contextWindow,
+          context_window: config.contextWindow,
         });
       }
       // Failed, cancelled and errored runs can record 0; only real measurements count.
@@ -221,19 +247,19 @@ export class Chat {
       );
       const lastInputTokens = Number(usageRows[0]?.usage.last_input_tokens ?? 0);
       const estimatedTokens = Math.ceil(Buffer.byteLength(text, "utf8") / 3);
-      if (lastInputTokens + estimatedTokens + DEVELOPMENT_MODEL_LIMITS.maxOutputTokens > DEVELOPMENT_MODEL_LIMITS.contextWindow) {
+      if (lastInputTokens + estimatedTokens + config.maxOutputTokens > config.contextWindow) {
         throw new ApiProblem(409, "context_exceeded", "This message would exceed the model context window; start a new chat", {
           last_input_tokens: lastInputTokens,
           estimated_message_tokens: estimatedTokens,
-          max_output_tokens: DEVELOPMENT_MODEL_LIMITS.maxOutputTokens,
-          context_window: DEVELOPMENT_MODEL_LIMITS.contextWindow,
+          max_output_tokens: config.maxOutputTokens,
+          context_window: config.contextWindow,
         });
       }
       const runId = uuidv7();
       try {
         await tx.query(
-          `INSERT INTO agent_runs (id, session_id, workbench_id, user_id, status, request_id) VALUES ($1, $2, $3, $4, 'queued', $5)`,
-          [runId, sessionId, s.workbench_id, userId, requestId],
+          `INSERT INTO agent_runs (id, session_id, workbench_id, user_id, agent_config_version_id, status, request_id) VALUES ($1, $2, $3, $4, $5, 'queued', $6)`,
+          [runId, sessionId, s.workbench_id, userId, config.versionId, requestId],
         );
       } catch (e) {
         if (isUniqueViolation(e, "agent_runs_one_active_per_session")) {

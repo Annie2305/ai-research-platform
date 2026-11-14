@@ -5,8 +5,9 @@
  * - Agent construction with the platform's explicit defaults (`createRunAgent`), the required provider-attribution
  *   setting, and runtime overflow detection (ticket 08).
  * - `runAgentTurn`: one agent run against the persisted transcript, reporting to a platform sink (ticket 10).
- * - The model a run uses (`AgentModel`): only the scripted development model so far; ticket 13 resolves catalogue
- *   entries and adds `validateConfigSnapshot`.
+ * - The model a run uses (`AgentModel`): catalogue entries bound to one pi-ai adapter (`createProviderModel`,
+ *   `validatePiModel`), or the scripted development model in local and CI (ticket 13).
+ * - System prompt assembly and skill rendering with the D-07 caps (`renderSystemPrompt`, ADR-021).
  *
  * Messages leave this package as plain JSON (`TranscriptMessage`); Pi types don't.
  */
@@ -34,3 +35,21 @@ export {
   type ToolStarted,
   type TranscriptMessage,
 } from "./run-turn.ts";
+export {
+  createProviderModel,
+  DEVELOPMENT_API,
+  SUPPORTED_PROVIDER_APIS,
+  validatePiModel,
+  type CatalogPiModel,
+  type ProviderModelOptions,
+} from "./providers.ts";
+export {
+  renderedBytes,
+  renderSkill,
+  renderSystemPrompt,
+  skillContentSha256,
+  SKILL_MAX_RENDERED_BYTES,
+  SKILLS_MAX_TOTAL_RENDERED_BYTES,
+  type RenderableSkill,
+  type SystemPromptParts,
+} from "./prompt.ts";

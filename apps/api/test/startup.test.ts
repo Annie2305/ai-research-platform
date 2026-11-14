@@ -77,7 +77,7 @@ describe("health", () => {
     const pool = createPool(`postgres://postgres@127.0.0.1:${await freePort()}/none`);
     const redis = createRedis(inject("redisUrl"), "test-health");
     const agentQueue = createAgentRunQueue(redis);
-    const app = buildApp({ pool, redis, agentQueue, authenticate: async () => ({ id: "x", display_name: "x", is_platform_admin: false }) });
+    const app = buildApp({ pool, redis, agentQueue, authenticate: async () => ({ id: "x", display_name: "x", is_platform_admin: false }), modelPolicy: { development: true, allowedOrigins: null } });
     try {
       const res = await app.inject({ method: "GET", url: "/healthz" });
       expect(res.statusCode).toBe(503);
@@ -100,6 +100,7 @@ describe("migrations (AR-9.1)", () => {
       expect(rows).toEqual([
         { version: "0001", name: "0001_identity_and_workbenches.sql" },
         { version: "0002", name: "0002_sessions_transcripts_runs.sql" },
+        { version: "0003", name: "0003_catalog_and_agent_config.sql" },
       ]);
     } finally {
       await pool.end();

@@ -5,6 +5,9 @@ import type { Redis } from "ioredis";
 import type pg from "pg";
 import type { User } from "@arp/shared-types";
 import type { AgentRunJob } from "./agent/redis.ts";
+import { AgentConfigs, etagOf, type SnapshotInput } from "./agent-config/agent-config.ts";
+import { Catalog } from "./catalog/catalog.ts";
+import type { ModelPolicy } from "./catalog/model-policy.ts";
 import { Chat } from "./chat/chat.ts";
 import { streamRunEvents } from "./chat/run-events.ts";
 import { ApiProblem, envelope, validationFailed } from "./errors.ts";
@@ -24,6 +27,8 @@ export interface AppDeps {
   /** The agent-run queue (BullMQ) the agent-worker consumes. */
   agentQueue: Queue<AgentRunJob>;
   authenticate: Authenticator;
+  /** Which model endpoints this deployment may use (`loadModelPolicy`). */
+  modelPolicy: ModelPolicy;
   logger?: FastifyServerOptions["logger"];
 }
 
@@ -34,7 +39,7 @@ const INBOUND_REQUEST_ID = /^[A-Za-z0-9._:-]{1,128}$/;
  * The app API listener (component-architecture §1). Conventions from the contract header:
  * every response carries `X-Request-Id`, errors use the `Error` envelope, and every `/api/v1` route is authenticated.
  */
-export function buildApp({ pool, redis, agentQueue, authenticate, logger = false }: AppDeps): FastifyInstance {
+export function buildApp({ pool, redis, agentQueue, authenticate, modelPolicy, logger = false }: AppDeps): FastifyInstance {
   const app = Fastify({
     logger,
     requestIdHeader: false,
@@ -95,7 +100,9 @@ export function buildApp({ pool, redis, agentQueue, authenticate, logger = false
         req.principal = await authenticate(req.headers);
       });
       registerRoutes(v1, new Workbenches(pool));
-      registerChatRoutes(v1, new Chat(pool, agentQueue, redis), redis);
+      registerChatRoutes(v1, new Chat(pool, agentQueue, redis, modelPolicy), redis);
+      registerCatalogRoutes(v1, new Catalog(pool, modelPolicy));
+      registerAgentConfigRoutes(v1, new AgentConfigs(pool, modelPolicy));
     },
     { prefix: "/api/v1" },
   );
@@ -239,4 +246,128 @@ function registerChatRoutes(v1: FastifyInstance, chat: Chat, redis: Redis) {
   v1.post<{ Params: { runId: string } }>("/agent-runs/:runId/cancel", async (req, reply) => reply.status(202).send(await chat.cancelRun(me(req).id, req.params.runId)));
 
   v1.get<{ Params: { runId: string } }>("/agent-runs/:runId/events", async (req, reply) => streamRunEvents({ chat, redis }, req, reply, me(req).id));
+}
+
+/** Model catalogue and platform Library reads (contract tag `catalog`, ticket 13). */
+function registerCatalogRoutes(v1: FastifyInstance, catalog: Catalog) {
+  v1.get("/catalog/models", async (req) => catalog.listModels(me(req)));
+
+  v1.post<{ Body: { provider_id: string; model_id: string; pi_model: Record<string, unknown>; secret_ref: string } }>(
+    "/catalog/models",
+    {
+      schema: {
+        body: {
+          type: "object",
+          required: ["provider_id", "model_id", "pi_model", "secret_ref"],
+          additionalProperties: false,
+          properties: {
+            provider_id: { type: "string", pattern: "^[a-z0-9][a-z0-9._-]{0,63}$" },
+            model_id: { type: "string", minLength: 1, maxLength: 200 },
+            pi_model: { type: "object" },
+            secret_ref: { type: "string", maxLength: 140 },
+          },
+        },
+      },
+    },
+    async (req, reply) => reply.status(201).send(await catalog.registerModel(me(req), req.body)),
+  );
+
+  v1.patch<{ Params: { entryId: string }; Body: { status: "approved" | "deprecated" | "revoked" } }>(
+    "/catalog/models/:entryId",
+    {
+      schema: {
+        body: { type: "object", required: ["status"], additionalProperties: false, properties: { status: { type: "string", enum: ["approved", "deprecated", "revoked"] } } },
+      },
+    },
+    async (req) => catalog.updateModelStatus(me(req), req.params.entryId, req.body.status),
+  );
+
+  v1.get("/catalog/tools", async () => catalog.listTools());
+  v1.get("/catalog/skills", async () => catalog.listSkills());
+
+  // registerSkill takes multipart/form-data with one `bundle` file part (a .tar.gz); only this route parses it.
+  v1.register(async (scope) => {
+    scope.addContentTypeParser("multipart/form-data", { parseAs: "buffer", bodyLimit: 2 * 1024 * 1024 }, (req, body, done) => {
+      try {
+        done(null, bundlePart(String(req.headers["content-type"]), body as Buffer));
+      } catch (e) {
+        done(Object.assign(e as Error, { statusCode: 400 }), undefined);
+      }
+    });
+    scope.post<{ Body: Buffer }>("/catalog/skills", async (req, reply) => {
+      if (!Buffer.isBuffer(req.body)) throw validationFailed("Send multipart/form-data with a `bundle` file part", { field: "bundle" });
+      return reply.status(201).send(await catalog.registerSkill(me(req), req.body));
+    });
+  });
+}
+
+/** The `bundle` part of a multipart/form-data body. */
+function bundlePart(contentType: string, body: Buffer): Buffer {
+  const boundary = /boundary=(?:"([^"]+)"|([^;]+))/i.exec(contentType);
+  if (!boundary) throw new Error("multipart boundary missing");
+  const delimiter = Buffer.from(`--${boundary[1] ?? boundary[2]}`);
+  let start = body.indexOf(delimiter);
+  while (start !== -1) {
+    const next = body.indexOf(delimiter, start + delimiter.length);
+    if (next === -1) break;
+    const part = body.subarray(start + delimiter.length + 2, next - 2); // skip CRLF after the delimiter and before the next
+    const headerEnd = part.indexOf("\r\n\r\n");
+    if (headerEnd !== -1) {
+      const headers = part.subarray(0, headerEnd).toString("utf8");
+      if (/content-disposition:[^\r\n]*\bname="bundle"/i.test(headers)) return Buffer.from(part.subarray(headerEnd + 4));
+    }
+    start = next;
+  }
+  throw new Error("multipart body has no `bundle` part");
+}
+
+/** Immutable agent configuration snapshots (contract tag `agent-config`, ADR-014, ticket 13). */
+function registerAgentConfigRoutes(v1: FastifyInstance, configs: AgentConfigs) {
+  const ref = { type: "object", required: ["tool_id", "version"], additionalProperties: false, properties: { tool_id: { type: "string" }, version: { type: "string" } } } as const;
+  const skillRef = { type: "object", required: ["skill_id", "version"], additionalProperties: false, properties: { skill_id: { type: "string" }, version: { type: "string" } } } as const;
+
+  v1.get<{ Params: { workbenchId: string } }>("/workbenches/:workbenchId/agent-config", async (req, reply) => {
+    const current = await configs.current(me(req).id, req.params.workbenchId);
+    return reply.header("etag", etagOf(current.version)).send(current);
+  });
+
+  v1.put<{ Params: { workbenchId: string }; Body: SnapshotInput; Headers: { "if-match": string } }>(
+    "/workbenches/:workbenchId/agent-config",
+    {
+      schema: {
+        headers: { type: "object", required: ["if-match"], properties: { "if-match": { type: "string", minLength: 1, maxLength: 64 } } },
+        body: {
+          type: "object",
+          required: ["model", "parameters", "tools", "skills"],
+          additionalProperties: false,
+          properties: {
+            model: { type: "object", required: ["catalog_entry_id"], additionalProperties: false, properties: { catalog_entry_id: { type: "string" } } },
+            parameters: {
+              type: "object",
+              additionalProperties: false,
+              properties: {
+                thinking_level: { type: "string", enum: ["off", "minimal", "low", "medium", "high", "xhigh", "max"] },
+                max_output_tokens: { type: "integer", minimum: 1 },
+                workbench_prompt: { type: "string", maxLength: 16384 },
+              },
+            },
+            tools: { type: "array", maxItems: 32, items: ref },
+            skills: { type: "array", maxItems: 64, items: skillRef },
+            limits: {
+              type: "object",
+              additionalProperties: false,
+              properties: { python: { type: "object", additionalProperties: false, properties: { job_timeout_s: { type: "integer", minimum: 1 } } } },
+            },
+          },
+        },
+      },
+    },
+    async (req, reply) => {
+      const saved = await configs.save(me(req).id, req.params.workbenchId, req.headers["if-match"], req.body);
+      return reply.status(201).header("etag", etagOf(saved.version)).send(saved);
+    },
+  );
+
+  v1.get<{ Params: { workbenchId: string } }>("/workbenches/:workbenchId/agent-config/versions", async (req) => configs.list(me(req).id, req.params.workbenchId));
+  v1.get<{ Params: { versionId: string } }>("/agent-config-versions/:versionId", async (req) => configs.get(me(req).id, req.params.versionId));
 }

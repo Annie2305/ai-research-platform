@@ -1,4 +1,5 @@
-import { runAgentTurn, type AgentModel, type PlatformTool, type ProviderAttribution, type RunOutcome, type RunSink } from "@arp/agent-runtime";
+import { runAgentTurn, type AgentModel, type PlatformTool, type ProviderAttribution, type RunAgentTurnInput, type RunOutcome, type RunSink } from "@arp/agent-runtime";
+import { RunConfigError } from "../agent-config/agent-config.ts";
 import type { RunEvent } from "@arp/shared-types";
 import type { Redis } from "ioredis";
 import type pg from "pg";
@@ -27,10 +28,8 @@ export interface RunnerDeps {
   /** Publishes run events (a normal, non-blocking connection). */
   redis: Redis;
   attribution: ProviderAttribution;
-  /** Ticket 13: resolved from the run's configuration snapshot. */
-  model: AgentModel;
-  tools: PlatformTool[];
-  systemPrompt: string;
+  /** Builds the run's model, tools and system prompt from its configuration snapshot (ticket 13, `snapshotResolver`). */
+  resolve: RunResolver;
   eventsRetentionSeconds: number;
   leaseSeconds: number;
   cancelPollMs?: number;
@@ -40,11 +39,38 @@ export interface RunnerDeps {
 /** A stream lives at most this long while its run is still going (a crashed worker never finishes it). */
 const LIVE_STREAM_TTL_SECONDS = 24 * 3600;
 
-interface ClaimedRun {
+export interface ClaimedRun {
   id: string;
   session_id: string;
   user_id: string;
   workbench_id: string;
+  agent_config_version_id: string;
+}
+
+/** What a run executes with, resolved from its snapshot. */
+export interface ResolvedRun {
+  model: AgentModel;
+  tools: PlatformTool[];
+  systemPrompt: string;
+  thinkingLevel?: RunAgentTurnInput["thinkingLevel"];
+  /** Secret values the run uses; removed from anything persisted, published or logged. */
+  secrets: string[];
+}
+
+/** Throw `RunConfigError` when the snapshot can't be used: the run fails with `config_invalid`, never a fallback. */
+export type RunResolver = (run: ClaimedRun) => Promise<ResolvedRun>;
+
+/** Replaces every secret value in a string, or in every string (keys included) of a JSON-compatible value. */
+export function redactor(secrets: string[]) {
+  const values = secrets.filter((s) => s.length > 0);
+  const text = (s: string) => values.reduce((acc, v) => acc.split(v).join("[REDACTED]"), s);
+  const walk = (value: unknown): unknown => {
+    if (typeof value === "string") return text(value);
+    if (Array.isArray(value)) return value.map(walk);
+    if (value && typeof value === "object") return Object.fromEntries(Object.entries(value).map(([k, v]) => [text(k), walk(v)]));
+    return value;
+  };
+  return { text, json: <T>(value: T): T => (values.length === 0 ? value : (walk(value) as T)) };
 }
 
 export class RunEventPublisher {
@@ -88,7 +114,7 @@ export async function executeRun(deps: RunnerDeps, runId: string): Promise<RunOu
   const log = deps.log ?? (() => undefined);
   const claimed = await deps.pool.query<ClaimedRun>(
     `UPDATE agent_runs SET status = 'running', started_at = now(), lease_until = now() + make_interval(secs => $2)
-     WHERE id = $1 AND status = 'queued' RETURNING id, session_id, user_id, workbench_id`,
+     WHERE id = $1 AND status = 'queued' RETURNING id, session_id, user_id, workbench_id, agent_config_version_id`,
     [runId, deps.leaseSeconds],
   );
   const run = claimed.rows[0];
@@ -120,7 +146,18 @@ export async function executeRun(deps: RunnerDeps, runId: string): Promise<RunOu
     .catch((e: Error) => log("initial cancel check failed", { run_id: runId, error: e.message }));
 
   let outcome: RunOutcome;
+  let resolved: ResolvedRun | undefined;
+  let redact = redactor([]);
   try {
+    try {
+      resolved = await deps.resolve(run);
+      redact = redactor(resolved.secrets);
+    } catch (e) {
+      if (!(e instanceof RunConfigError)) throw e;
+      log("run configuration is invalid", { run_id: runId, error: e.message });
+      throw new ConfigFailure({ status: "failed", failureCode: "config_invalid", errorMessage: e.message, usage: emptyUsage() });
+    }
+    const config = resolved;
     // Serialize repair with message admission, then read only provider-valid entries.
     await withRunLock(deps.pool, runId, async (tx) => repairInterruptedTurns(tx, run.session_id));
     const transcript = await loadMessages(deps.pool, run.session_id);
@@ -134,34 +171,34 @@ export async function executeRun(deps: RunnerDeps, runId: string): Promise<RunOu
     const sink: RunSink = {
       textDelta: async (text) => {
         if (abort.signal.aborted) return; // cancelled or fenced: nothing more for live readers
-        await publisher.publish("text_delta", { text });
+        await publisher.publish("text_delta", { text: redact.text(text) });
       },
       message: async ({ kind, message, turn }) => {
         await withRunLock(deps.pool, runId, async (tx) => appendEntry(tx, {
             sessionId: run.session_id, runId, turnIndex: turnBase + turn, kind,
-            status: kind === "assistant" ? "provisional" : "committed", message,
+            status: kind === "assistant" ? "provisional" : "committed", message: redact.json(message),
           }));
       },
       toolStarted: async ({ toolCallId, toolName, args, turn }) => {
         await withRunLock(deps.pool, runId, async (tx) => tx.query(
           `INSERT INTO tool_executions (id, agent_run_id, tool_call_id, tool_id, tool_version, turn_index, input, status)
            VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, 'started')`,
-          [uuidv7(), runId, toolCallId, toolName, deps.tools.find((t) => t.name === toolName)?.version ?? "unknown", turnBase + turn, toJsonb(args ?? {})],
+          [uuidv7(), runId, toolCallId, toolName, config.tools.find((t) => t.name === toolName)?.version ?? "unknown", turnBase + turn, toJsonb(redact.json(args ?? {}))],
         ));
-        await publisher.publish("tool_call_started", { tool_call_id: toolCallId, tool_id: toolName, arguments: args ?? {} });
+        await publisher.publish("tool_call_started", { tool_call_id: toolCallId, tool_id: toolName, arguments: redact.json(args ?? {}) });
       },
       toolFinished: async ({ toolCallId, toolName, status, summary, details, durationMs }) => {
         const errorCode = status === "blocked" ? "tool_disabled" : status === "failed" ? errorCodeOf(details) : null;
         await withRunLock(deps.pool, runId, async (tx) => tx.query(
           `UPDATE tool_executions SET status = $3, error_code = $4, result_summary = $5::jsonb, ended_at = now()
            WHERE agent_run_id = $1 AND tool_call_id = $2`,
-          [runId, toolCallId, status, errorCode, toJsonb({ text: summary.slice(0, SUMMARY_MAX), details: details ?? null, duration_ms: durationMs ?? null })],
+          [runId, toolCallId, status, errorCode, toJsonb(redact.json({ text: summary.slice(0, SUMMARY_MAX), details: details ?? null, duration_ms: durationMs ?? null }))],
         ));
-        await publisher.publish("tool_call_finished", { tool_call_id: toolCallId, tool_id: toolName, status, summary: summary.slice(0, SUMMARY_MAX) });
+        await publisher.publish("tool_call_finished", { tool_call_id: toolCallId, tool_id: toolName, status, summary: redact.text(summary.slice(0, SUMMARY_MAX)) });
       },
       turnCommitted: async ({ turn, toolResults }) => {
         await withRunLock(deps.pool, runId, async (tx) => {
-          for (const message of toolResults) await appendEntry(tx, { sessionId: run.session_id, runId, turnIndex: turnBase + turn, kind: "tool_result", status: "provisional", message });
+          for (const message of toolResults) await appendEntry(tx, { sessionId: run.session_id, runId, turnIndex: turnBase + turn, kind: "tool_result", status: "provisional", message: redact.json(message) });
           await tx.query("UPDATE session_transcript_entries SET status = 'committed' WHERE run_id = $1 AND turn_index = $2 AND status = 'provisional'", [runId, turnBase + turn]);
         });
       },
@@ -169,9 +206,10 @@ export async function executeRun(deps: RunnerDeps, runId: string): Promise<RunOu
 
     outcome = await runAgentTurn({
       sessionId: run.session_id,
-      model: deps.model,
-      systemPrompt: deps.systemPrompt,
-      tools: deps.tools,
+      model: config.model,
+      systemPrompt: config.systemPrompt,
+      tools: config.tools,
+      ...(config.thinkingLevel ? { thinkingLevel: config.thinkingLevel } : {}),
       transcript,
       attribution: deps.attribution,
       sink,
@@ -184,20 +222,19 @@ export async function executeRun(deps: RunnerDeps, runId: string): Promise<RunOu
       },
     });
   } catch (e) {
-    log("run failed unexpectedly", { run_id: runId, error: (e as Error).message });
-    outcome = {
-      status: "failed",
-      failureCode: "internal",
-      errorMessage: (e as Error).message,
-      usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: 0, lastInputTokens: 0 },
-    };
+    if (e instanceof ConfigFailure) outcome = e.outcome;
+    else {
+      log("run failed unexpectedly", { run_id: runId, error: redact.text((e as Error).message) });
+      outcome = { status: "failed", failureCode: "internal", errorMessage: (e as Error).message, usage: emptyUsage() };
+    }
   } finally {
     clearInterval(lease);
     clearInterval(poll);
     control.disconnect();
   }
 
-  await finish(deps, publisher, runId, outcome);
+  if (outcome.errorMessage) outcome = { ...outcome, errorMessage: redact.text(outcome.errorMessage) };
+  await finish(deps, publisher, runId, outcome, resolved);
   return outcome;
 }
 
@@ -223,7 +260,7 @@ function errorCodeOf(details: unknown): string {
   return typeof code === "string" ? code : "internal";
 }
 
-async function finish(deps: RunnerDeps, publisher: RunEventPublisher, runId: string, outcome: RunOutcome): Promise<void> {
+async function finish(deps: RunnerDeps, publisher: RunEventPublisher, runId: string, outcome: RunOutcome, resolved?: ResolvedRun): Promise<void> {
   const usage = {
     input_tokens: outcome.usage.input,
     output_tokens: outcome.usage.output,
@@ -232,8 +269,7 @@ async function finish(deps: RunnerDeps, publisher: RunEventPublisher, runId: str
     total_tokens: outcome.usage.totalTokens,
     cost: outcome.usage.cost,
     last_input_tokens: outcome.usage.lastInputTokens,
-    context_window: deps.model.contextWindow,
-    model: deps.model.id,
+    ...(resolved ? { context_window: resolved.model.contextWindow, model: resolved.model.id } : {}),
   };
   const tx = await deps.pool.connect();
   let terminalized = false;
@@ -337,4 +373,15 @@ export async function sweepStaleRuns(deps: RunnerDeps, options: SweepOptions): P
     }
   }
   return abandoned.length;
+}
+
+/** Thrown inside executeRun to skip the agent turn once the outcome is already `config_invalid`. */
+class ConfigFailure extends Error {
+  constructor(readonly outcome: RunOutcome) {
+    super("config_invalid");
+  }
+}
+
+function emptyUsage(): RunOutcome["usage"] {
+  return { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: 0, lastInputTokens: 0 };
 }

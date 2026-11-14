@@ -1,32 +1,44 @@
-import { createDevelopmentModel } from "@arp/agent-runtime";
 import { Worker } from "bullmq";
 import type { Redis } from "ioredis";
 import type pg from "pg";
 import { AGENT_RUN_QUEUE, createAgentRunQueue, type AgentRunJob } from "../agent/redis.ts";
 import type { WorkerConfig } from "./config.ts";
-import { MOCK_TOOL_ID, mockLookupTool } from "./mock-tool.ts";
+import type { ModelPolicy } from "../catalog/model-policy.ts";
+import { snapshotResolver } from "./resolve.ts";
 import { executeRun, sweepStaleRuns, type RunnerDeps } from "./runner.ts";
 
-/**
- * The fixed development configuration of ticket 10: the scripted development model, the mock tool, and a base
- * prompt. **Ticket 13 plugs in here:** each run loads its configuration snapshot (`agent_runs.agent_config_version_id`)
- * and builds model, tools, prompt and rendered skills from it (ADR-014, ADR-021).
- */
-export const DEVELOPMENT_SYSTEM_PROMPT =
-  "You are the AI Research Platform agent (development configuration). Answer using the tools you are given. Synthetic data only.";
+export { PLATFORM_BASE_PROMPT } from "./resolve.ts";
 
-export function developmentRunnerDeps(config: Pick<WorkerConfig, "attribution" | "eventsRetentionSeconds" | "leaseSeconds" | "devStreamDelayMs" | "devToolDelayMs">, pool: pg.Pool, redis: Redis): RunnerDeps {
+/** Development policy: local and CI with no endpoint allowlist. */
+export const DEVELOPMENT_MODEL_POLICY: ModelPolicy = { development: true, allowedOrigins: null };
+
+/**
+ * Runner dependencies: every run is built from its own configuration snapshot (ticket 13, ADR-014). `modelPolicy`
+ * defaults to the development policy, for tests; the worker entry point always passes `loadModelPolicy()`.
+ */
+export function runnerDeps(
+  config: Pick<WorkerConfig, "attribution" | "eventsRetentionSeconds" | "leaseSeconds" | "devStreamDelayMs" | "devToolDelayMs"> & { modelPolicy?: ModelPolicy; env?: NodeJS.ProcessEnv },
+  pool: pg.Pool,
+  redis: Redis,
+): RunnerDeps {
   return {
     pool,
     redis,
     attribution: config.attribution,
-    model: createDevelopmentModel({ toolName: MOCK_TOOL_ID, delayMs: config.devStreamDelayMs }),
-    tools: [mockLookupTool({ delayMs: config.devToolDelayMs })],
-    systemPrompt: DEVELOPMENT_SYSTEM_PROMPT,
+    resolve: snapshotResolver({
+      pool,
+      policy: config.modelPolicy ?? DEVELOPMENT_MODEL_POLICY,
+      ...(config.env ? { env: config.env } : {}),
+      devStreamDelayMs: config.devStreamDelayMs,
+      devToolDelayMs: config.devToolDelayMs,
+    }),
     eventsRetentionSeconds: config.eventsRetentionSeconds,
     leaseSeconds: config.leaseSeconds,
   };
 }
+
+/** @deprecated name kept for existing callers; same as `runnerDeps`. */
+export const developmentRunnerDeps = runnerDeps;
 
 /**
  * Consumes the agent-run queue. BullMQ jobs carry only the run ID; PostgreSQL holds the run. Jobs are added with

@@ -61,6 +61,28 @@ binaries, or the server at `TEST_DATABASE_URL` (a URL without a database name). 
 database. `npm run test:e2e` runs the E2E suite on the mock alone; `E2E_DATABASE_URL=<url> npm run test:e2e:real`
 runs the switcher tests against the real API (that database is wiped and re-seeded).
 
+### Models and agent configuration (ticket 13)
+
+Every run uses its workbench's saved **agent configuration snapshot** (model, tools, skills, parameters). The dev seed
+gives each seeded workbench the scripted development model, so chat works without any external provider. A workbench
+without a snapshot can't start runs (`config_invalid`).
+
+- **Register a model** (Platform Admin only; the dev seed has the `platform-admin` user): `POST /api/v1/catalog/models`
+  with a complete pi-ai `Model` as `pi_model` and a **secret reference**, never the key: `env:MODEL_SECRET_<NAME>`
+  (read by the agent-worker from its environment, per request; only `MODEL_SECRET_*` names are accepted) or `none`
+  for a keyless internal gateway (not allowed for Anthropic). Supported `pi_model.api` values: `openai-completions`
+  (also OpenAI-compatible internal gateways), `openai-responses`, `anthropic-messages`, `google-generative-ai`.
+- **Select it for a workbench** (owner only): `PUT /api/v1/workbenches/{id}/agent-config` with
+  `If-Match: "<current version>"` (`"0"` before the first save). Each save is a new immutable version.
+- **Endpoint policy:** outside `local` and `ci`, both the API and the agent-worker require `MODEL_ENDPOINT_ALLOWLIST`
+  (comma-separated origins of the approved internal endpoints). Other endpoints are rejected on registration, on save
+  and when a run resolves; a run never falls back to another model. The scripted development model only runs in local
+  and ci.
+- **Live test with Google (development only):** start the worker with `MODEL_SECRET_GOOGLE` set, register
+  `google-generative-ai` with `secret_ref: "env:MODEL_SECRET_GOOGLE"`. An opt-in test drives Gemma 4 through the whole path:
+  `ARP_LIVE_GOOGLE=1 GOOGLE_API_KEY=… npm test -w @arp/api -- live-google`. Provider requests that fail before any
+  output (Gemma 4 returns HTTP 500 on roughly 40% of first attempts) are retried up to 3 times; agent runs never are.
+
 ### Workspace layout
 
 | Path | Purpose |

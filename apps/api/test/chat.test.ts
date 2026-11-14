@@ -5,6 +5,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { inject } from "vitest";
 import { createRedis, runEventsKey, type AgentRunJob } from "../src/agent/redis.ts";
 import { developmentRunnerDeps, startAgentWorker } from "../src/agent-worker/worker.ts";
+import { ensureDevelopmentConfig } from "../src/catalog/dev-catalog.ts";
 import { call, readSse, startServer, unique, waitFor, type SseEvent, type TestServer } from "./helpers.ts";
 
 /**
@@ -40,6 +41,7 @@ async function workbenchWithOwner() {
   const owner = unique("owner");
   const res = await req("POST", "/api/v1/workbenches", { as: owner, body: { name: unique("WB") } });
   expect(res.status).toBe(201);
+  await ensureDevelopmentConfig(s.pool, res.json.id as string, null);
   return { owner, workbenchId: res.json.id as string };
 }
 
@@ -120,10 +122,13 @@ describe("sessions", () => {
     const { owner, workbenchId } = await workbenchWithOwner();
     const id = await newSession(owner, workbenchId);
     // A queued run that no worker will pick up (not on the queue), so the session stays busy for the test.
-    const { rows } = await s.pool.query("SELECT workbench_id, user_id FROM chat_sessions WHERE id = $1", [id]);
+    const { rows } = await s.pool.query(
+      "SELECT c.workbench_id, c.user_id, w.current_agent_config_version_id FROM chat_sessions c JOIN workbenches w ON w.id = c.workbench_id WHERE c.id = $1",
+      [id],
+    );
     await s.pool.query(
-      "INSERT INTO agent_runs (id, session_id, workbench_id, user_id, status) VALUES ($1, $2, $3, $4, 'queued')",
-      ["01890000-0000-7000-8000-" + Date.now().toString(16).padStart(12, "0").slice(-12), id, rows[0].workbench_id, rows[0].user_id],
+      "INSERT INTO agent_runs (id, session_id, workbench_id, user_id, agent_config_version_id, status) VALUES ($1, $2, $3, $4, $5, 'queued')",
+      ["01890000-0000-7000-8000-" + Date.now().toString(16).padStart(12, "0").slice(-12), id, rows[0].workbench_id, rows[0].user_id, rows[0].current_agent_config_version_id],
     );
     const second = await req("POST", `/api/v1/sessions/${id}/messages`, { as: owner, body: { text: "again" } });
     expect(second.status).toBe(409);
@@ -172,7 +177,9 @@ describe("agent runs (AC-03)", () => {
     const sessionId = await newSession(owner, workbenchId);
     const run = await send(owner, sessionId, "What is in the data folder?");
     expect(run.status).toBe("queued");
-    expect(run).not.toHaveProperty("agent_config_version_id"); // no snapshots before ticket 13
+    // Every run records the exact snapshot it used (ADR-014, ticket 13).
+    const current = await s.pool.query("SELECT current_agent_config_version_id AS id FROM workbenches WHERE id = $1", [workbenchId]);
+    expect((run as { agent_config_version_id?: string }).agent_config_version_id).toBe(current.rows[0].id);
 
     const stream = await readSse(eventsUrl(run.id), { as: owner, stop: terminal });
     expect(stream.status).toBe(200);

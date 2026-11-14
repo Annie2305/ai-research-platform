@@ -5,13 +5,14 @@ import type { Queue } from "bullmq";
 import type { Redis } from "ioredis";
 import type pg from "pg";
 import { afterAll, beforeAll, describe, expect, inject, it } from "vitest";
-import { agentModel, createRunAgent, type AgentModel } from "@arp/agent-runtime";
+import { agentModel, createRunAgent, type AgentModel, type PlatformTool } from "@arp/agent-runtime";
 import { createScriptedStreamFn, scriptedModel, type ScriptedRequest, type ScriptedResponse } from "@arp/agent-runtime/testing";
 import { createRedis, type AgentRunJob } from "../src/agent/redis.ts";
 import { loadWorkerConfig } from "../src/agent-worker/config.ts";
 import { mockLookupTool } from "../src/agent-worker/mock-tool.ts";
 import { executeRun, sweepStaleRuns, type RunnerDeps } from "../src/agent-worker/runner.ts";
-import { DEVELOPMENT_SYSTEM_PROMPT } from "../src/agent-worker/worker.ts";
+import { PLATFORM_BASE_PROMPT as DEVELOPMENT_SYSTEM_PROMPT } from "../src/agent-worker/worker.ts";
+import { ensureDevelopmentConfig } from "../src/catalog/dev-catalog.ts";
 import { Chat } from "../src/chat/chat.ts";
 import { loadMessages, repairInterruptedTurns } from "../src/chat/transcript-store.ts";
 import { ConfigError } from "../src/config.ts";
@@ -46,12 +47,17 @@ async function sessionFor(): Promise<{ userId: string; sessionId: string }> {
   await pool.query("INSERT INTO users (id, identity_provider_id, display_name) VALUES ($1, $2, 'Runner test')", [userId, `test:${userId}`]);
   await pool.query("INSERT INTO workbenches (id, name, created_by) VALUES ($1, 'Runner WB', $2)", [workbenchId, userId]);
   await pool.query("INSERT INTO workbench_members (workbench_id, user_id, role, added_by) VALUES ($1, $2, 'owner', $2)", [workbenchId, userId]);
+  await ensureDevelopmentConfig(pool, workbenchId, userId);
   const session = await chat.createSession(userId, workbenchId, undefined);
   return { userId, sessionId: session.id! };
 }
 
-function deps(model: AgentModel): RunnerDeps {
-  return { pool, redis, attribution: "none", model, tools: [mockLookupTool()], systemPrompt: DEVELOPMENT_SYSTEM_PROMPT, eventsRetentionSeconds: 60, leaseSeconds: 30 };
+/** Runner deps with a fixed model and tools, bypassing snapshot resolution (covered in agent-config.test.ts). */
+function deps(model: AgentModel, tools: PlatformTool[] = [mockLookupTool()]): RunnerDeps {
+  return {
+    pool, redis, attribution: "none", eventsRetentionSeconds: 60, leaseSeconds: 30,
+    resolve: async () => ({ model, tools, systemPrompt: DEVELOPMENT_SYSTEM_PROMPT, secrets: [] }),
+  };
 }
 
 async function runMessage(userId: string, sessionId: string, text: string, model: AgentModel) {
@@ -136,7 +142,7 @@ describe("cancellation and interrupted turn repair (ADR-013, ADR-022)", () => {
       return { content: [{ type: "toolCall", id: "cancel_call", name: "mock_lookup", arguments: { query: "wait" } }] };
     });
     const run = await chat.sendMessage(userId, sessionId, "cancel during tool", "cancel-test");
-    const running = executeRun({ ...deps(agentModel(scriptedModel(), script)), tools: [blocking], cancelPollMs: 10 }, run.id!);
+    const running = executeRun({ ...deps(agentModel(scriptedModel(), script), [blocking]), cancelPollMs: 10 }, run.id!);
     await toolStarted;
     await pool.query("UPDATE agent_runs SET cancel_requested_at = now() WHERE id = $1", [run.id]);
     expect(await running).toMatchObject({ status: "cancelled" });
@@ -184,7 +190,7 @@ describe("cancellation and interrupted turn repair (ADR-013, ADR-022)", () => {
         : { content: [{ type: "toolCall", id: "pubsub_call", name: "mock_lookup", arguments: { query: "wait" } }] });
     const run = await chatWithRedis.sendMessage(userId, sessionId, "cancel me", "pubsub-cancel");
     // Polling is pushed far out, so only pub/sub can stop the run inside the timeout below.
-    const running = executeRun({ ...deps(agentModel(scriptedModel(), script)), tools: [blocking], cancelPollMs: 60_000 }, run.id!);
+    const running = executeRun({ ...deps(agentModel(scriptedModel(), script), [blocking]), cancelPollMs: 60_000 }, run.id!);
     await toolStarted;
     await new Promise((r) => setTimeout(r, 50)); // let the control connection finish subscribing
     const t0 = Date.now();
@@ -214,7 +220,7 @@ describe("cancellation and interrupted turn repair (ADR-013, ADR-022)", () => {
         ? { content: [{ type: "text", text: "late" }] }
         : { content: [{ type: "text", text: "looking" }, { type: "toolCall", id: "lost_call", name: "mock_lookup", arguments: { query: "x" } }] });
     const run = await chat.sendMessage(userId, sessionId, "worker dies here", "worker-lost");
-    const stale = executeRun({ ...deps(agentModel(scriptedModel(), script)), tools: [hung], cancelPollMs: 20 }, run.id!);
+    const stale = executeRun({ ...deps(agentModel(scriptedModel(), script), [hung]), cancelPollMs: 20 }, run.id!);
     await toolStarted;
 
     // Simulate the worker dying: its lease lapses and the sweeper (another worker) takes over.
@@ -389,8 +395,10 @@ describe("agent-worker startup", () => {
     expect(loadWorkerConfig({ ...base, AGENT_PROVIDER_ATTRIBUTION: "pi-default" }).attribution).toBe("pi-default");
   });
 
-  it("refuses the development model outside local and ci", () => {
-    expect(() => loadWorkerConfig({ ...base, AGENT_PROVIDER_ATTRIBUTION: "none", DEPLOYMENT_ENV: "production" })).toThrow(/local or ci/);
+  it("outside local and ci requires an internal endpoint allowlist (ticket 13)", () => {
+    expect(() => loadWorkerConfig({ ...base, AGENT_PROVIDER_ATTRIBUTION: "none", DEPLOYMENT_ENV: "production" })).toThrow(/MODEL_ENDPOINT_ALLOWLIST is required/);
+    const config = loadWorkerConfig({ ...base, AGENT_PROVIDER_ATTRIBUTION: "none", DEPLOYMENT_ENV: "production", MODEL_ENDPOINT_ALLOWLIST: "https://llm-gateway.internal.example" });
+    expect(config.modelPolicy).toEqual({ development: false, allowedOrigins: ["https://llm-gateway.internal.example"] });
   });
 
   it("the real entry point exits 78 when AGENT_PROVIDER_ATTRIBUTION is missing", async () => {

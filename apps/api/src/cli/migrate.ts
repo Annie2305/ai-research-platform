@@ -1,6 +1,7 @@
 import { assertSyntheticDataAllowed } from "../config.ts";
 import { dropAll, migrateUp } from "../db/migrate.ts";
 import { createPool } from "../db/pool.ts";
+import { syncBuiltinTools } from "../catalog/builtin-tools.ts";
 
 /**
  * `up`: apply pending migrations (any environment).
@@ -24,6 +25,7 @@ try {
     await dropAll(pool);
   }
   const applied = await migrateUp(pool);
+  await syncBuiltinTools(pool);
   console.log(applied.length ? `applied: ${applied.join(", ")}` : "migrations: up to date");
 } catch (e) {
   console.error((e as Error).message);

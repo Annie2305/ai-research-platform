@@ -1,6 +1,7 @@
 import { DEV_SEED } from "@arp/shared-types";
 import type pg from "pg";
 import { inTransaction } from "./pool.ts";
+import { ensureDevelopmentConfig } from "../catalog/dev-catalog.ts";
 import { DEV_IDP_PREFIX } from "../identity/dev-auth.ts";
 
 /**
@@ -30,5 +31,14 @@ export async function seedDev(pool: pg.Pool): Promise<void> {
       U.researcher.id,
       U.outsider.id,
     ]);
+    // Chat works out of the box: each seeded workbench starts on the scripted development model (ticket 13).
+    await ensureDevelopmentConfig(tx, W.ap6.id, U.researcher.id);
+    await ensureDevelopmentConfig(tx, W.ap3.id, U.outsider.id);
+    await ensureDevelopmentConfig(tx, W.methods.id, U.outsider.id);
+    // A Platform Admin for registering catalogue models and skills (not part of the mock's shared seed).
+    await tx.query(
+      "INSERT INTO users (id, identity_provider_id, display_name, is_platform_admin) VALUES ('00000000-0000-7000-8000-00000000ad01', $1, 'Platform Admin', true) ON CONFLICT DO NOTHING",
+      [DEV_IDP_PREFIX + "platform-admin"],
+    );
   });
 }

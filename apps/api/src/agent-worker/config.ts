@@ -1,5 +1,6 @@
+import { loadModelPolicy, type ModelPolicy } from "../catalog/model-policy.ts";
 import { AgentRuntimeConfigError, parseProviderAttribution, type ProviderAttribution } from "@arp/agent-runtime";
-import { ConfigError, DEV_AUTH_ENVIRONMENTS } from "../config.ts";
+import { ConfigError } from "../config.ts";
 
 /**
  * agent-worker configuration, read once at startup. Invalid configuration stops the process (exit 78) before it
@@ -25,6 +26,7 @@ export interface WorkerConfig {
   devStreamDelayMs: number;
   /** Optional blocking mock-tool delay for cancellation and worker-loss integration tests. */
   devToolDelayMs: number;
+  modelPolicy: ModelPolicy;
 }
 
 function positiveInt(env: NodeJS.ProcessEnv, name: string, fallback: number, min = 1): number {
@@ -44,11 +46,9 @@ export function loadWorkerConfig(env: NodeJS.ProcessEnv = process.env): WorkerCo
     throw e;
   }
   const deploymentEnv = env.DEPLOYMENT_ENV?.trim() ?? "";
-  if (!(DEV_AUTH_ENVIRONMENTS as readonly string[]).includes(deploymentEnv)) {
-    throw new ConfigError(
-      `Refusing to start: the agent-worker only has the scripted development model so far, which runs only when DEPLOYMENT_ENV is local or ci (got ${JSON.stringify(deploymentEnv || "<unset>")}).`,
-    );
-  }
+  // Outside local and ci this requires MODEL_ENDPOINT_ALLOWLIST (internal endpoints only), and the scripted
+  // development model is refused (ticket 13).
+  const modelPolicy = loadModelPolicy(env);
   const databaseUrl = env.DATABASE_URL?.trim();
   if (!databaseUrl) throw new ConfigError("DATABASE_URL is required.");
   const redisUrl = env.REDIS_URL?.trim();
@@ -63,5 +63,6 @@ export function loadWorkerConfig(env: NodeJS.ProcessEnv = process.env): WorkerCo
     leaseSeconds: positiveInt(env, "RUN_LEASE_SECONDS", 30, 3),
     devStreamDelayMs: positiveInt(env, "AGENT_DEV_STREAM_DELAY_MS", 25, 0),
     devToolDelayMs: positiveInt(env, "AGENT_DEV_TOOL_DELAY_MS", 0, 0),
+    modelPolicy,
   };
 }
