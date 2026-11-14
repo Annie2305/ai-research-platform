@@ -247,7 +247,7 @@ Use these terms consistently in code, APIs, documentation and UI.
 - **PR-2.6** [D] A workbench owner can **apply** a Domain Bundle. Applying copies the bundle's references into a draft snapshot that the owner can edit before saving. The saved snapshot records the bundle, its version, and whether it was customised. A newer bundle version never changes a workbench until an owner applies it.
 - **PR-2.7** [D] Owners and editors can create, version, fork and withdraw workbench-scope skills, prompts, `preset` tools and `script` tools. Only a saved snapshot makes an item available to the agent.
 - **PR-2.8** [D] Prompts are `system` (rendered into the system prompt) or `message` (a template with named variables, inserted into the chat input).
-- **PR-2.9** [D] Snapshot validation also rejects (`config_invalid`): a reference to an item the workbench can't see, duplicate tool names or a name shadowing a builtin tool, a `preset` whose base tool version isn't approved, and exceeded Library caps (D-09).
+- **PR-2.9** [D] Snapshot validation also rejects (`config_invalid`): a reference to an item the workbench can't see, duplicate tool names or a name shadowing a builtin tool, a `preset` whose base tool version isn't approved, and exceeded Library caps (D-09). Defaults are 8 KiB UTF-8 per `system`/`message` prompt, 32 enabled tool definitions per snapshot, and 100 distinct workbench-scope item identities across skills, tools, prompts and bundles. Revisions do not add identities; forks do, and withdrawn identities still count. Platform references do not count toward the workbench quota. Caps are platform-admin settings; exceeding them never truncates content or rewrites existing snapshots (ADR-023).
 - **PR-2.10** [D] The MVP ships a platform-scope `underfill` Domain Bundle as seeded data.
 
 ### PR-3 AI Chat
@@ -379,7 +379,7 @@ Use these terms consistently in code, APIs, documentation and UI.
 - **AR-3.8** [D] One `Agent` instance per run. `toolExecution: "sequential"`. Side-effecting tools declare `replay: "never"` (verified field).
 - **AR-3.9** [D] Provider attribution (`identity`) comes from the required configuration value `AGENT_PROVIDER_ATTRIBUTION`, which has no implicit default. Compose and CI use `none`. The production value is open decision D-01.
 - **AR-3.10** [D] Session persistence and recovery follow ADR-013: provisional assistant entries at `message_end`, a turn committed at `turn_end` (verified payload `{ message, toolResults }`), and idempotent repair of interrupted turns before reuse.
-- **AR-3.11** [D] Context policy: admission check plus runtime detection with pi-ai's `isContextOverflow` (verified export) (ADR-019).
+- **AR-3.11** [D] Context policy: admission check plus runtime detection with pi-ai's `isContextOverflow` (verified export) (ADR-019). D-09 additionally checks the complete rendered system and exposed tool descriptions/schemas at snapshot save and at first send or configuration change: fixed input tokens plus the configured output reserve must be at most 50% of the selected model context. Use model token counting when available; otherwise conservatively estimate one token per UTF-8 byte, acknowledging possible over-rejection. Expanded message templates and subsequent conversation/tool results remain subject to the full-window admission and runtime checks; no truncation or compaction.
 - **AR-3.12** [D] Runtime assumptions S-1a to S-1d are verified in Phase 2 before the agent-worker is accepted.
 
 ### AR-4 Tool registry — see [agent-tools.md](../api/agent-tools.md)
@@ -398,8 +398,8 @@ Use these terms consistently in code, APIs, documentation and UI.
 ### AR-5 Skill registry (ADR-021)
 - **AR-5.1** [C] Skills are reusable and versioned, each with SKILL.md, optional resources, required tools and access permissions. Workbenches enable approved skills independently.
 - **AR-5.2** [P] Platform Admins register immutable platform-scope skill versions from version-controlled bundles. [D] Owners and editors author workbench-scope skill versions through the API (ADR-023).
-- **AR-5.3** [D] **The platform renders skills.** Enabled skill versions in the snapshot are rendered in full into the system prompt. `allowed-tools` is the required-tools list. Caps (32 KiB per skill, 96 KiB total [P]) are enforced when a snapshot is saved. Supporting resources are text-only in the MVP. Pi's directory-based skill loader isn't used.
-- **AR-5.4** [D] System prompt order: platform base prompt, enabled skills, enabled `system` prompts, then `workbench_prompt`. `system` prompts count toward the total rendered cap (ADR-023).
+- **AR-5.3** [D] **The platform renders skills.** Enabled skill versions in the snapshot are rendered in full into the system prompt. `allowed-tools` is the required-tools list. The D-07 per-skill cap is 32 KiB. The D-09 default total is 96 KiB for the complete rendered system prompt (AR-5.4); both are enforced when a snapshot is saved. Supporting resources are text-only in the MVP. Pi's directory-based skill loader isn't used.
+- **AR-5.4** [D] System prompt order: platform base prompt, enabled skills, enabled `system` prompts, then `workbench_prompt`. The complete rendered system text, including the base prompt, skills and text resources, enabled `system` prompts, `workbench_prompt` and rendering wrappers, counts toward the 96 KiB default total (D-09, ADR-023).
 
 ### AR-6 Job manager
 - **AR-6.1** [C] Durable jobs. States: `queued → running → succeeded | failed | cancelled`.
@@ -691,7 +691,7 @@ Defined in [simulator-service.openapi.yaml](../api/simulator-service.openapi.yam
 | **D-06** | Cancelling an agent run doesn't cancel the simulations it submitted | Not cancelled [P] | Phase 4 |
 | **D-07** | Skill caps (32 KiB per skill, 96 KiB total) and text-only resources | **Decided 2026-11-14:** the Product Owner confirmed the proposed caps and the text-only rule unchanged. | — (closed) |
 | **D-08** | Content origin in production as a separate registrable domain (IT and Security) | Required [P] | Phase 6 |
-| **D-09** | Library caps (ADR-023): 16 KiB per prompt; `system` prompts count toward the D-07 total; at most 32 tools per snapshot; at most 200 workbench-scope items per workbench | As listed [P] | Phase 2 |
+| **D-09** | Library caps and model-context headroom (ADR-023) | **Decided 2026-11-14:** 8 KiB per prompt; 96 KiB for the complete rendered system prompt; 32 enabled tools per snapshot; 100 workbench-scope item identities. Admin-adjustable platform defaults; fixed input plus reserved output must fit within 50% of the model context. Counting and enforcement: [D-09 decision](../decisions/d-09-library-caps-proposal.md). | — (closed) |
 
 Still pending from the v0.2 review (not resolved by v0.4; see the [review resolution](../architecture/review-resolution.md#pending-findings-from-the-v02-review)): F-05, F-07, F-08 (now production runtime, RA-01 closure), F-11, F-15, F-29, F-34, F-47, F-48, F-49, F-50, F-51, F-55, F-56, F-57, F-59.
 

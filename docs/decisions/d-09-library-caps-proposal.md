@@ -1,6 +1,6 @@
 # D-09：Library 上限提案
 
-日期：2026-11-14。**研究提案，待 Product Owner 確認；D-09 仍未決定，不授權啟動票單 30–33。** D-07 已決定的單一 skill 32 KiB 不變。
+日期：2026-11-14。**已於 2026-11-14 獲 Product Owner 確認：採用本提案的數字、計數規則與 context 餘裕配套，四個數字可依需求調高。規格與 ADR 已記錄；程式尚未實作，本次僅落地決策，未啟動票單 30–33。** D-07 已決定的單一 skill 32 KiB 不變。
 
 ## 建議值與草案比較
 
@@ -9,7 +9,7 @@ KiB 一律指 UTF-8 bytes / 1024，並非字數。以下是初始平台上限，
 | 上限 | 現行草案 | 建議 | 最大合理需求、餘裕與超限處理 |
 |---|---:|---:|---|
 | 每個 prompt（system/message） | 16 KiB | **8 KiB** | Process Window 最長請求範本估 6 KiB，留 2 KiB（33%）。拒絕過大的新版本，保留編輯內容；把資料與長篇方法放到檔案或 skill，不截斷文字。變數展開後的 message 仍需另做 context 檢查。 |
-| 總渲染文字，system prompts 計入 | 96 KiB | **維持 96 KiB，system 必須計入** | 全領域 8 skills × 6 KiB＋2 system prompts × 4 KiB＋base/workbench/包裝約 4 KiB＝60 KiB，留 36 KiB（60%）。建議以最終完整 system 文字計數，包含 base、skills/文字資源、system prompts、workbench_prompt 與包裝，避免繞過總額；這項計數釐清也待確認。超限拒絕 snapshot 儲存並列出各段用量，保留草稿。 |
+| 總渲染文字，system prompts 計入 | 96 KiB | **維持 96 KiB，system 必須計入** | 全領域 8 skills × 6 KiB＋2 system prompts × 4 KiB＋base/workbench/包裝約 4 KiB＝60 KiB，留 36 KiB（60%）。建議以最終完整 system 文字計數，包含 base、skills/文字資源、system prompts、workbench_prompt 與包裝，避免繞過總額；這項計數釐清已確認。超限拒絕 snapshot 儲存並列出各段用量，保留草稿。 |
 | 每份 snapshot 啟用工具 | 32 | **維持 32** | 全領域去重上界估 26＝8 builtin＋5 preset＋13 script，留 6 個（23%）；單一流程約 10–16 個。超限回 `config_invalid`，請 owner 移除無關工具或改用較小任務配置，不自動停用技能必需工具。 |
 | 每工作台的 workbench-scope Library Items | 200 | **100 個項目身分** | 將完整領域內容全部自行建立或 fork：8 skills＋32 prompts＋18 custom tools＋2 bundles＝60，留 40 個（67%）供團隊變體。額滿拒絕新增／fork，既有項目的新版本與舊 snapshot/run 讀取仍可用。 |
 
@@ -49,14 +49,14 @@ KiB 一律指 UTF-8 bytes / 1024，並非字數。以下是初始平台上限，
 
 **不能只靠這四項 cap 保證放得下。** [ticket 12](../../.scratch/mvp/issues/12-context-fail-fast.md) 的現行 admission 在 [chat.ts](../../apps/api/src/chat/chat.ts) 使用 `last_input_tokens + ceil(message_bytes/3) + max_output_tokens <= contextWindow`；新 session 的前項為 0，未另估完整初始 system/tools，配置變更也可能使舊量測失準。[ticket 13](../../.scratch/mvp/issues/13-agent-config-snapshots.md) 的 snapshot 驗證目前只加總 skills bytes，D-09/system prompts 尚未實作。因此 byte/count cap 都過關仍可能在第一輪 overflow。
 
-**待確認的配套要求：**在 snapshot 儲存及首次送出／切換配置時，計入完整 system 與模型實際會收到的工具描述/schema，要求 **固定輸入 tokens＋輸出保留量 ≤ contextWindow 的 50%**，至少留下另一半給對話與工具結果。優先用可用的模型 token 計數；若沒有，暫以 UTF-8 bytes 當 tokens 作保守估算並明示可能過度拒絕，仍非跨 provider 的精確保證。這可能使填滿 96 KiB 的配置在某些模型上被拒絕，是模型適配檢查，不是自動放寬 D-07。不能以 `/3` 壓力情境計算取代此驗證。
+**已確認、待實作的配套要求：**在 snapshot 儲存及首次送出／切換配置時，計入完整 system 與模型實際會收到的工具描述/schema，要求 **固定輸入 tokens＋輸出保留量 ≤ contextWindow 的 50%**，至少留下另一半給對話與工具結果。優先用可用的模型 token 計數；若沒有，暫以 UTF-8 bytes 當 tokens 作保守估算並明示可能過度拒絕，仍非跨 provider 的精確保證。這可能使填滿 96 KiB 的配置在某些模型上被拒絕，是模型適配檢查，不是自動放寬 D-07。不能以 `/3` 壓力情境計算取代此驗證。
 
 沿用 [ADR-019](initial-adrs.md#adr-019--fail-fast-context-window-policy)：admission 超限回 `409 context_exceeded`，不建立 run/entry；provider 回報超限則結束並修復該 turn。**不截斷、不壓縮、不自動換模型**；使用者縮小配置／證據範圍，或選擇可用的較大模型並開新聊天。單一長迴圈也會消耗 context，Library 上限不承諾任意輪數。
 
-## 請 Product Owner 確認
+## 決策與後續驗證
 
-1. 是否採用 **8 KiB / 96 KiB / 32 tools / 100 items**，以及完整 system 計數與 50% 對話空間配套？這些都是提案，並未修改規格或程式。
-2. 是否同意以項目身分而非版本計數，withdrawn 仍占額度？新版本不受數量 cap 限制，版本歷史總儲存量需要另一個政策；不能為騰名額刪除仍被舊 snapshot 引用的版本。
+1. **已確認：8 KiB / 96 KiB / 32 tools / 100 items**、完整 system 計數與 50% 對話空間配套；已記錄規格與 ADR，程式尚未實作。
+2. **已確認：**以項目身分而非版本計數，withdrawn 仍占額度。新版本不受數量 cap 限制，版本歷史總儲存量需要另一個政策；不能為騰名額刪除仍被舊 snapshot 引用的版本。
 3. 公司 gateway 的 approved 模型、實際 context／輸出上限及 token-count 方法尚未確認。請以一份最長的中英混合 Process Window 範本及實際 tool schemas 驗證 8 KiB／工具估值；若單份範本確實需要超過 8 KiB，再調升至草案 16 KiB。
 
 依據：[ticket 07 Comments](../../.scratch/mvp/issues/07-decision-d07-skill-caps.md)、[spec Open decisions](../specs/ai-research-platform-spec.md#open-decisions-product-owner)、[ADR-023](initial-adrs.md#adr-023--library-scoped-skills-tools-and-prompts-and-domain-bundles)、[prompt renderer](../../packages/agent-runtime/src/prompt.ts)。外部設計連結指向同一台電腦的相鄰資料夾，其他 checkout 需另取得該來源。

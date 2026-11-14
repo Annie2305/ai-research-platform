@@ -352,7 +352,7 @@ Simulator contract tests sit alongside these. Unit tests cover only pure logic i
 - **Registration.** Skills are registered from version-controlled bundles: `SKILL.md` plus text resources. They're immutable, with `content_sha256`.
 - **Rendering.** Each enabled skill version in the run's snapshot is rendered **in full** into the system prompt.
 - **Required tools.** Agent Skills `allowed-tools` frontmatter is the required-tools list (PR-2.4).
-- **Size caps.** 32 KiB per skill and 96 KiB total [P], enforced when a snapshot is saved.
+- **Size caps.** D-07 confirmed 32 KiB per skill and 96 KiB total on 2026-11-14. D-09 extends the total to the complete rendered system text and makes its 96 KiB default a platform setting (ADR-023); the per-skill cap remains 32 KiB. Enforced when a snapshot is saved.
 - **Out of scope.** Binary resources and on-demand resource loading.
 
 **Consequences.**
@@ -412,6 +412,12 @@ Letting users register arbitrary tool handlers would break security invariant I-
 - **Customising.** After applying, the owner may add, remove or re-version items and change parameters. To change an item's content, a user **forks** it into workbench scope: a new item at version 1 with `forked_from` recorded. `builtin` tools can't be forked; they can only be the base of a `preset`.
 - **Snapshot schema 2.** `agent-config-snapshot/2` adds `prompts` and `bundles`, and `tools` may reference `preset` and `script` tools. Validation (PR-2.4) extends to: every reference is visible to the workbench and approved; tool `name`s are unique in the snapshot and don't shadow a `builtin` name; a `preset`'s base tool version is approved; caps hold.
 - **Authoring roles.** Owners and editors create and version workbench-scope items. Only owners save snapshots, so only an owner can put an item in front of the agent.
+- **Library caps (D-09, confirmed 2026-11-14).** Defaults: **8 KiB UTF-8 per prompt**, **96 KiB for complete rendered system text**, **32 enabled tools per snapshot**, and **100 workbench-scope item identities**. The total includes platform base text, skills and text resources, enabled system prompts, workbench instructions and rendering wrappers. Message templates count toward context when expanded and sent, not as fixed system text. D-07's 32 KiB per-skill cap stands.
+  - All four numeric defaults are platform-admin settings shared by API and worker. They may be raised later subject to model-context checks. Lowering requires a compatibility policy; changing settings never rewrites immutable snapshots. UTF-8 measurement, inclusion of system text, and no truncation are fixed rules.
+  - Count distinct identities across all four Library kinds, including withdrawn items. New versions do not consume another slot; forks do. Platform references and applying a bundle's references are not local copies. Workspace files, results and run manifests are not Library Items. Builtin/preset/script definitions exposed to the model each count as a tool; dispatchers do not add exposed tools.
+  - Reject oversized prompt versions or new/forked items over quota, preserving user edits and existing versions. Reject over-cap snapshot saves with `config_invalid` and itemized usage; never silently remove required tools. New versions of existing identities and historical reads remain available at the item-count limit.
+  - **Model headroom.** At snapshot save and first send/configuration change, count the complete system text plus exposed tool descriptions/schemas. Fixed input tokens plus the selected model's configured output reserve must be **at most 50% of its context window**, leaving at least half for conversation, evidence and tool results. Use model token counting where available; otherwise use UTF-8 bytes as a conservative token estimate and acknowledge possible over-rejection. This is not a cross-provider exact-token guarantee. Byte/count caps alone do not guarantee context fit.
+  - Continue ADR-019 admission/runtime fail-fast checks for the expanded message and conversation: `context_exceeded`, no truncation, compaction or automatic model fallback. Future implementation belongs to ticket 30 and later Library/tool tickets; approval does not mean enforcement is already implemented. Rationale and remaining validation: [D-09 decision](d-09-library-caps-proposal.md).
 - **Built-in domain content is data.** The `underfill` bundle and its items live in a version-controlled directory and are seeded on deploy, like `tool_definitions`. Platform modules still contain no domain-specific code (v0.2 dev rule 5).
 
 **Out of scope.**
@@ -421,7 +427,7 @@ Letting users register arbitrary tool handlers would break security invariant I-
 
 **Consequences.**
 - User-authored skill and prompt text reaches the system prompt. This stays inside one workbench and needs an owner's snapshot save, so it doesn't cross a tenant boundary. Platform-scope text is still admin-approved.
-- Tool definitions count against the context window. New caps are needed (decision D-09), and system prompts count toward the D-07 total.
+- Tool definitions count against the context window. D-09 is confirmed above; system prompts count toward the total and model headroom is checked independently.
 - The spec's "exactly 8 tools" (AR-4.2) now means exactly 8 `builtin` tools.
 - Script tools depend on the CPU sandbox, so they're delivered in Phase 5. Presets over simulation tools are delivered in Phase 4. Skills, prompts, bundles and the Library UI are delivered in Phase 2.
 - A workbench owner can disable `run_python` (no model-written code) and still enable a reviewed `script` tool, where the model controls only the arguments.
