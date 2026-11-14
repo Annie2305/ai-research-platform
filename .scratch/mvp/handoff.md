@@ -1,15 +1,15 @@
 # Handoff: current state
 
-**Snapshot** of the project with ticket 33 complete (2026-11-14). Read it before starting a ticket. When you finish one, **rewrite** the sections below in place so they stay true. Keep the file under 80 lines. Evidence (commands, pass counts) goes in the ticket's `## Comments`, not here. Past notes: `handoff-archive/`.
+**Snapshot** of the project with ticket 33 and its requested UX follow-up complete (2026-11-14). Read it before starting a ticket. When you finish one, **rewrite** the sections below in place so they stay true. Keep the file under 80 lines. Evidence (commands, pass counts) goes in the ticket's `## Comments`, not here. Past notes: `handoff-archive/`.
 
 ## Where things stand
 
 - **Branch** `feat/phase-2-backend` in `~/Desktop/ai-research-platform`, no remote. The Claude worktree's branch `Annie2305/claude` reaches it through `git merge --ff-only`.
 - **Done:** every ticket with `Status: done` (01–13, 30–33, 37, 40–42). Phase 1 has exited. Phase 2 still needs its exit, 14.
 - **Next:** ticket **14**. Ticket 44 has no blockers and fits before or after it.
-- **Last verification** (ticket 33): generate/typecheck/lint pass; 197 unit tests pass with 1 live-provider skip after two targeted flake reruns; mock E2E 73/73; real E2E 24/24. Exact commands/counts are in ticket 33 Comments.
+- **Last verification** (ticket 33 UX follow-up): typecheck/lint pass; 197 unit tests pass with 1 live-provider skip after the known bundle-race targeted rerun; mock E2E 76/76. Previous ticket 33 real E2E: 24/24; not repeated for this frontend-only follow-up. Exact commands/counts are in ticket 33 Comments.
 
-- **Library:** header dialog browses bundles/skills/tools/prompts, scope/versions and enabled state. Owners preview bundle changes, customise drafts and save with If-Match; provenance shows customisation and explicit updates. Owners/editors create/version/fork skills, prompts and presets; viewers read only. Chat inserts saved message templates with variables. Bundle authoring/withdrawal remains API-only. Settings preserves references. Schema 1 stays readable; new saves use schema 2. D-09 caps/headroom enforced. Contract 0.4.5 (discriminator mappings corrected); migration 0006. Presets inherit builtin authorisation and record merged inputs; forks preserve provenance. Phase 2 handlers: mock_lookup plus preset dispatcher. Underfill is 34.
+- **Library:** searchable header dialog browses bundles/skills/tools/prompts, scope/versions and enabled state. Owners preview bundle changes, customise drafts and save with If-Match; provenance shows customisation and explicit updates. Owners/editors create/version/fork skills, prompts and presets; viewers read only. Chat inserts saved templates with variables. Bundle authoring/withdrawal remains API-only. Settings owns model/instructions/parameters, preserves item references and links to Library; item switches live only in Library. Stable modal frames, opacity-only transitions and reduced-motion support replace zoom/blur. Review: `33-design-review.md`. Schema 1 stays readable; saves use schema 2. D-09 enforced. Contract 0.4.5; migration 0006. Phase 2 handlers: mock_lookup plus preset dispatcher. Underfill is 34.
 
 ## Working a ticket
 

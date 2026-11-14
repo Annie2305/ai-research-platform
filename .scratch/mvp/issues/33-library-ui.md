@@ -35,3 +35,20 @@ Validation:
 - `NEXT_DIST_DIR=.next-e2e npm run test:e2e` (full suite once): 73/73 passed.
 - `NEXT_DIST_DIR=.next-e2e E2E_DATABASE_URL=postgres://postgres@127.0.0.1:55432/arp_e2e_ticket33 E2E_REDIS_URL=redis://127.0.0.1:56379/12 npm run test:e2e:real` (full suite once): 24/24 passed. The isolated database was created for this ticket; preview services/database were untouched.
 - `git diff --check` passed; `DO_NOT_TRACK=1 trail check` reported no conflicts (historical advisory matches only).
+
+### 2026-11-14 — Settings/Library UX follow-up requested by the Product Owner
+
+Applied the explicitly requested apple-design skill to the web platform's configuration surfaces and shared dialogs. The review and HIG references are in [33-design-review.md](../33-design-review.md). This continues ticket 33; ticket 14 was not started.
+
+Removed duplicate skill/tool switches from Settings. It now owns model, instructions and response parameters, with enabled item counts and a direct Library action. Unsaved settings disable that action with explanatory copy. Snapshot references still use the existing `snapshotInput` helper. Settings fetches three resources instead of five. Library keeps all reusable-item/bundle controls, adds search and category anchors, and shows the model picker only to bootstrap an unsaved configuration.
+
+Shared dialogs use a dim overlay instead of full-screen backdrop blur, with opacity-only 160 ms open / 100 ms close transitions and no zoom. Reduced motion disables transitions. Settings and Library use stable viewport-bounded frames with fixed headers and independently scrolling content, preventing the short loading view from expanding into a large modal. Radix triggers restore keyboard focus after dismissal; cross-panel navigation suppresses restoration to the closing panel. No dependencies, contracts, API routes or backend code changed.
+
+Validation for this follow-up:
+
+- `NEXT_DIST_DIR=.next-e2e npm run test:e2e -- tests/e2e/library.spec.ts tests/e2e/settings.spec.ts`: 11/11 passed. New checks cover separated controls, unsaved-edit protection, search, delayed-load frame stability, reduced motion, no backdrop filter, narrow-screen bounds and focus restoration. Screenshots are saved in the Playwright test output.
+- `npm run typecheck` and `npm run lint`: passed. A preliminary web typecheck overlapped Next route-type regeneration during focused E2E and failed in generated `.next/types`; it passed once E2E stopped, with no generated-file edits.
+- `npm test` (full run once for this follow-up): 196 passed / 1 failed / 1 skipped. The known bundle whole-run-row comparison again raced queued→running worker changes. Targeted `npm run test -w @arp/api -- test/bundles.test.ts` passed 8/8; all 197 distinct unit tests pass after that rerun. Import-boundary checks passed in the full run.
+- Real-backend E2E was not repeated because this follow-up changes only frontend presentation and controls; the backend path is unchanged.
+- `NEXT_DIST_DIR=.next-e2e npm run test:e2e` (full run once for this follow-up): 76/76 passed. Settings and Library desktop screenshots were visually inspected; the stable-frame and focus checks also passed at 390 px viewport width.
+- `git diff --check` and `DO_NOT_TRACK=1 trail check`: passed with no conflicts (historical advisory matches only).

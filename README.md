@@ -109,6 +109,8 @@ customisation and available updates; updates require an explicit review and save
 Owners and editors can create, version and fork skills, prompts and preset tools; viewers have read-only access.
 In chat, **Insert prompt** offers approved message templates enabled in the saved configuration, asks for their
 variables and appends the filled text to the message draft. Settings continues to preserve prompt and bundle references.
+Settings contains model, instructions and response preferences; item enablement lives in Library. Its **Manage in
+Library** action opens that view after settings changes have been saved. Library includes search and section shortcuts.
 The Library uses the real API; its browser fault/permission tests use route fixtures in the mock suite.
 
 Domain Bundles use the same authoring/version/history routes with `kind: "bundle"`, `domain`, `name`, `description`,

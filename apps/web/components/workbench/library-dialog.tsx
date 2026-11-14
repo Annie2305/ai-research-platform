@@ -1,20 +1,20 @@
 "use client";
 
-import { useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { api, ApiRequestError } from "@/lib/api";
 import { itemEnabled, itemInput, libraryError, snapshotInput, toggleItem, type LibraryItem, type LibraryConfig, type Schemas, type SnapshotInput } from "@/lib/library";
 import { Button } from "@/components/ui/button";
-import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
 import { LibraryAuthor, libraryControl } from "./library-author";
 
 type Config = LibraryConfig;
 type Author = { input: Schemas["LibraryItemInput"]; itemId?: string };
 const sections = [{ kind: "bundle", name: "Bundles" }, { kind: "skill", name: "Skills" }, { kind: "tool", name: "Tools" }, { kind: "prompt", name: "Prompts" }] as const;
 
-export function LibraryDialog({ workbenchId, role, onSaved }: { workbenchId: string; role?: string; onSaved: () => void }) {
+export function LibraryDialog({ workbenchId, role, onSaved, open, onOpenChange }: { workbenchId: string; role?: string; onSaved: () => void; open: boolean; onOpenChange: (open: boolean) => void }) {
   const owner = role === "owner";
   const canAuthor = owner || role === "editor";
-  const [open, setOpen] = useState(false);
+  const [query, setQuery] = useState("");
   const [items, setItems] = useState<LibraryItem[]>([]);
   const [config, setConfig] = useState<Config | null>(null);
   const [models, setModels] = useState<Schemas["CatalogModel"][]>([]);
@@ -29,7 +29,7 @@ export function LibraryDialog({ workbenchId, role, onSaved }: { workbenchId: str
   const [conflict, setConflict] = useState(false);
   const [notice, setNotice] = useState("");
   const [itemError, setItemError] = useState<{ key: string; text: string } | null>(null);
-  async function load() {
+  const load = useCallback(async () => {
     setBusy(true); setDraft(null); setError(""); setProblems([]); setConflict(false); setReview(null); setAuthor(null); setDirty(false); setNotice(""); setItemError(null);
     try {
       const [page, current, catalogue] = await Promise.all([
@@ -42,7 +42,8 @@ export function LibraryDialog({ workbenchId, role, onSaved }: { workbenchId: str
       setDraft(current?.snapshot ? snapshotInput(current.snapshot) : { model: { catalog_entry_id: catalogue.find(m => m.status === "approved")?.id ?? "" }, parameters: {}, tools: [], skills: [], prompts: [], bundles: [] });
     } catch (e) { setError(libraryError(e)); }
     finally { setBusy(false); }
-  }
+  }, [workbenchId]);
+  useEffect(() => { if (open) { setQuery(""); void load(); } }, [open, load]);
   async function apply(item: LibraryItem) {
     if (!draft || !owner) return;
     setBusy(true); setItemError(null); setNotice("");
@@ -86,16 +87,22 @@ export function LibraryDialog({ workbenchId, role, onSaved }: { workbenchId: str
       : kind === "prompt" ? { ...common, kind, prompt_kind: "message", body: "", variables: [] }
       : { ...common, kind, tool_kind: "preset", base_tool: { tool_id: base?.item_id ?? "", version: base?.version ?? "1.0.0" }, fixed_arguments: {}, input_schema: base?.kind === "tool" ? base.input_schema : { type: "object", additionalProperties: false, properties: {} } } });
   }
-  return <Dialog open={open} onOpenChange={value => { setOpen(value); if (value) void load(); }}>
-    <Button variant="ghost" onClick={() => { setOpen(true); void load(); }}>Library</Button>
-    <DialogContent className="max-h-[85vh] overflow-y-auto sm:max-w-4xl">
-      <DialogHeader><DialogTitle>Library</DialogTitle><DialogDescription>Versioned bundles, skills, tools and prompts for this workbench. Only a saved configuration changes what chat can use.</DialogDescription></DialogHeader>
+  return <Dialog open={open} onOpenChange={onOpenChange}>
+    <DialogTrigger asChild><Button variant="ghost">Library</Button></DialogTrigger>
+    <DialogContent className="configuration-panel flex flex-col overflow-hidden sm:max-w-4xl">
+      <DialogHeader className="shrink-0 border-b pb-4 pr-8"><DialogTitle>Library</DialogTitle><DialogDescription>Discover, author and enable reusable items. Save your configuration to make them available in chat.</DialogDescription></DialogHeader>
+      <div className="shrink-0 space-y-3">
+        <input aria-label="Search Library" type="search" placeholder="Find a bundle, skill, tool or prompt…" className={libraryControl} value={query} onChange={e => setQuery(e.target.value)} />
+        <nav aria-label="Library sections" className="flex flex-wrap gap-1">{sections.map(section => <a key={section.kind} href={`#library-${section.kind}`} className="rounded-md px-3 py-1.5 text-sm text-muted-foreground hover:bg-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring">{section.name}</a>)}</nav>
+      </div>
+      <div className="configuration-scroll min-h-0 flex-1 space-y-4 overflow-y-auto pr-1">
       {(busy || notice) && <p role="status">{busy ? "Loading…" : notice}</p>}
       {error && <p role="alert" className="text-destructive">{error}</p>}
       {(conflict || (!draft && !busy)) && <Button onClick={() => void load()}>Reload Library</Button>}
       {draft && <>
+        {query.trim() && <p role="status">{items.filter(i => `${i.name} ${i.description} ${i.version} ${i.scope}`.toLowerCase().includes(query.toLowerCase().trim())).length} matching items</p>}
         <p>Saved configuration version: {config?.version ?? 0}{dirty && " · Unsaved draft"}{!owner && (canAuthor ? " · Editors can author; an owner must save the configuration." : " · Read-only")}</p>
-        {owner && <label>Draft model<select aria-label="Draft model" className={libraryControl} disabled={busy || conflict || !!review} value={draft.model.catalog_entry_id} onChange={e => { setDraft({ ...draft, model: { catalog_entry_id: e.target.value } }); setDirty(true); }}>
+        {owner && !config && <label>Initial model<select aria-label="Draft model" className={libraryControl} disabled={busy || conflict || !!review} value={draft.model.catalog_entry_id} onChange={e => { setDraft({ ...draft, model: { catalog_entry_id: e.target.value } }); setDirty(true); }}>
           {!models.some(m => m.status === "approved" && m.id === draft.model.catalog_entry_id) && <option value={draft.model.catalog_entry_id}>Choose an approved model</option>}
           {models.filter(m => m.status === "approved").map(m => <option key={m.id} value={m.id}>{m.provider_id} / {m.model_id}</option>)}
         </select></label>}
@@ -113,10 +120,10 @@ export function LibraryDialog({ workbenchId, role, onSaved }: { workbenchId: str
           <DraftChanges before={review.before} after={review.after} items={items} />
           <div className="flex gap-2"><Button disabled={busy} onClick={() => { setDraft(review.after); setReview(null); setDirty(true); setNotice("Bundle added to draft. Review enabled items, then save the configuration."); }}>Use bundle draft</Button><Button variant="outline" onClick={() => setReview(null)}>Cancel bundle changes</Button></div>
         </section>}
-        {sections.map(section => <section key={section.kind} aria-label={section.name} className="space-y-2">
+        {sections.map(section => <section key={section.kind} id={`library-${section.kind}`} aria-label={section.name} className="scroll-mt-2 space-y-2">
           <h3 className="font-semibold">{section.name}</h3>
           {!items.some(i => i.kind === section.kind) && <p className="text-muted-foreground">No {section.name.toLowerCase()} available.</p>}
-          {items.filter(i => i.kind === section.kind).map(item => {
+          {items.filter(i => i.kind === section.kind && `${i.name} ${i.description} ${i.version} ${i.scope}`.toLowerCase().includes(query.toLowerCase().trim())).map(item => {
             const key = `${item.item_id}:${item.version}`;
             const editable = itemInput(item);
             const enabled = itemEnabled(draft, item);
@@ -143,6 +150,7 @@ export function LibraryDialog({ workbenchId, role, onSaved }: { workbenchId: str
           {owner && <div className="flex gap-2"><Button disabled={!dirty || busy || conflict || !!review || !draft.model.catalog_entry_id} onClick={() => void save()}>Save configuration</Button><Button variant="outline" disabled={busy} onClick={() => void load()}>Discard draft and reload</Button></div>}
         </section>
       </>}
+      </div>
     </DialogContent>
   </Dialog>;
 }

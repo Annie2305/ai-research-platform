@@ -100,3 +100,56 @@ test("prompt picker uses saved message versions and fills repeated variables lit
   await dialog.getByRole("button", { name: "Insert into message" }).click();
   await expect(page.getByLabel("Message", { exact: true })).toHaveValue("Existing draft\nCompare $& {{baseline}} with control. Recheck $& {{baseline}}.");
 });
+
+test("Settings owns model preferences, links to Library, and Library search narrows items", async ({ page }) => {
+  await fixture(page);
+  await page.getByRole("button", { name: "Settings", exact: true }).click();
+  const settings = page.getByRole("dialog", { name: "Settings", exact: true });
+  await expect(settings.getByLabel("Model", { exact: true })).toBeVisible();
+  await expect(settings.getByRole("checkbox")).toHaveCount(0);
+  await settings.getByLabel("Workbench prompt", { exact: true }).fill("Unsaved instruction");
+  await expect(settings.getByRole("button", { name: "Manage in Library", exact: true })).toBeDisabled();
+  await settings.getByRole("button", { name: "Close", exact: true }).click();
+  await page.getByRole("button", { name: "Settings", exact: true }).click();
+  await settings.getByRole("button", { name: "Manage in Library", exact: true }).click();
+  const library = page.getByRole("dialog", { name: "Library", exact: true });
+  await expect(library.getByRole("article", { name: "Evidence skill 1.0.0", exact: true })).toBeVisible();
+  await expect(library.getByLabel("Draft model", { exact: true })).toHaveCount(0);
+  await library.getByRole("searchbox", { name: "Search Library" }).fill("Compare");
+  await expect(library.getByRole("article")).toHaveCount(1);
+  await expect(library.getByRole("article")).toContainText("Compare samples");
+  await library.getByRole("searchbox", { name: "Search Library" }).fill("no such item");
+  await expect(library.getByRole("status")).toHaveText("0 matching items");
+});
+
+for (const name of ["Settings", "Library"] as const) test(`${name} keeps its frame stable while loading and respects reduced motion`, async ({ page }, testInfo) => {
+  await fixture(page);
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  let release!: () => void;
+  const pending = new Promise<void>(resolve => { release = resolve; });
+  await page.route("**/api/v1/workbenches/*/agent-config", async route => {
+    await pending;
+    await route.fallback();
+  });
+  await page.getByRole("button", { name, exact: true }).click();
+  const dialog = page.getByRole("dialog", { name, exact: true });
+  await expect(dialog.getByRole("status")).toHaveText("Loading…");
+  const before = await dialog.boundingBox();
+  const style = await dialog.evaluate(el => ({ animation: getComputedStyle(el).animationName, transform: getComputedStyle(el).transform }));
+  expect(style.animation).toBe("none");
+  expect(style.transform).toBe("none");
+  await expect(page.locator('[data-slot="dialog-overlay"]')).toHaveCSS("backdrop-filter", "none");
+  release();
+  if (name === "Settings") await expect(dialog.getByLabel("Model", { exact: true })).toBeVisible();
+  else await expect(dialog.getByRole("article", { name: "Evidence skill 1.0.0", exact: true })).toBeVisible();
+  const after = await dialog.boundingBox();
+  expect(after).toEqual(before);
+  await page.screenshot({ path: testInfo.outputPath(`${name.toLowerCase()}.png`) });
+  await page.setViewportSize({ width: 390, height: 720 });
+  const compact = await dialog.boundingBox();
+  expect(compact!.x).toBeGreaterThanOrEqual(0);
+  expect(compact!.x + compact!.width).toBeLessThanOrEqual(390);
+  await dialog.getByRole("button", { name: "Close", exact: true }).click();
+  await expect(dialog).toHaveCount(0);
+  await expect(page.getByRole("button", { name, exact: true })).toBeFocused();
+});

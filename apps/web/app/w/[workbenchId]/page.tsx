@@ -27,6 +27,7 @@ export default function WorkbenchPage() {
   const { workbenchId } = useParams<{ workbenchId: string }>();
   const router = useRouter();
   const [state, setState] = useState<State>({ kind: "loading" });
+  const [configurationView, setConfigurationView] = useState<"settings" | "library" | null>(null);
   const viewerTabs = useViewerTabs(workbenchId);
   const [confirmLeave, setConfirmLeave] = useState<((discard: boolean) => void) | null>(null);
   const confirmNavigation = () => {
@@ -118,8 +119,8 @@ export default function WorkbenchPage() {
             </DialogContent>
           </Dialog>
           <span className="text-xs text-muted-foreground" data-testid="current-role">{current.my_role}</span>
-          <SettingsDialog key={current.id} workbenchId={current.id} owner={current.my_role === "owner"} />
-          <LibraryDialog key={`library:${current.id}`} workbenchId={current.id} role={current.my_role} onSaved={bumpSessions} />
+          <SettingsDialog key={current.id} workbenchId={current.id} owner={current.my_role === "owner"} open={configurationView === "settings"} onOpenChange={open => setConfigurationView(open ? "settings" : null)} onOpenLibrary={() => setConfigurationView("library")} />
+          <LibraryDialog key={`library:${current.id}`} workbenchId={current.id} role={current.my_role} onSaved={bumpSessions} open={configurationView === "library"} onOpenChange={open => setConfigurationView(open ? "library" : null)} />
         </>
       }
       explorer={(

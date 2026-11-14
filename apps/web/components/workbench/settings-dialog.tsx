@@ -1,39 +1,43 @@
 "use client";
 
-import { useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type { PlatformComponents } from "@arp/shared-types";
 import { api, ApiRequestError } from "@/lib/api";
+import { snapshotInput } from "@/lib/library";
 import { Button } from "@/components/ui/button";
-import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription } from "@/components/ui/dialog";
+import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogTrigger } from "@/components/ui/dialog";
 
 type S = PlatformComponents["schemas"];
 type Input = S["AgentConfigSnapshotInput"];
-export function SettingsDialog({ workbenchId, owner }: { workbenchId: string; owner: boolean }) {
-  const [open, setOpen] = useState(false);
-  const [data, setData] = useState<{ current: S["AgentConfigVersion"]; history: S["AgentConfigVersion"][]; models: S["CatalogModel"][]; tools: S["ToolDefinition"][]; skills: S["Skill"][] } | null>(null);
+export function SettingsDialog({ workbenchId, owner, open, onOpenChange, onOpenLibrary }: { workbenchId: string; owner: boolean; open: boolean; onOpenChange: (open: boolean) => void; onOpenLibrary: () => void }) {
+  const [data, setData] = useState<{ current: S["AgentConfigVersion"]; history: S["AgentConfigVersion"][]; models: S["CatalogModel"][] } | null>(null);
   const [input, setInput] = useState<Input | null>(null);
+  const [baseline, setBaseline] = useState<Input | null>(null);
+  const switchingToLibrary = useRef(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [problems, setProblems] = useState<string[]>([]);
   const [conflict, setConflict] = useState(false);
   const [saved, setSaved] = useState(false);
-  async function load() {
+  const load = useCallback(async () => {
     setBusy(true); setError(""); setProblems([]); setConflict(false); setSaved(false); setInput(null); setData(null);
     try {
-      const [current, history, models, tools, skills] = await Promise.all([api.agentConfig(workbenchId).catch(e => { if (e instanceof ApiRequestError && e.status === 404) return { version: 0 } as S["AgentConfigVersion"]; throw e; }), api.agentConfigHistory(workbenchId), api.models(), api.tools(), api.skills()]);
+      const [current, history, models] = await Promise.all([api.agentConfig(workbenchId).catch(e => { if (e instanceof ApiRequestError && e.status === 404) return { version: 0 } as S["AgentConfigVersion"]; throw e; }), api.agentConfigHistory(workbenchId), api.models()]);
       const snapshot = current.snapshot as Input | undefined;
-      setInput(snapshot ? { model: { catalog_entry_id: snapshot.model.catalog_entry_id }, parameters: { ...snapshot.parameters }, tools: snapshot.tools.map(({ tool_id, version }) => ({ tool_id, version })), skills: snapshot.skills.map(({ skill_id, version }) => ({ skill_id, version })), limits: snapshot.limits, bundles: snapshot.bundles?.map(({ bundle_id, version }) => ({ bundle_id, version })), prompts: snapshot.prompts?.map(({ prompt_id, version }) => ({ prompt_id, version })) } : { model: { catalog_entry_id: models.find(m => m.status === "approved")?.id ?? "" }, parameters: {}, tools: [], skills: [] });
-      setData({ current, history, models, tools, skills });
+      const next = snapshot ? snapshotInput(snapshot) : { model: { catalog_entry_id: models.find(m => m.status === "approved")?.id ?? "" }, parameters: {}, tools: [], skills: [] };
+      setInput(next); setBaseline(next);
+      setData({ current, history, models });
     } catch { setError("Couldn't load agent settings. Try reloading."); }
     finally { setBusy(false); }
-  }
+  }, [workbenchId]);
+  useEffect(() => { if (open) { switchingToLibrary.current = false; void load(); } }, [open, load]);
   const fieldErrors = (field: string) => problems.filter(p => p.startsWith(field)).map(p => <p key={p} role="alert" className="text-xs text-destructive">{p}</p>);
   async function save() {
     if (!input || !data || !owner) return;
     setBusy(true); setError(""); setProblems([]); setSaved(false);
     try {
       const current = await api.saveAgentConfig(workbenchId, data.current.version ?? 0, input);
-      setData({ ...data, current, history: [current, ...data.history] }); setSaved(true);
+      setData({ ...data, current, history: [current, ...data.history] }); setBaseline(input); setSaved(true);
     } catch (e) {
       if (e instanceof ApiRequestError) {
         setConflict(e.error.code === "version_conflict");
@@ -43,10 +47,11 @@ export function SettingsDialog({ workbenchId, owner }: { workbenchId: string; ow
     } finally { setBusy(false); }
   }
   const control = "w-full rounded-md border bg-background px-3 py-2 text-sm";
-  return <Dialog open={open} onOpenChange={value => { setOpen(value); if (value) void load(); }}>
-    <Button variant="ghost" onClick={() => { setOpen(true); void load(); }}>Settings</Button>
-    <DialogContent className="max-h-[85vh] overflow-y-auto sm:max-w-2xl">
-      <DialogHeader><DialogTitle>Settings</DialogTitle><DialogDescription>Agent configuration for this workbench. Appearance is controlled by the global Dark mode button.</DialogDescription></DialogHeader>
+  return <Dialog open={open} onOpenChange={onOpenChange}>
+    <DialogTrigger asChild><Button variant="ghost">Settings</Button></DialogTrigger>
+    <DialogContent className="configuration-panel flex flex-col overflow-hidden sm:max-w-2xl" onCloseAutoFocus={event => { if (switchingToLibrary.current) event.preventDefault(); }}>
+      <DialogHeader className="shrink-0 border-b pb-4 pr-8"><DialogTitle>Settings</DialogTitle><DialogDescription>Model, instructions and response preferences for this workbench.</DialogDescription></DialogHeader>
+      <div className="configuration-scroll min-h-0 flex-1 space-y-4 overflow-y-auto pr-1">
       {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
       {(conflict || (!data && !busy)) && <Button onClick={() => void load()}>Reload settings</Button>}
       {busy && <p role="status">Loading…</p>}
@@ -60,13 +65,19 @@ export function SettingsDialog({ workbenchId, owner }: { workbenchId: string; ow
           <label className="block space-y-1 text-sm">Workbench prompt<textarea aria-label="Workbench prompt" className={control} rows={4} value={input.parameters.workbench_prompt ?? ""} onChange={e => setInput({ ...input, parameters: { ...input.parameters, workbench_prompt: e.target.value } })} />{fieldErrors("parameters.workbench_prompt")}</label>
           <label className="block space-y-1 text-sm">Maximum output tokens<input aria-label="Maximum output tokens" type="number" min={1} className={control} value={input.parameters.max_output_tokens ?? ""} onChange={e => setInput({ ...input, parameters: { ...input.parameters, max_output_tokens: e.target.value ? Number(e.target.value) : undefined } })} />{fieldErrors("parameters.max_output_tokens")}</label>
           <label className="block space-y-1 text-sm">Thinking level<select aria-label="Thinking level" className={control} value={input.parameters.thinking_level ?? ""} onChange={e => setInput({ ...input, parameters: { ...input.parameters, thinking_level: (e.target.value || undefined) as Input["parameters"]["thinking_level"] } })}><option value="">Model default</option>{["off", "minimal", "low", "medium", "high", "xhigh", "max"].map(x => <option key={x}>{x}</option>)}</select>{fieldErrors("parameters.thinking_level")}</label>
-          <fieldset><legend className="mb-2 text-sm font-medium">Tools</legend>{data.tools.map(t => <label key={`${t.tool_id}:${t.version}`} className="flex gap-2 py-1 text-sm"><input type="checkbox" disabled={t.status !== "approved"} checked={input.tools.some(x => x.tool_id === t.tool_id && x.version === t.version)} onChange={e => setInput({ ...input, tools: [...input.tools.filter(x => x.tool_id !== t.tool_id), ...(e.target.checked ? [{ tool_id: t.tool_id!, version: t.version! }] : [])] })} />{t.tool_id} · {t.version} — {t.description}</label>)}{input.tools.filter(t => !data.tools.some(x => x.tool_id === t.tool_id && x.version === t.version)).map(t => <p key={t.tool_id} className="text-sm">{t.tool_id} · {t.version} (currently enabled; unavailable in catalogue)</p>)}{fieldErrors("tools")}</fieldset>
-          <fieldset><legend className="mb-2 text-sm font-medium">Skills</legend>{data.skills.length === 0 && <p className="text-sm text-muted-foreground">No skills available.</p>}{data.skills.map(s => <label key={`${s.skill_id}:${s.version}`} className="flex gap-2 py-1 text-sm"><input type="checkbox" disabled={s.status !== "approved"} checked={input.skills.some(x => x.skill_id === s.skill_id && x.version === s.version)} onChange={e => setInput({ ...input, skills: [...input.skills.filter(x => x.skill_id !== s.skill_id), ...(e.target.checked ? [{ skill_id: s.skill_id!, version: s.version! }] : [])] })} />{s.name ?? s.skill_id} · {s.version} — {s.description}</label>)}{input.skills.filter(t => !data.skills.some(x => x.skill_id === t.skill_id && x.version === t.version)).map(t => <p key={t.skill_id} className="text-sm">{t.skill_id} · {t.version} (currently enabled; unavailable in catalogue)</p>)}{fieldErrors("skills")}</fieldset>
         </fieldset>
+        <section aria-label="Library configuration" className="space-y-2 rounded-lg border bg-muted/30 p-4">
+          <h3 className="font-medium">Skills, tools and prompts</h3>
+          <p className="text-sm text-muted-foreground">{input.skills.length} skills · {input.tools.length} tools · {input.prompts?.length ?? 0} prompts enabled. Manage reusable items and bundles in the Library.</p>
+          {fieldErrors("tools")}{fieldErrors("skills")}{fieldErrors("prompts")}{fieldErrors("bundles")}
+          <Button type="button" variant="outline" disabled={busy || JSON.stringify(input) !== JSON.stringify(baseline)} onClick={() => { switchingToLibrary.current = true; onOpenLibrary(); }}>Manage in Library</Button>
+          <p className="text-xs text-muted-foreground">Save any settings changes before switching.</p>
+        </section>
         {owner && <Button type="submit" disabled={busy || conflict || !input.model.catalog_entry_id}>Save new version</Button>}
         {saved && <p role="status">Configuration saved.</p>}
         <section aria-label="Version history"><h3 className="text-sm font-semibold">Version history</h3><ol className="mt-2 space-y-2 text-xs text-muted-foreground">{data.history.map(v => <li key={v.id}>Version {v.version} · {v.created_at}</li>)}</ol></section>
       </form>}
+      </div>
     </DialogContent>
   </Dialog>;
 }
