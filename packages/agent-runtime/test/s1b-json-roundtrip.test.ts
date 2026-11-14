@@ -34,14 +34,21 @@ function listFilesTool(): AgentTool<any> {
   };
 }
 
-/** Undefined-valued keys Pi is known to emit; JSON drops them, which is harmless for optional fields. */
-const KNOWN_UNDEFINED = /^\$\[\d+\]\.(usage)$/;
+/**
+ * The only undefined-valued key Pi is known to emit: `usage` on a tool-result message. JSON drops it, which is
+ * harmless because the field is optional there. The same key on any other role would be a loss.
+ */
+const KNOWN_UNDEFINED = /^\$\[(\d+)\]\.usage$/;
 
 function expectLosslessRoundTrip(messages: AgentMessage[]): void {
   const once = jsonRoundTrip(messages);
   expect(once).toEqual(messages);
   expect(JSON.stringify(jsonRoundTrip(once))).toBe(JSON.stringify(once));
-  for (const path of undefinedPaths(messages)) expect(path).toMatch(KNOWN_UNDEFINED);
+  for (const path of undefinedPaths(messages)) {
+    const match = KNOWN_UNDEFINED.exec(path);
+    expect(match, path).not.toBeNull();
+    expect(messages[Number(match![1])]!.role, path).toBe("toolResult");
+  }
 }
 
 /** The provider request produced when a new Agent resumes from `messages`. */

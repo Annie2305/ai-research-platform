@@ -7,6 +7,8 @@ export class ApiProblem extends Error {
     readonly code: ErrorCode,
     message: string,
     readonly details?: Record<string, unknown>,
+    /** Sent as the envelope's `retryable` when set. */
+    readonly retryable?: boolean,
   ) {
     super(message);
   }

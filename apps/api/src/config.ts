@@ -18,6 +18,8 @@ export interface ApiConfig {
   /** Subject used when a request carries no `x-dev-user` header; unauthenticated if unset. */
   devAuthDefaultSubject: string | undefined;
   databaseUrl: string;
+  /** Agent queue and run event streams (ADR-001, ADR-008). */
+  redisUrl: string;
   host: string;
   port: number;
 }
@@ -41,6 +43,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ApiConfig {
   const databaseUrl = env.DATABASE_URL?.trim();
   if (!databaseUrl) throw new ConfigError("DATABASE_URL is required.");
 
+  const redisUrl = env.REDIS_URL?.trim();
+  if (!redisUrl) throw new ConfigError("REDIS_URL is required.");
+
   const port = Number(env.API_PORT ?? 8080);
   if (!Number.isInteger(port) || port < 0 || port > 65535) throw new ConfigError(`API_PORT must be a port number (got ${env.API_PORT}).`);
 
@@ -50,6 +55,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ApiConfig {
     authMode: "dev",
     devAuthDefaultSubject: subject,
     databaseUrl,
+    redisUrl,
     host: env.API_HOST?.trim() || "0.0.0.0",
     port,
   };

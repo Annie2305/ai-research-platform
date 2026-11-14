@@ -1,7 +1,12 @@
 import { randomUUID } from "node:crypto";
+import type { Queue } from "bullmq";
 import Fastify, { type FastifyError, type FastifyInstance, type FastifyServerOptions } from "fastify";
+import type { Redis } from "ioredis";
 import type pg from "pg";
 import type { User } from "@arp/shared-types";
+import type { AgentRunJob } from "./agent/redis.ts";
+import { Chat } from "./chat/chat.ts";
+import { streamRunEvents } from "./chat/run-events.ts";
 import { ApiProblem, envelope, validationFailed } from "./errors.ts";
 import type { Authenticator, Principal } from "./identity/dev-auth.ts";
 import { Workbenches } from "./workbench/workbenches.ts";
@@ -14,6 +19,10 @@ declare module "fastify" {
 
 export interface AppDeps {
   pool: pg.Pool;
+  /** Reads run event streams (SSE); each SSE connection duplicates it. */
+  redis: Redis;
+  /** The agent-run queue (BullMQ) the agent-worker consumes. */
+  agentQueue: Queue<AgentRunJob>;
   authenticate: Authenticator;
   logger?: FastifyServerOptions["logger"];
 }
@@ -25,7 +34,7 @@ const INBOUND_REQUEST_ID = /^[A-Za-z0-9._:-]{1,128}$/;
  * The app API listener (component-architecture §1). Conventions from the contract header:
  * every response carries `X-Request-Id`, errors use the `Error` envelope, and every `/api/v1` route is authenticated.
  */
-export function buildApp({ pool, authenticate, logger = false }: AppDeps): FastifyInstance {
+export function buildApp({ pool, redis, agentQueue, authenticate, logger = false }: AppDeps): FastifyInstance {
   const app = Fastify({
     logger,
     requestIdHeader: false,
@@ -34,6 +43,8 @@ export function buildApp({ pool, authenticate, logger = false }: AppDeps): Fasti
       return typeof inbound === "string" && INBOUND_REQUEST_ID.test(inbound) ? inbound : randomUUID();
     },
     bodyLimit: 1024 * 1024,
+    // Long-lived SSE responses must not hold up shutdown; clients reconnect with Last-Event-ID.
+    forceCloseConnections: true,
     // Reject unknown body properties (contract `additionalProperties: false`) instead of silently dropping them,
     // and never coerce types.
     ajv: { customOptions: { removeAdditional: false, coerceTypes: false, useDefaults: false } },
@@ -50,7 +61,8 @@ export function buildApp({ pool, authenticate, logger = false }: AppDeps): Fasti
 
   app.setErrorHandler((err: FastifyError | ApiProblem, req, reply) => {
     if (err instanceof ApiProblem) {
-      return reply.status(err.status).send(envelope(err.code, err.message, req.id, err.details));
+      const body = envelope(err.code, err.message, req.id, err.details);
+      return reply.status(err.status).send(err.retryable === undefined ? body : { ...body, retryable: err.retryable });
     }
     if (err.validation) {
       const issues = err.validation.map((v) => ({ at: v.instancePath || err.validationContext, problem: v.message }));
@@ -83,6 +95,7 @@ export function buildApp({ pool, authenticate, logger = false }: AppDeps): Fasti
         req.principal = await authenticate(req.headers);
       });
       registerRoutes(v1, new Workbenches(pool));
+      registerChatRoutes(v1, new Chat(pool, agentQueue), redis);
     },
     { prefix: "/api/v1" },
   );
@@ -141,4 +154,87 @@ function registerRoutes(v1: FastifyInstance, workbenches: Workbenches) {
     },
     async (req) => workbenches.update(me(req).id, req.params.workbenchId, req.body),
   );
+}
+
+const limitOf = (raw: string | undefined) => {
+  const limit = raw === undefined ? 50 : Number(raw);
+  if (!Number.isInteger(limit) || limit < 1 || limit > 200) throw validationFailed("limit must be an integer from 1 to 200", { field: "limit" });
+  return limit;
+};
+
+/** Chat sessions, messages and agent runs (contract tags `sessions` and `agent-runs`; ticket 10). */
+function registerChatRoutes(v1: FastifyInstance, chat: Chat, redis: Redis) {
+  const titleSchema = { type: "string", maxLength: 200 } as const;
+
+  v1.get<{ Params: { workbenchId: string } }>("/workbenches/:workbenchId/sessions", async (req) => chat.listSessions(me(req).id, req.params.workbenchId));
+
+  v1.post<{ Body: { workbench_id: string; title?: string } }>(
+    "/sessions",
+    {
+      schema: {
+        headers: idempotencyHeaders,
+        body: {
+          type: "object",
+          required: ["workbench_id"],
+          additionalProperties: false,
+          properties: { workbench_id: { type: "string" }, title: titleSchema },
+        },
+      },
+    },
+    async (req, reply) => reply.status(201).send(await chat.createSession(me(req).id, req.body.workbench_id, req.body.title)),
+  );
+
+  v1.get<{ Params: { sessionId: string } }>("/sessions/:sessionId", async (req) => chat.getSession(me(req).id, req.params.sessionId));
+
+  v1.patch<{ Params: { sessionId: string }; Body: { title: string } }>(
+    "/sessions/:sessionId",
+    {
+      schema: {
+        body: { type: "object", required: ["title"], additionalProperties: false, properties: { title: { type: "string", minLength: 1, maxLength: 200 } } },
+      },
+    },
+    async (req) => chat.renameSession(me(req).id, req.params.sessionId, req.body.title),
+  );
+
+  v1.delete<{ Params: { sessionId: string } }>("/sessions/:sessionId", async (req, reply) => {
+    await chat.deleteSession(me(req).id, req.params.sessionId);
+    return reply.status(204).send();
+  });
+
+  v1.get<{ Params: { sessionId: string }; Querystring: { cursor?: string; limit?: string } }>(
+    "/sessions/:sessionId/transcript",
+    { schema: { querystring: { type: "object", properties: { cursor: { type: "string" }, limit: { type: "string" } } } } },
+    async (req) => chat.transcript(me(req).id, req.params.sessionId, { cursor: req.query.cursor, limit: limitOf(req.query.limit) }),
+  );
+
+  v1.post<{ Params: { sessionId: string }; Body: { text: string; file_refs?: { version_id: string }[] } }>(
+    "/sessions/:sessionId/messages",
+    {
+      schema: {
+        headers: idempotencyHeaders,
+        body: {
+          type: "object",
+          required: ["text"],
+          additionalProperties: false,
+          properties: {
+            text: { type: "string", minLength: 1, maxLength: 100_000 },
+            file_refs: {
+              type: "array",
+              maxItems: 20,
+              items: { type: "object", required: ["version_id"], properties: { version_id: { type: "string" } } },
+            },
+          },
+        },
+      },
+    },
+    async (req, reply) => {
+      // File references need the storage module (Phase 3); refuse them rather than drop them silently.
+      if (req.body.file_refs?.length) throw validationFailed("file_refs are not supported yet", { field: "file_refs" });
+      return reply.status(202).send(await chat.sendMessage(me(req).id, req.params.sessionId, req.body.text, req.id));
+    },
+  );
+
+  v1.get<{ Params: { runId: string } }>("/agent-runs/:runId", async (req) => chat.getRun(me(req).id, req.params.runId));
+
+  v1.get<{ Params: { runId: string } }>("/agent-runs/:runId/events", async (req, reply) => streamRunEvents({ chat, redis }, req, reply, me(req).id));
 }

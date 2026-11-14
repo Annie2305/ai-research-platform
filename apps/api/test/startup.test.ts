@@ -2,6 +2,7 @@ import { spawn } from "node:child_process";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import { describe, expect, inject, it } from "vitest";
+import { createAgentRunQueue, createRedis } from "../src/agent/redis.ts";
 import { ConfigError, loadConfig } from "../src/config.ts";
 import { migrateUp } from "../src/db/migrate.ts";
 import { createPool } from "../src/db/pool.ts";
@@ -30,7 +31,7 @@ function runApi(env: Record<string, string>) {
 describe("dev auth kill switch", () => {
   for (const deploymentEnv of ["production", "staging", "pilot", "", "LOCAL"]) {
     it(`refuses to start with AUTH_MODE=dev and DEPLOYMENT_ENV=${JSON.stringify(deploymentEnv)}`, async () => {
-      const env: Record<string, string> = { AUTH_MODE: "dev", DATABASE_URL: inject("databaseUrl"), API_PORT: String(await freePort()) };
+      const env: Record<string, string> = { AUTH_MODE: "dev", DATABASE_URL: inject("databaseUrl"), REDIS_URL: inject("redisUrl"), API_PORT: String(await freePort()) };
       if (deploymentEnv) env.DEPLOYMENT_ENV = deploymentEnv;
       const api = runApi(env);
       expect(await api.exited).toBe(78);
@@ -46,7 +47,14 @@ describe("dev auth kill switch", () => {
   for (const deploymentEnv of ["local", "ci"]) {
     it(`starts with dev auth in ${deploymentEnv} and serves /healthz`, async () => {
       const port = await freePort();
-      const api = runApi({ AUTH_MODE: "dev", DEPLOYMENT_ENV: deploymentEnv, DATABASE_URL: inject("databaseUrl"), API_PORT: String(port), API_HOST: "127.0.0.1" });
+      const api = runApi({
+        AUTH_MODE: "dev",
+        DEPLOYMENT_ENV: deploymentEnv,
+        DATABASE_URL: inject("databaseUrl"),
+        REDIS_URL: inject("redisUrl"),
+        API_PORT: String(port),
+        API_HOST: "127.0.0.1",
+      });
       try {
         let res: Response | undefined;
         for (let i = 0; i < 100 && !res; i++) {
@@ -67,13 +75,17 @@ describe("health", () => {
   it("returns 503 in the error envelope when PostgreSQL is unreachable", async () => {
     const { buildApp } = await import("../src/app.ts");
     const pool = createPool(`postgres://postgres@127.0.0.1:${await freePort()}/none`);
-    const app = buildApp({ pool, authenticate: async () => ({ id: "x", display_name: "x", is_platform_admin: false }) });
+    const redis = createRedis(inject("redisUrl"), "test-health");
+    const agentQueue = createAgentRunQueue(redis);
+    const app = buildApp({ pool, redis, agentQueue, authenticate: async () => ({ id: "x", display_name: "x", is_platform_admin: false }) });
     try {
       const res = await app.inject({ method: "GET", url: "/healthz" });
       expect(res.statusCode).toBe(503);
       expect(res.json()).toMatchObject({ code: "internal", retryable: true, request_id: res.headers["x-request-id"] });
     } finally {
       await app.close();
+      await agentQueue.close();
+      redis.disconnect();
       await pool.end();
     }
   });
@@ -85,7 +97,10 @@ describe("migrations (AR-9.1)", () => {
     try {
       expect(await migrateUp(pool)).toEqual([]);
       const { rows } = await pool.query("SELECT version, name FROM schema_migrations ORDER BY version");
-      expect(rows).toEqual([{ version: "0001", name: "0001_identity_and_workbenches.sql" }]);
+      expect(rows).toEqual([
+        { version: "0001", name: "0001_identity_and_workbenches.sql" },
+        { version: "0002", name: "0002_sessions_transcripts_runs.sql" },
+      ]);
     } finally {
       await pool.end();
     }

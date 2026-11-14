@@ -11,6 +11,9 @@ import { recordEvents, seededRandom, textOf, withoutTimings } from "./helpers.ts
 
 const RUNS = 20;
 
+/** Provider requests and tool executions of every run, in the order they happened (`request:3`, `tool:3`). */
+const activityLog: string[] = [];
+
 /** The response depends only on the request's own transcript, so cross-talk would show. */
 function respond({ context }: ScriptedRequest): ScriptedResponse {
   const messages = context.messages;
@@ -18,6 +21,7 @@ function respond({ context }: ScriptedRequest): ScriptedResponse {
   const runTag = user ? textOf(user as AgentMessage).match(/run-\d+/)?.[0] : undefined;
   const last = messages[messages.length - 1];
   if (!runTag) return { content: [{ type: "text", text: "no run tag" }] };
+  activityLog.push(`request:${runTag.slice(4)}`);
   if (last?.role === "toolResult") {
     return { content: [{ type: "text", text: `final ${runTag}: ${textOf(last as AgentMessage)}` }], usage: { input: 20, output: 5 } };
   }
@@ -38,7 +42,20 @@ interface RunResult {
   stream: ScriptedStreamFn;
 }
 
-const globalLog: string[] = [];
+/**
+ * Runs whose own activity (first provider request to last provider request) has another run's provider request or
+ * tool execution logged in between. A global lock inside Pi that serialised runs would make this zero.
+ */
+function interleavedRuns(log: string[]): number {
+  let count = 0;
+  for (let i = 0; i < RUNS; i++) {
+    const own = log.flatMap((entry, at) => (entry.endsWith(`:${i}`) ? [at] : []));
+    const first = own[0]!;
+    const last = own[own.length - 1]!;
+    if (log.slice(first + 1, last).some((entry) => !entry.endsWith(`:${i}`))) count++;
+  }
+  return count;
+}
 
 async function runOne(index: number, jitter: boolean): Promise<RunResult> {
   const random = seededRandom(1000 + index);
@@ -50,6 +67,7 @@ async function runOne(index: number, jitter: boolean): Promise<RunResult> {
     parameters: { type: "object", properties: { runTag: { type: "string" }, n: { type: "number" } }, required: ["runTag", "n"] },
     execute: async (_id, params: { runTag: string; n: number }) => {
       toolArgs.push(params);
+      activityLog.push(`tool:${index}`);
       if (jitter) await new Promise((r) => setTimeout(r, Math.floor(random() * 15)));
       return { content: [{ type: "text", text: `echo:${params.runTag}:${params.n * 2}` }], details: { n: params.n } };
     },
@@ -64,22 +82,19 @@ async function runOne(index: number, jitter: boolean): Promise<RunResult> {
     sessionId: `session-${index}`,
   });
   const events = recordEvents(agent);
-  agent.subscribe((e) => {
-    if (e.type === "agent_start" || e.type === "agent_end") globalLog.push(`${e.type}:${index}`);
-  });
   await agent.prompt(`Please process run-${index}`);
   return { messages: agent.state.messages, eventTypes: events.map((e) => e.type), toolArgs, stream };
 }
 
 describe("S-1a: concurrent Agents in one process", () => {
   it("20 concurrent scripted runs produce independent, correct transcripts", async () => {
-    globalLog.length = 0;
+    activityLog.length = 0;
     const concurrent = await Promise.all(Array.from({ length: RUNS }, (_, i) => runOne(i, true)));
 
-    // The runs really overlapped: some run started before another had ended.
-    const firstEnd = globalLog.findIndex((l) => l.startsWith("agent_end"));
-    const startsBeforeFirstEnd = globalLog.slice(0, firstEnd).filter((l) => l.startsWith("agent_start")).length;
-    expect(startsBeforeFirstEnd).toBeGreaterThan(1);
+    // The runs really interleaved: each run logs request, tool, request, and for most runs another run's provider
+    // request or tool execution happened between two of its own (ticket 08 review follow-up).
+    expect(activityLog).toHaveLength(RUNS * 3);
+    expect(interleavedRuns(activityLog)).toBeGreaterThanOrEqual(RUNS / 2);
 
     const sequential: RunResult[] = [];
     for (let i = 0; i < RUNS; i++) sequential.push(await runOne(i, false));

@@ -1,8 +1,9 @@
 /**
  * ADR-012: only `@arp/agent-runtime` may import Pi (`@earendil-works/*`).
  *
- * Interim guard until ticket 10 adds the repository lint rule (`no-restricted-imports`); the
- * repository has no linter yet. Scans source files of every other workspace.
+ * The repository lint rule (`npm run lint`, eslint.config.mjs, ticket 10) enforces this on imports;
+ * this test stays as an independent second guard and also checks package manifests. Scans source
+ * files of every other workspace.
  */
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join, relative } from "node:path";

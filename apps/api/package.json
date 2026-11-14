@@ -2,21 +2,27 @@
   "name": "@arp/api",
   "private": true,
   "type": "module",
-  "description": "Platform API (Phase 2): identity, workbenches and membership authorisation against PostgreSQL. Routes follow docs/api/platform-api.openapi.yaml.",
+  "description": "Platform API and agent-worker (Phase 2): identity, workbenches, membership authorisation, chat sessions and agent runs against PostgreSQL and Redis. Routes follow docs/api/platform-api.openapi.yaml.",
   "scripts": {
     "start": "tsx src/main.ts",
     "dev": "tsx watch src/main.ts",
+    "worker": "tsx src/agent-worker/main.ts",
+    "dev:worker": "tsx watch src/agent-worker/main.ts",
     "db:migrate": "tsx src/cli/migrate.ts up",
     "db:reset": "tsx src/cli/migrate.ts reset",
     "db:seed": "tsx src/cli/seed-dev.ts",
     "db:local": "tsx scripts/db-local.ts",
+    "redis:local": "tsx scripts/redis-local.ts",
     "e2e:serve": "tsx src/cli/migrate.ts reset && tsx src/cli/seed-dev.ts && tsx src/main.ts",
     "test": "vitest run",
     "typecheck": "tsc -p tsconfig.json"
   },
   "dependencies": {
+    "@arp/agent-runtime": "*",
     "@arp/shared-types": "*",
+    "bullmq": "5.81.5",
     "fastify": "5.12.7",
+    "ioredis": "5.11.1",
     "pg": "8.23.1",
     "tsx": "4.23.15"
   },

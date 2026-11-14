@@ -1,3 +1,4 @@
+import { createAgentRunQueue, createRedis } from "./agent/redis.ts";
 import { buildApp } from "./app.ts";
 import { ConfigError, loadConfig } from "./config.ts";
 import { createPool } from "./db/pool.ts";
@@ -17,8 +18,12 @@ async function main() {
   }
 
   const pool = createPool(config.databaseUrl);
+  const redis = createRedis(config.redisUrl, "api");
+  const agentQueue = createAgentRunQueue(createRedis(config.redisUrl, "api-queue"));
   const app = buildApp({
     pool,
+    redis,
+    agentQueue,
     authenticate: createDevAuthenticator(pool, config.devAuthDefaultSubject),
     logger: { level: process.env.LOG_LEVEL ?? "info" },
   });
@@ -26,6 +31,8 @@ async function main() {
   const shutdown = async (signal: string) => {
     app.log.info(`${signal}: shutting down`);
     await app.close();
+    await agentQueue.close();
+    redis.disconnect();
     await pool.end();
     process.exit(0);
   };

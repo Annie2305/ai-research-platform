@@ -2,6 +2,9 @@ import type { AddressInfo } from "node:net";
 import type { FastifyInstance } from "fastify";
 import type pg from "pg";
 import { inject } from "vitest";
+import type { Queue } from "bullmq";
+import type { Redis } from "ioredis";
+import { createAgentRunQueue, createRedis, type AgentRunJob } from "../src/agent/redis.ts";
 import { buildApp } from "../src/app.ts";
 import { createPool } from "../src/db/pool.ts";
 import { createDevAuthenticator } from "../src/identity/dev-auth.ts";
@@ -12,22 +15,32 @@ export const unique = (prefix: string) => `${prefix}-${Date.now().toString(36)}$
 export interface TestServer {
   app: FastifyInstance;
   pool: pg.Pool;
+  redis: Redis;
+  agentQueue: Queue<AgentRunJob>;
   base: string;
   close: () => Promise<void>;
 }
 
-/** The real app on a real port against the run's PostgreSQL database. No default dev user. */
+/** The real app on a real port against the run's PostgreSQL database and Redis. No default dev user. */
 export async function startServer(): Promise<TestServer> {
   const pool = createPool(inject("databaseUrl"));
-  const app = buildApp({ pool, authenticate: createDevAuthenticator(pool, undefined) });
+  const redis = createRedis(inject("redisUrl"), "test-api");
+  const queueConnection = createRedis(inject("redisUrl"), "test-api-queue");
+  const agentQueue = createAgentRunQueue(queueConnection);
+  const app = buildApp({ pool, redis, agentQueue, authenticate: createDevAuthenticator(pool, undefined) });
   await app.listen({ host: "127.0.0.1", port: 0 });
   const base = `http://127.0.0.1:${(app.server.address() as AddressInfo).port}`;
   return {
     app,
     pool,
+    redis,
+    agentQueue,
     base,
     close: async () => {
       await app.close();
+      await agentQueue.close();
+      queueConnection.disconnect();
+      redis.disconnect();
       await pool.end();
     },
   };
@@ -53,4 +66,79 @@ export async function call(base: string, method: string, path: string, opts: Cal
   const res = await fetch(base + path, { method, headers, body });
   const text = await res.text();
   return { status: res.status, headers: res.headers, json: text ? (JSON.parse(text) as any) : undefined };
+}
+
+export interface SseEvent {
+  id: string | null;
+  event: { type: string; run_id: string; data?: Record<string, any> };
+}
+
+/**
+ * Reads an SSE response until the server ends it, `stop` returns true (the client then disconnects), or the timeout.
+ * Returns the parsed events and whether the server closed the stream.
+ */
+export async function readSse(
+  url: string,
+  opts: { as?: string; lastEventId?: string; stop?: (events: SseEvent[]) => boolean; timeoutMs?: number } = {},
+): Promise<{ status: number; headers: Headers; events: SseEvent[]; serverClosed: boolean }> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), opts.timeoutMs ?? 15_000);
+  const headers: Record<string, string> = { accept: "text/event-stream" };
+  if (opts.as) headers["x-dev-user"] = opts.as;
+  if (opts.lastEventId !== undefined) headers["last-event-id"] = opts.lastEventId;
+  const events: SseEvent[] = [];
+  let serverClosed = false;
+  const res = await fetch(url, { headers, signal: controller.signal });
+  if (!res.ok || !res.body) {
+    clearTimeout(timer);
+    return { status: res.status, headers: res.headers, events, serverClosed: true };
+  }
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) {
+        serverClosed = true;
+        break;
+      }
+      buffer += decoder.decode(value, { stream: true });
+      let sep: number;
+      let stopped = false;
+      while ((sep = buffer.indexOf("\n\n")) >= 0) {
+        const block = buffer.slice(0, sep);
+        buffer = buffer.slice(sep + 2);
+        let id: string | null = null;
+        const data: string[] = [];
+        for (const line of block.split("\n")) {
+          if (line.startsWith("id: ")) id = line.slice(4);
+          else if (line.startsWith("data: ")) data.push(line.slice(6));
+        }
+        if (data.length) events.push({ id, event: JSON.parse(data.join("\n")) });
+        if (opts.stop?.(events)) {
+          stopped = true;
+          break;
+        }
+      }
+      if (stopped) break;
+    }
+  } catch (e) {
+    if (!controller.signal.aborted) throw e;
+  } finally {
+    clearTimeout(timer);
+    controller.abort(); // disconnect (a no-op if the server already ended the response)
+  }
+  return { status: res.status, headers: res.headers, events, serverClosed };
+}
+
+/** Polls `fn` until it returns a truthy value. */
+export async function waitFor<T>(fn: () => Promise<T | undefined | null | false>, timeoutMs = 10_000): Promise<T> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const value = await fn();
+    if (value) return value;
+    if (Date.now() > deadline) throw new Error("waitFor: timed out");
+    await new Promise((r) => setTimeout(r, 25));
+  }
 }
