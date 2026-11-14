@@ -83,12 +83,12 @@ without a snapshot can't start runs (`config_invalid`).
   `ARP_LIVE_GOOGLE=1 GOOGLE_API_KEY=… npm test -w @arp/api -- live-google`. Provider requests that fail before any
   output (Gemma 4 returns HTTP 500 on roughly 40% of first attempts) are retried up to 3 times; agent runs never are.
 
-### Library API (ticket 30)
+### Library API (tickets 30–31)
 
 Library skills and prompts are immutable versions in platform scope (admin-authored) or one workbench's scope
 (owner/editor-authored). A viewer can read its workbench's Library but cannot author or withdraw content.
 
-- `GET/POST /api/v1/workbenches/{id}/library/items`: list platform plus local versions, or create a local skill/prompt.
+- `GET/POST /api/v1/workbenches/{id}/library/items`: list platform plus local versions, or create a local skill/prompt/bundle.
   A skill supplies `kind: "skill"`, `name`, `description`, `version`, `body_md`, optional `text_resources` and
   `allowed_tools`. A prompt supplies `kind: "prompt"`, `prompt_kind: "system" | "message"`, `name`, `description`,
   `version`, `body` and optional `variables` (named `{{variables}}` in message templates).
@@ -103,7 +103,25 @@ Library skills and prompts are immutable versions in platform scope (admin-autho
 An owner enables prompt versions by adding `prompts: [{ prompt_id, version }]` to a normal snapshot save. New saves
 use `agent-config-snapshot/2`; schema 1 remains readable. Rendering order is base → skills → Library system prompts
 → workbench instructions. Message templates are returned by the API and never rendered into the system prompt.
-Existing Settings preserves prompt references; Library authoring and template insertion UI arrive in ticket 33.
+Existing Settings preserves prompt and bundle references; Library authoring and template insertion UI arrive in ticket 33.
+
+Domain Bundles use the same authoring/version/history routes with `kind: "bundle"`, `domain`, `name`, `description`,
+`version` and `manifest: { skills: [], tools: [], prompts: [], parameters?, limits? }`. Every reference must be
+approved and visible to the bundle scope; platform bundles cannot reference local or restricted platform items.
+Manifests contain no model or nested bundles. The real underfill content is delivered in ticket 34.
+
+An owner calls `POST /api/v1/workbenches/{id}/library/items/{itemId}/apply` with `{ version, draft? }`.
+It merges into the supplied unsaved draft or the current snapshot and returns `{ draft, base_etag }`; it saves nothing.
+Before the first snapshot, supply a draft with a model. Matching item identities are replaced at the requested
+version, distinct identities are retained, and bundle defaults override matching parameters/limits. Tool-name
+collisions and normal snapshot validation failures return `config_invalid`. Save the returned draft with normal
+`PUT .../agent-config` and `If-Match: <base_etag>`. Sequential applications retain both bundle references.
+
+The server computes each saved `bundles: [{ bundle_id, version, customised }]`: removing/re-versioning a manifest
+item means `true`; additions and parameter changes alone do not. Publishing a newer version never changes a saved
+snapshot or run. `GET .../agent-config/bundle-updates` reports the highest approved numeric semver and whether an
+update is available. Applying that version is explicit. Withdrawing a bundle blocks future apply/save, while
+existing runs continue using copied item references (individual item withdrawal still blocks new runs).
 
 D-09 limits are deployment settings. Set the **same values for API and agent-worker**, then restart both:
 

@@ -1,3 +1,4 @@
+import { snapshotInputSchema } from "./agent-config/schema.ts";
 import { randomUUID } from "node:crypto";
 import type { Queue } from "bullmq";
 import Fastify, { type FastifyError, type FastifyInstance, type FastifyServerOptions } from "fastify";
@@ -107,7 +108,7 @@ export function buildApp({ pool, redis, agentQueue, authenticate, modelPolicy, l
       registerChatRoutes(v1, new Chat(pool, agentQueue, redis, modelPolicy, libraryCaps), redis);
       registerCatalogRoutes(v1, new Catalog(pool, modelPolicy));
       registerAgentConfigRoutes(v1, new AgentConfigs(pool, modelPolicy, libraryCaps));
-      registerLibraryRoutes(v1, new Library(pool, libraryCaps));
+      registerLibraryRoutes(v1, new Library(pool, libraryCaps), new AgentConfigs(pool, modelPolicy, libraryCaps));
     },
     { prefix: "/api/v1" },
   );
@@ -328,8 +329,6 @@ function bundlePart(contentType: string, body: Buffer): Buffer {
 
 /** Immutable agent configuration snapshots (contract tag `agent-config`, ADR-014, ticket 13). */
 function registerAgentConfigRoutes(v1: FastifyInstance, configs: AgentConfigs) {
-  const ref = { type: "object", required: ["tool_id", "version"], additionalProperties: false, properties: { tool_id: { type: "string" }, version: { type: "string" } } } as const;
-  const skillRef = { type: "object", required: ["skill_id", "version"], additionalProperties: false, properties: { skill_id: { type: "string" }, version: { type: "string" } } } as const;
 
   v1.get<{ Params: { workbenchId: string } }>("/workbenches/:workbenchId/agent-config", async (req, reply) => {
     const current = await configs.current(me(req).id, req.params.workbenchId);
@@ -341,31 +340,7 @@ function registerAgentConfigRoutes(v1: FastifyInstance, configs: AgentConfigs) {
     {
       schema: {
         headers: { type: "object", required: ["if-match"], properties: { "if-match": { type: "string", minLength: 1, maxLength: 64 } } },
-        body: {
-          type: "object",
-          required: ["model", "parameters", "tools", "skills"],
-          additionalProperties: false,
-          properties: {
-            model: { type: "object", required: ["catalog_entry_id"], additionalProperties: false, properties: { catalog_entry_id: { type: "string" } } },
-            parameters: {
-              type: "object",
-              additionalProperties: false,
-              properties: {
-                thinking_level: { type: "string", enum: ["off", "minimal", "low", "medium", "high", "xhigh", "max"] },
-                max_output_tokens: { type: "integer", minimum: 1 },
-                workbench_prompt: { type: "string" },
-              },
-            },
-            tools: { type: "array", items: ref },
-            skills: { type: "array", items: skillRef },
-            prompts: { type: "array", items: { type: "object", required: ["prompt_id", "version"], additionalProperties: false, properties: { prompt_id: { type: "string" }, version: { type: "string" } } } },
-            limits: {
-              type: "object",
-              additionalProperties: false,
-              properties: { python: { type: "object", additionalProperties: false, properties: { job_timeout_s: { type: "integer", minimum: 1 } } } },
-            },
-          },
-        },
+        body: snapshotInputSchema,
       },
     },
     async (req, reply) => {

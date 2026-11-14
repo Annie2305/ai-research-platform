@@ -1,3 +1,4 @@
+import { bundleCustomised, mergeBundle, newerVersion, resolveBundle, type BundleReference } from "../library/bundles.ts";
 import { createHash } from "node:crypto";
 import {
   DEVELOPMENT_API,
@@ -37,6 +38,7 @@ export interface SnapshotInput {
   tools: { tool_id: string; version: string }[];
   skills: { skill_id: string; version: string }[];
   prompts?: { prompt_id: string; version: string }[];
+  bundles?: BundleReference[];
   limits?: { python?: { job_timeout_s?: number } };
 }
 
@@ -47,7 +49,7 @@ export interface Snapshot {
   tools: { tool_id: string; version: string }[];
   skills: { skill_id: string; version: string; content_sha256: string }[];
   prompts?: { prompt_id: string; version: string; kind: "system" | "message"; content_sha256: string }[];
-  bundles?: [];
+  bundles?: (BundleReference & { customised: boolean })[];
   limits: NonNullable<SnapshotInput["limits"]>;
 }
 
@@ -77,7 +79,7 @@ export const etagOf = (version: number) => `"${version}"`;
 export const snapshotSha256 = (snapshot: Snapshot) => createHash("sha256").update(canonical(snapshot)).digest("hex");
 
 /** Stable JSON (sorted keys) so the hash identifies the content. */
-function canonical(value: unknown): string {
+export function canonical(value: unknown): string {
   if (Array.isArray(value)) return `[${value.map(canonical).join(",")}]`;
   if (value && typeof value === "object") {
     return `{${Object.keys(value).sort().filter((k) => (value as Record<string, unknown>)[k] !== undefined)
@@ -164,7 +166,7 @@ async function skillVisible(db: Queryable, row: SkillRow, workbenchId: string): 
 }
 
 /** Resolves immutable references and checks current visibility/status for both saves and new runs. */
-async function resolveContents(db: Queryable, workbenchId: string, refs: Pick<SnapshotInput, "skills" | "tools" | "prompts">, caps: LibraryCaps) {
+export async function resolveContents(db: Queryable, workbenchId: string, refs: Pick<SnapshotInput, "skills" | "tools" | "prompts">, caps: LibraryCaps) {
   const problems: string[] = [];
   const tools: ToolRow[] = [];
   const toolIds = new Set<string>();
@@ -244,6 +246,14 @@ export async function buildSnapshot(db: Queryable, policy: ModelPolicy, workbenc
     const systemPrompt = renderSystemPrompt({ basePrompt: PLATFORM_BASE_PROMPT, skills: content.skills, prompts: content.prompts, workbenchPrompt: input.parameters.workbench_prompt });
     problems.push(...configurationBudgetProblems(configurationUsage(systemPrompt, content.tools, entry, input.parameters), input.tools.length, caps));
   }
+  const bundles: NonNullable<Snapshot["bundles"]> = [];
+  const seenBundles = new Set<string>();
+  for (const ref of input.bundles ?? []) {
+    if (seenBundles.has(ref.bundle_id)) problems.push(`bundles: ${ref.bundle_id} is listed twice`);
+    seenBundles.add(ref.bundle_id);
+    const bundle = await resolveBundle(db, workbenchId, ref);
+    bundles.push({ bundle_id: ref.bundle_id, version: ref.version, customised: bundleCustomised(bundle.manifest, input) });
+  }
   if (problems.length) throw configInvalid("The agent configuration is invalid", problems);
   return {
     schema: SNAPSHOT_SCHEMA,
@@ -252,7 +262,7 @@ export async function buildSnapshot(db: Queryable, policy: ModelPolicy, workbenc
     tools: input.tools.map((tool) => ({ tool_id: tool.tool_id, version: tool.version })),
     skills: content.skillRefs,
     prompts: content.promptRefs,
-    bundles: [],
+    bundles,
     limits: input.limits ?? {},
   };
 }
@@ -272,6 +282,37 @@ export class AgentConfigs {
     );
     if (!rows[0]) throw notFound();
     return toVersion(rows[0]);
+  }
+
+  async applyBundle(userId: string, workbenchId: string, ref: BundleReference, input?: SnapshotInput) {
+    await authorize(this.pool, userId, workbenchId, "agent_config.write");
+    return inTransaction(this.pool, async (tx) => {
+      // A consistent base ETag is returned even when another owner saves concurrently.
+      await tx.query("SELECT 1 FROM workbenches WHERE id=$1 FOR SHARE", [workbenchId]);
+      const current = (await tx.query<VersionRow>(
+        "SELECT v.* FROM workbenches w JOIN agent_config_versions v ON v.id=w.current_agent_config_version_id WHERE w.id=$1", [workbenchId],
+      )).rows[0];
+      const base = input ?? current?.snapshot;
+      if (!base) throw configInvalid("A draft with a model is required before the first configuration save", ["draft: required"]);
+      const bundle = await resolveBundle(tx, workbenchId, ref);
+      const draft = mergeBundle(base, ref, bundle.manifest);
+      await buildSnapshot(tx, this.policy, workbenchId, draft, this.caps);
+      return { draft, base_etag: etagOf(current?.version ?? 0) };
+    });
+  }
+
+  async bundleUpdates(userId: string, workbenchId: string) {
+    const current = await this.current(userId, workbenchId);
+    const items = [];
+    for (const ref of current.snapshot.bundles ?? []) {
+      const versions = (await this.pool.query<{ version: string }>(
+        "SELECT version FROM domain_bundles WHERE bundle_id=$1 AND status='approved' AND (owner_workbench_id IS NULL OR owner_workbench_id=$2)", [ref.bundle_id, workbenchId],
+      )).rows;
+      let latest = ref.version;
+      for (const row of versions) if (newerVersion(row.version, latest)) latest = row.version;
+      items.push({ bundle_id: ref.bundle_id, version: ref.version, latest_version: latest, update_available: latest !== ref.version });
+    }
+    return { items };
   }
 
   async save(userId: string, workbenchId: string, ifMatch: string, input: SnapshotInput) {

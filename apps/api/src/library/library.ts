@@ -1,3 +1,7 @@
+import { createHash } from "node:crypto";
+import { canonical, resolveContents } from "../agent-config/agent-config.ts";
+import { configInvalid } from "../catalog/catalog.ts";
+import type { BundleManifest } from "./bundles.ts";
 import { uuidv7 } from "../ids.ts";
 import { promptContentSha256, renderedBytes, renderSkill, skillContentSha256, SKILL_MAX_RENDERED_BYTES } from "@arp/agent-runtime";
 import type pg from "pg";
@@ -10,7 +14,7 @@ import { loadLibraryCaps, type LibraryCaps } from "./caps.ts";
 type Db = Pick<pg.Pool, "query"> | Pick<pg.PoolClient, "query">;
 type Kind = "skill" | "prompt" | "tool" | "bundle";
 export interface ItemInput {
-  kind: "skill" | "prompt";
+  kind: "skill" | "prompt" | "bundle";
   name: string;
   description: string;
   version: string;
@@ -20,6 +24,8 @@ export interface ItemInput {
   prompt_kind?: "system" | "message";
   body?: string;
   variables?: string[];
+  domain?: string;
+  manifest?: BundleManifest;
 }
 interface Identity {
   item_id: string;
@@ -51,9 +57,8 @@ export class Library {
 
   private async readVersion(db: Db, identity: Identity, version: string) {
     const { kind, item_id } = identity;
-    const table = kind === "skill" ? "skills" : kind === "prompt" ? "prompts" : kind === "tool" ? "tool_definitions" : null;
-    if (!table) throw notFound(); // Domain Bundle versions arrive in ticket 31.
-    const column = kind === "skill" ? "skill_id" : kind === "prompt" ? "prompt_id" : "tool_id";
+    const table = kind === "skill" ? "skills" : kind === "prompt" ? "prompts" : kind === "tool" ? "tool_definitions" : "domain_bundles";
+    const column = kind === "skill" ? "skill_id" : kind === "prompt" ? "prompt_id" : kind === "tool" ? "tool_id" : "bundle_id";
     const row = (await db.query(`SELECT * FROM ${table} WHERE ${column}=$1 AND version=$2`, [item_id, version])).rows[0];
     if (!row) throw notFound();
     const common = {
@@ -62,6 +67,7 @@ export class Library {
       version: row.version, name: row.name, description: row.description, status: row.status,
       created_at: row.created_at.toISOString(), content_sha256: row.content_sha256,
     };
+    if (kind === "bundle") return { ...common, bundle_id: item_id, domain: row.domain, manifest: row.manifest, manifest_sha256: row.manifest_sha256 };
     if (kind === "skill") return { ...common, skill_id: item_id, body_md: row.body_md, text_resources: row.text_resources, allowed_tools: row.allowed_tools, rendered_bytes: row.rendered_bytes };
     if (kind === "prompt") return { ...common, prompt_id: item_id, prompt_kind: row.kind, body: row.body, variables: row.variables };
     return { ...common, tool_id: item_id, tool_kind: row.kind, input_schema: row.input_schema, output_schema: row.output_schema, required_permission: row.required_permission };
@@ -86,9 +92,8 @@ export class Library {
   }
 
   private async versions(db: Db, p: Principal, identity: Identity, workbenchId?: string) {
-    const table = identity.kind === "skill" ? "skills" : identity.kind === "prompt" ? "prompts" : identity.kind === "tool" ? "tool_definitions" : null;
-    if (!table) return [];
-    const column = identity.kind === "skill" ? "skill_id" : identity.kind === "prompt" ? "prompt_id" : "tool_id";
+    const table = identity.kind === "skill" ? "skills" : identity.kind === "prompt" ? "prompts" : identity.kind === "tool" ? "tool_definitions" : "domain_bundles";
+    const column = identity.kind === "skill" ? "skill_id" : identity.kind === "prompt" ? "prompt_id" : identity.kind === "tool" ? "tool_id" : "bundle_id";
     const rows = (await db.query<{ version: string }>(`SELECT version FROM ${table} WHERE ${column}=$1 ORDER BY created_at,version`, [identity.item_id])).rows;
     const out = [];
     for (const row of rows) {
@@ -121,7 +126,10 @@ export class Library {
     };
     text(input.name, "name"); text(input.description, "description");
     if (!/^\d+\.\d+\.\d+$/.test(input.version)) throw validationFailed("version must be semver");
-    if (input.kind === "skill") {
+    if (input.kind === "bundle") {
+      text(input.domain, "domain");
+      if (!input.manifest || "model" in input.manifest) throw validationFailed("A bundle requires a manifest without a model");
+    } else if (input.kind === "skill") {
       text(input.body_md, "body_md");
       for (const [path, value] of Object.entries(input.text_resources ?? {})) {
         if (!path || path.startsWith("/") || path.split("/").includes("..")) throw validationFailed("text_resources must use safe relative paths");
@@ -153,7 +161,31 @@ export class Library {
     this.validate(input);
     if (input.kind !== identity.kind) throw validationFailed("A Library Item's kind cannot change");
     try {
-      if (input.kind === "skill") {
+      if (input.kind === "bundle") {
+        const manifest = input.manifest!;
+        // Scope is a property of the bundle, not the registering admin's memberships.
+        for (const [kind, refs, table, column] of [
+          ["skills", manifest.skills, "skills", "skill_id"],
+          ["tools", manifest.tools, "tool_definitions", "tool_id"],
+          ["prompts", manifest.prompts ?? [], "prompts", "prompt_id"],
+        ] as const) {
+          for (const ref of refs) {
+            const id = (ref as unknown as Record<string, string>)[column];
+            const row = (await db.query(`SELECT * FROM ${table} WHERE ${column}=$1 AND version=$2`, [id, ref.version])).rows[0];
+            if (!row || row.status !== "approved" || (row.owner_workbench_id !== null && row.owner_workbench_id !== identity.owner_workbench_id)
+              || (kind === "skills" && row.owner_workbench_id === null && row.visibility !== "all" && (!identity.owner_workbench_id || !(await db.query("SELECT 1 FROM skill_visibility WHERE skill_id=$1 AND workbench_id=$2", [id, identity.owner_workbench_id])).rowCount))) {
+              throw configInvalid("Invalid bundle manifest", [`${kind}: unknown, withdrawn or out-of-scope version ${id} ${ref.version}`]);
+            }
+          }
+        }
+        const content = await resolveContents(db, identity.owner_workbench_id ?? "00000000-0000-0000-0000-000000000000", manifest, this.caps);
+        if (content.problems.length) throw configInvalid("Invalid bundle manifest", content.problems);
+        await db.query(
+          `INSERT INTO domain_bundles(bundle_id,version,owner_workbench_id,domain,name,description,manifest,manifest_sha256,status,created_by)
+           VALUES($1,$2,$3,$4,$5,$6,$7::jsonb,$8,'approved',$9)`,
+          [identity.item_id,input.version,identity.owner_workbench_id,input.domain,input.name,input.description,JSON.stringify(manifest),createHash("sha256").update(canonical(manifest)).digest("hex"),p.id],
+        );
+      } else if (input.kind === "skill") {
         const skill = { skillId: identity.item_id, version: input.version, body: input.body_md!, resources: input.text_resources ?? {} };
         const bytes = renderedBytes(renderSkill(skill));
         if (bytes > SKILL_MAX_RENDERED_BYTES) throw new ApiProblem(422, "config_invalid", "Skill exceeds the D-07 cap", { used_bytes: bytes, max_bytes: SKILL_MAX_RENDERED_BYTES });
@@ -183,7 +215,7 @@ export class Library {
     else if (!p.is_platform_admin) throw forbidden("Platform Admin only");
     return inTransaction(this.pool, async (tx) => {
       if (workbenchId) { await authorize(tx, p.id, workbenchId, "library.write"); await this.quota(tx, workbenchId); }
-      const identity: Identity = { item_id: workbenchId ? `${input.kind === "skill" ? "ws" : "wp"}_${uuidv7().replace(/-/g, "")}` : `${input.kind}-${uuidv7()}`, kind: input.kind, owner_workbench_id: workbenchId, forked_from: null };
+      const identity: Identity = { item_id: workbenchId ? `${input.kind === "skill" ? "ws" : input.kind === "bundle" ? "wb" : "wp"}_${uuidv7().replace(/-/g, "")}` : `${input.kind}-${uuidv7()}`, kind: input.kind, owner_workbench_id: workbenchId, forked_from: null };
       await tx.query("INSERT INTO library_items(item_id,kind,owner_workbench_id,created_by) VALUES($1,$2,$3,$4)", [identity.item_id,identity.kind,workbenchId,p.id]);
       return this.insertVersion(tx, p, identity, input);
     });
@@ -217,10 +249,10 @@ export class Library {
   async withdraw(p: Principal, itemId: string, version: string) {
     return inTransaction(this.pool, async (tx) => {
       const identity = await this.identity(tx, p, itemId, true);
-      if (identity.kind !== "skill" && identity.kind !== "prompt") throw validationFailed("Only skills and prompts can be withdrawn here");
+      if (identity.kind === "tool") throw validationFailed("Tool withdrawal is not supported here");
       await this.readVersion(tx, identity, version);
-      const table = identity.kind === "skill" ? "skills" : "prompts";
-      const column = identity.kind === "skill" ? "skill_id" : "prompt_id";
+      const table = identity.kind === "skill" ? "skills" : identity.kind === "bundle" ? "domain_bundles" : "prompts";
+      const column = identity.kind === "skill" ? "skill_id" : identity.kind === "bundle" ? "bundle_id" : "prompt_id";
       await tx.query(`UPDATE ${table} SET status='withdrawn' WHERE ${column}=$1 AND version=$2`, [itemId,version]);
       return this.readVersion(tx, identity, version);
     });

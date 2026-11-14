@@ -3,7 +3,7 @@ import { clearPreferencesEachTest, unique } from "./helpers";
 
 clearPreferencesEachTest();
 
-test("Settings preserves Library prompt versions and withdrawal blocks a new run without losing history", async ({ page }) => {
+test("Settings preserves Library prompt and bundle versions and withdrawal blocks a new run without losing history", async ({ page }) => {
   await page.goto("/");
   const wbResponse = await page.request.post("/api/v1/workbenches", { data: { name: unique("library-settings") } });
   expect(wbResponse.status()).toBe(201);
@@ -25,7 +25,19 @@ test("Settings preserves Library prompt versions and withdrawal blocks a new run
   expect(currentResponse.status()).toBe(404); // Authoring alone never creates or enables a snapshot.
   const models = await (await page.request.get("/api/v1/catalog/models")).json();
   const model = models.find((m: { provider_id: string; status: string }) => m.provider_id === "scripted" && m.status === "approved");
-  const input = { model: { catalog_entry_id: model.id }, parameters: {}, tools: [], skills: [], prompts: refs };
+  const bundleResponse = await page.request.post(library, { data: {
+    kind: "bundle", name: unique("settings-bundle"), description: "Ticket 31 regression", domain: "fixture", version: "1.0.0",
+    manifest: { skills: [], tools: [], prompts: refs },
+  } });
+  expect(bundleResponse.status(), await bundleResponse.text()).toBe(201);
+  const bundle = await bundleResponse.json();
+  const applied = await page.request.post(`${library}/${bundle.item_id}/apply`, { data: {
+    version: "1.0.0", draft: { model: { catalog_entry_id: model.id }, parameters: {}, tools: [], skills: [] },
+  } });
+  expect(applied.status(), await applied.text()).toBe(200);
+  const { draft: input, base_etag } = await applied.json();
+  expect(base_etag).toBe('"0"');
+  expect((await page.request.get(configPath)).status()).toBe(404);
   const enabled = await page.request.put(configPath, { headers: { "if-match": '"0"' }, data: input });
   expect(enabled.status(), await enabled.text()).toBe(201);
   const previous = await enabled.json();
@@ -38,6 +50,16 @@ test("Settings preserves Library prompt versions and withdrawal blocks a new run
   const saved = await (await page.request.get(configPath)).json();
   expect(saved.snapshot.schema).toBe("agent-config-snapshot/2");
   expect(saved.snapshot.prompts).toEqual(previous.snapshot.prompts);
+  expect(saved.snapshot.bundles).toEqual([{ bundle_id: bundle.item_id, version: "1.0.0", customised: false }]);
+  const newer = await page.request.post(`/api/v1/library/items/${bundle.item_id}/versions`, { data: {
+    kind: "bundle", name: bundle.name, description: bundle.description, domain: bundle.domain, version: "2.0.0",
+    manifest: { skills: [], tools: [], prompts: [] },
+  } });
+  expect(newer.status(), await newer.text()).toBe(201);
+  const updates = await page.request.get(`${configPath}/bundle-updates`);
+  expect(updates.status()).toBe(200);
+  expect((await updates.json()).items).toEqual([{ bundle_id: bundle.item_id, version: "1.0.0", latest_version: "2.0.0", update_available: true }]);
+  expect((await (await page.request.get(configPath)).json()).snapshot).toEqual(saved.snapshot);
 
   const withdrawn = await page.request.post(`/api/v1/library/items/${refs[0]!.prompt_id}/versions/1.0.0/withdraw`);
   expect(withdrawn.status()).toBe(200);

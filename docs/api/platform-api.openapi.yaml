@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: AI Research Platform API
-  version: 0.4.3
+  version: 0.4.4
   summary: Public REST and SSE API of the AI Research Platform (v1 routes).
   description: |
     Phase 0 contract for spec v0.4. The frontend (Phase 1 mocks included) and all integration tests use only this API.
@@ -242,7 +242,7 @@ paths:
     post:
       tags: [library]
       operationId: createWorkbenchLibraryItem
-      description: Owner or editor only. Creates a new skill or prompt identity and its first immutable version. Workbench identity quota counts forks and withdrawn identities, but not revisions or platform references (D-09).
+      description: Owner or editor only. Creates a new skill, prompt or bundle identity and its first immutable version. Workbench identity quota counts forks and withdrawn identities, but not revisions or platform references (D-09).
       requestBody:
         required: true
         content: { application/json: { schema: { $ref: "#/components/schemas/LibraryItemInput" } } }
@@ -255,7 +255,7 @@ paths:
     post:
       tags: [library]
       operationId: registerLibraryItem
-      description: Platform Admin only. Creates a platform-scope skill or prompt identity and its first immutable version. Legacy catalogue reads and skill archive registration remain available.
+      description: Platform Admin only. Creates a platform-scope skill, prompt or bundle identity and its first immutable version. Legacy catalogue reads and skill archive registration remain available.
       requestBody:
         required: true
         content: { application/json: { schema: { $ref: "#/components/schemas/LibraryItemInput" } } }
@@ -275,7 +275,7 @@ paths:
     post:
       tags: [library]
       operationId: createLibraryItemVersion
-      description: Creates an immutable version of an existing skill or prompt. kind must match the identity. Requires platform-admin status for platform items, or owner/editor membership for workbench items. A revision consumes no additional identity quota.
+      description: Creates an immutable version of an existing skill, prompt or bundle. kind must match the identity. Requires platform-admin status for platform items, or owner/editor membership for workbench items. A revision consumes no additional identity quota.
       requestBody:
         required: true
         content: { application/json: { schema: { $ref: "#/components/schemas/LibraryItemInput" } } }
@@ -318,12 +318,46 @@ paths:
     post:
       tags: [library]
       operationId: withdrawLibraryItemVersion
-      description: Bodyless request for a skill or prompt version (tool versions are read-only here; bundle authoring arrives separately). Changes only status to withdrawn; content and historical references remain immutable. Requires platform-admin status for platform items, or owner/editor membership for workbench items. New runs referencing the withdrawn version fail with config_invalid.
+      description: Bodyless request for a skill, prompt or bundle version (tool versions are read-only here). Changes only status to withdrawn; content and historical references remain immutable. Requires platform-admin status for platform items, or owner/editor membership for workbench items. Withdrawn skills/prompts block new runs with config_invalid. Withdrawn bundles block apply/save; existing snapshots continue using their copied item versions.
       responses:
         "200": { description: Withdrawn version, content: { application/json: { schema: { $ref: "#/components/schemas/LibraryItemVersion" } } } }
         "403": { $ref: "#/components/responses/Error" }
         "404": { $ref: "#/components/responses/Error" }
         "422": { $ref: "#/components/responses/Error" }
+
+  /api/v1/workbenches/{workbenchId}/library/items/{itemId}/apply:
+    parameters:
+      - { $ref: "#/components/parameters/WorkbenchId" }
+      - { name: itemId, in: path, required: true, schema: { $ref: "#/components/schemas/LibraryItemId" } }
+    post:
+      tags: [library, agent-config]
+      operationId: applyDomainBundle
+      description: Owner only. Returns a validated draft and base ETag, writes nothing. Merges into the supplied draft or current snapshot; a draft with model is required before the first save. Same item identities are re-versioned in place; tool-name collisions are config_invalid. Save the returned draft through PUT agent-config with If-Match.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [version]
+              properties:
+                version: { $ref: "#/components/schemas/LibraryVersion" }
+                draft: { $ref: "#/components/schemas/AgentConfigSnapshotInput" }
+      responses:
+        "200": { description: Unsaved draft, content: { application/json: { schema: { $ref: "#/components/schemas/BundleDraft" } } } }
+        "403": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+        "422": { $ref: "#/components/responses/Error" }
+  /api/v1/workbenches/{workbenchId}/agent-config/bundle-updates:
+    parameters: [ { $ref: "#/components/parameters/WorkbenchId" } ]
+    get:
+      tags: [library, agent-config]
+      operationId: getBundleUpdates
+      description: Reports the numerically highest approved semver newer than each current bundle reference. Never changes snapshots or runs. Missing current configuration is not_found.
+      responses:
+        "200": { description: Bundle update availability, content: { application/json: { schema: { $ref: "#/components/schemas/BundleUpdates" } } } }
+        "404": { $ref: "#/components/responses/Error" }
 
   # ---------------------------------------------------------------- agent config (ADR-014)
   /api/v1/workbenches/{workbenchId}/agent-config:
@@ -950,6 +984,7 @@ components:
       oneOf:
         - { $ref: "#/components/schemas/LibrarySkillInput" }
         - { $ref: "#/components/schemas/LibraryPromptInput" }
+        - { $ref: "#/components/schemas/LibraryBundleInput" }
       discriminator: { propertyName: kind }
     LibrarySkillInput:
       type: object
@@ -975,6 +1010,77 @@ components:
         prompt_kind: { type: string, enum: [system, message] }
         body: { type: string, minLength: 1, description: UTF-8 byte length is checked against the configurable D-09 prompt cap (default 8 KiB); never truncated. }
         variables: { type: array, uniqueItems: true, items: { type: string, pattern: '^[A-Za-z_][A-Za-z0-9_]{0,63}$' }, description: Named message-template variables must exactly match body placeholders. System prompts have no variables. }
+    LibraryBundleInput:
+      type: object
+      additionalProperties: false
+      required: [kind, version, name, description, domain, manifest]
+      properties:
+        kind: { type: string, const: bundle }
+        version: { $ref: "#/components/schemas/LibraryVersion" }
+        name: { type: string, minLength: 1, maxLength: 120 }
+        description: { type: string, minLength: 1, maxLength: 2000 }
+        domain: { type: string, minLength: 1, maxLength: 120 }
+        manifest: { $ref: "#/components/schemas/BundleManifest" }
+    BundleManifest:
+      type: object
+      additionalProperties: false
+      required: [skills, tools, prompts]
+      description: Immutable references visible to the bundle scope. Models and nested bundles are prohibited. Defaults override the matching draft parameters and limits on apply.
+      properties:
+        tools: { type: array, items: { type: object, additionalProperties: false, required: [tool_id, version], properties: { tool_id: { type: string }, version: { type: string } } } }
+        skills: { type: array, items: { type: object, additionalProperties: false, required: [skill_id, version], properties: { skill_id: { type: string }, version: { type: string } } } }
+        prompts: { type: array, items: { type: object, additionalProperties: false, required: [prompt_id, version], properties: { prompt_id: { type: string }, version: { type: string } } } }
+        parameters:
+          type: object
+          additionalProperties: false
+          properties:
+            thinking_level: { type: string, enum: [off, minimal, low, medium, high, xhigh, max] }
+            max_output_tokens: { type: integer, minimum: 1 }
+            workbench_prompt: { type: string }
+        limits:
+          type: object
+          additionalProperties: false
+          properties:
+            python: { type: object, additionalProperties: false, properties: { job_timeout_s: { type: integer, minimum: 1 } } }
+    BundleReference:
+      type: object
+      additionalProperties: false
+      required: [bundle_id, version]
+      description: Provenance input. customised is computed by the server from manifest item membership, never accepted from the caller.
+      properties:
+        bundle_id: { $ref: "#/components/schemas/LibraryItemId" }
+        version: { $ref: "#/components/schemas/LibraryVersion" }
+    LibraryBundleVersion:
+      allOf:
+        - { $ref: "#/components/schemas/LibraryItemCommon" }
+        - type: object
+          required: [bundle_id, domain, manifest, manifest_sha256]
+          properties:
+            kind: { type: string, const: bundle }
+            bundle_id: { type: string }
+            domain: { type: string }
+            manifest: { $ref: "#/components/schemas/BundleManifest" }
+            manifest_sha256: { type: string }
+    BundleDraft:
+      type: object
+      required: [draft, base_etag]
+      properties:
+        draft: { $ref: "#/components/schemas/AgentConfigSnapshotInput" }
+        base_etag: { type: string, description: ETag of the current saved configuration when the draft was created; use with If-Match. }
+    BundleUpdates:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            type: object
+            required: [bundle_id, version, latest_version, update_available]
+            properties:
+              bundle_id: { type: string }
+              version: { type: string }
+              latest_version: { type: string }
+              update_available: { type: boolean }
     LibraryForkReference:
       type: object
       required: [item_id, version]
@@ -986,7 +1092,7 @@ components:
       required: [item_id, kind, scope, owner_workbench_id, version, name, description, status, forked_from]
       properties:
         item_id: { $ref: "#/components/schemas/LibraryItemId" }
-        kind: { type: string, enum: [skill, prompt, tool] }
+        kind: { type: string, enum: [skill, prompt, tool, bundle] }
         scope: { type: string, enum: [platform, workbench] }
         owner_workbench_id: { type: [string, "null"], format: uuid }
         version: { $ref: "#/components/schemas/LibraryVersion" }
@@ -1042,6 +1148,7 @@ components:
         - { $ref: "#/components/schemas/LibrarySkillVersion" }
         - { $ref: "#/components/schemas/LibraryPromptVersion" }
         - { $ref: "#/components/schemas/LibraryToolVersion" }
+        - { $ref: "#/components/schemas/LibraryBundleVersion" }
       discriminator: { propertyName: kind }
     LibraryItemPage:
       type: object
@@ -1063,6 +1170,7 @@ components:
         tools: { type: array, items: { type: object, required: [tool_id, version], properties: { tool_id: { type: string }, version: { type: string } } } }
         skills: { type: array, items: { type: object, required: [skill_id, version], properties: { skill_id: { type: string }, version: { type: string } } } }
         prompts: { type: array, items: { type: object, required: [prompt_id, version], properties: { prompt_id: { type: string }, version: { type: string } } }, description: Optional for schema-1 clients; saved snapshots use schema 2. Only enabled system prompts are rendered into system text. }
+        bundles: { type: array, items: { $ref: "#/components/schemas/BundleReference" } }
         limits: { type: object, properties: { python: { type: object, properties: { job_timeout_s: { type: integer, minimum: 1 } } } } }
     AgentConfigVersion:
       type: object

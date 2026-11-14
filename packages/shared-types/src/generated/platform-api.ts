@@ -225,7 +225,7 @@ export interface paths {
         /** @description Members may list all visible versions, including withdrawn versions. Includes platform items and this workbench's items; listed platform skills retain their visibility restrictions. */
         get: operations["listLibraryItems"];
         put?: never;
-        /** @description Owner or editor only. Creates a new skill or prompt identity and its first immutable version. Workbench identity quota counts forks and withdrawn identities, but not revisions or platform references (D-09). */
+        /** @description Owner or editor only. Creates a new skill, prompt or bundle identity and its first immutable version. Workbench identity quota counts forks and withdrawn identities, but not revisions or platform references (D-09). */
         post: operations["createWorkbenchLibraryItem"];
         delete?: never;
         options?: never;
@@ -242,7 +242,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** @description Platform Admin only. Creates a platform-scope skill or prompt identity and its first immutable version. Legacy catalogue reads and skill archive registration remain available. */
+        /** @description Platform Admin only. Creates a platform-scope skill, prompt or bundle identity and its first immutable version. Legacy catalogue reads and skill archive registration remain available. */
         post: operations["registerLibraryItem"];
         delete?: never;
         options?: never;
@@ -262,7 +262,7 @@ export interface paths {
         /** @description Lists exact versions of an item the caller can see, including withdrawn versions. Inaccessible and unknown identities both return not_found. */
         get: operations["listLibraryItemVersions"];
         put?: never;
-        /** @description Creates an immutable version of an existing skill or prompt. kind must match the identity. Requires platform-admin status for platform items, or owner/editor membership for workbench items. A revision consumes no additional identity quota. */
+        /** @description Creates an immutable version of an existing skill, prompt or bundle. kind must match the identity. Requires platform-admin status for platform items, or owner/editor membership for workbench items. A revision consumes no additional identity quota. */
         post: operations["createLibraryItemVersion"];
         delete?: never;
         options?: never;
@@ -321,8 +321,47 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** @description Bodyless request for a skill or prompt version (tool versions are read-only here; bundle authoring arrives separately). Changes only status to withdrawn; content and historical references remain immutable. Requires platform-admin status for platform items, or owner/editor membership for workbench items. New runs referencing the withdrawn version fail with config_invalid. */
+        /** @description Bodyless request for a skill, prompt or bundle version (tool versions are read-only here). Changes only status to withdrawn; content and historical references remain immutable. Requires platform-admin status for platform items, or owner/editor membership for workbench items. Withdrawn skills/prompts block new runs with config_invalid. Withdrawn bundles block apply/save; existing snapshots continue using their copied item versions. */
         post: operations["withdrawLibraryItemVersion"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/workbenches/{workbenchId}/library/items/{itemId}/apply": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                workbenchId: components["parameters"]["WorkbenchId"];
+                itemId: components["schemas"]["LibraryItemId"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** @description Owner only. Returns a validated draft and base ETag, writes nothing. Merges into the supplied draft or current snapshot; a draft with model is required before the first save. Same item identities are re-versioned in place; tool-name collisions are config_invalid. Save the returned draft through PUT agent-config with If-Match. */
+        post: operations["applyDomainBundle"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/workbenches/{workbenchId}/agent-config/bundle-updates": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                workbenchId: components["parameters"]["WorkbenchId"];
+            };
+            cookie?: never;
+        };
+        /** @description Reports the numerically highest approved semver newer than each current bundle reference. Never changes snapshots or runs. Missing current configuration is not_found. */
+        get: operations["getBundleUpdates"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -1196,7 +1235,7 @@ export interface components {
         LibraryItemId: string;
         /** @description Immutable semantic version; forks start at 1.0.0. */
         LibraryVersion: string;
-        LibraryItemInput: components["schemas"]["LibrarySkillInput"] | components["schemas"]["LibraryPromptInput"];
+        LibraryItemInput: components["schemas"]["LibrarySkillInput"] | components["schemas"]["LibraryPromptInput"] | components["schemas"]["LibraryBundleInput"];
         LibrarySkillInput: {
             /**
              * @description discriminator enum property added by openapi-typescript
@@ -1230,6 +1269,76 @@ export interface components {
             /** @description Named message-template variables must exactly match body placeholders. System prompts have no variables. */
             variables?: string[];
         };
+        LibraryBundleInput: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            kind: "LibraryBundleInput";
+            version: components["schemas"]["LibraryVersion"];
+            name: string;
+            description: string;
+            domain: string;
+            manifest: components["schemas"]["BundleManifest"];
+        };
+        /** @description Immutable references visible to the bundle scope. Models and nested bundles are prohibited. Defaults override the matching draft parameters and limits on apply. */
+        BundleManifest: {
+            tools: {
+                tool_id: string;
+                version: string;
+            }[];
+            skills: {
+                skill_id: string;
+                version: string;
+            }[];
+            prompts: {
+                prompt_id: string;
+                version: string;
+            }[];
+            parameters?: {
+                /** @enum {string} */
+                thinking_level?: "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+                max_output_tokens?: number;
+                workbench_prompt?: string;
+            };
+            limits?: {
+                python?: {
+                    job_timeout_s?: number;
+                };
+            };
+        };
+        /** @description Provenance input. customised is computed by the server from manifest item membership, never accepted from the caller. */
+        BundleReference: {
+            bundle_id: components["schemas"]["LibraryItemId"];
+            version: components["schemas"]["LibraryVersion"];
+        };
+        LibraryBundleVersion: components["schemas"]["LibraryItemCommon"] & {
+            /** @constant */
+            kind?: "bundle";
+            bundle_id: string;
+            domain: string;
+            manifest: components["schemas"]["BundleManifest"];
+            manifest_sha256: string;
+        } & {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            kind: "LibraryBundleVersion";
+        };
+        BundleDraft: {
+            draft: components["schemas"]["AgentConfigSnapshotInput"];
+            /** @description ETag of the current saved configuration when the draft was created; use with If-Match. */
+            base_etag: string;
+        };
+        BundleUpdates: {
+            items: {
+                bundle_id: string;
+                version: string;
+                latest_version: string;
+                update_available: boolean;
+            }[];
+        };
         LibraryForkReference: {
             item_id: components["schemas"]["LibraryItemId"];
             version: components["schemas"]["LibraryVersion"];
@@ -1237,7 +1346,7 @@ export interface components {
         LibraryItemCommon: {
             item_id: components["schemas"]["LibraryItemId"];
             /** @enum {string} */
-            kind: "skill" | "prompt" | "tool";
+            kind: "skill" | "prompt" | "tool" | "bundle";
             /** @enum {string} */
             scope: "platform" | "workbench";
             /** Format: uuid */
@@ -1307,7 +1416,7 @@ export interface components {
              */
             kind: "LibraryToolVersion";
         };
-        LibraryItemVersion: components["schemas"]["LibrarySkillVersion"] | components["schemas"]["LibraryPromptVersion"] | components["schemas"]["LibraryToolVersion"];
+        LibraryItemVersion: components["schemas"]["LibrarySkillVersion"] | components["schemas"]["LibraryPromptVersion"] | components["schemas"]["LibraryToolVersion"] | components["schemas"]["LibraryBundleVersion"];
         LibraryItemPage: {
             items: components["schemas"]["LibraryItemVersion"][];
         };
@@ -1335,6 +1444,7 @@ export interface components {
                 prompt_id: string;
                 version: string;
             }[];
+            bundles?: components["schemas"]["BundleReference"][];
             limits?: {
                 python?: {
                     job_timeout_s?: number;
@@ -2331,6 +2441,62 @@ export interface operations {
             403: components["responses"]["Error"];
             404: components["responses"]["Error"];
             422: components["responses"]["Error"];
+        };
+    };
+    applyDomainBundle: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                workbenchId: components["parameters"]["WorkbenchId"];
+                itemId: components["schemas"]["LibraryItemId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    version: components["schemas"]["LibraryVersion"];
+                    draft?: components["schemas"]["AgentConfigSnapshotInput"];
+                };
+            };
+        };
+        responses: {
+            /** @description Unsaved draft */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BundleDraft"];
+                };
+            };
+            403: components["responses"]["Error"];
+            404: components["responses"]["Error"];
+            422: components["responses"]["Error"];
+        };
+    };
+    getBundleUpdates: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                workbenchId: components["parameters"]["WorkbenchId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Bundle update availability */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BundleUpdates"];
+                };
+            };
+            404: components["responses"]["Error"];
         };
     };
     getCurrentAgentConfig: {
