@@ -28,7 +28,7 @@
 - **Ticket 39:** the LiteLLM gateway URL, the header name, and whether its value is a secret.
 - **Ticket 38:** the status for a reused idempotency key. Proposed: 422 when the payload differs, 409 while the first request is still in progress.
 - **Contract notes from tickets 09 and 13:** a dev-login mechanism; missing 401, 413, 415, 422 and 503 entries; `If-Match: "0"`; 409 on a duplicate skill. Also: review of contract 0.4.5 (Library/bundle/preset routes), and the ticket 10 design choices (listed in ticket 10's comments).
-- **Repo housekeeping:** whether to commit `.trail/`, including the uncommitted HC-02 learning on the compact layout's portals (`.trail/learnings/2026-11-14-compact-layout-moves-pane-content-through-annieteng.md`).
+- **Repo housekeeping:** whether to commit the rest of `.trail/`. The HC-02 learning (`.trail/learnings/2026-11-14-compact-layout-moves-pane-content-through-annieteng.md`) is committed at the Product Owner's request.
 - **Later phases:** D-01, D-06 (ticket 20), ticket 23, ticket 35, R-22, D-08, and confirming that SSO is OIDC (F-29).
 
 ## Gotchas
