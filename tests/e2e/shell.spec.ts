@@ -148,3 +148,16 @@ test.describe("workbench switcher", () => {
     await expect(page.getByRole("heading", { name: "Workbench not found" })).toBeVisible();
   });
 });
+
+test("theme covers the explorer and chat and survives reload", async ({ page }) => {
+  await page.goto("/");
+  const toggle = page.getByRole("button", { name: "Dark mode", exact: true });
+  await expect(toggle).toBeVisible();
+  const colors = () => page.evaluate(() => ["panel-explorer", "panel-chat"].map(id => getComputedStyle(document.querySelector(`[data-testid="${id}"]`)!).color));
+  const before = await colors();
+  await toggle.click();
+  await expect.poll(colors).not.toEqual(before);
+  const pressed = await toggle.getAttribute("aria-pressed");
+  await page.reload();
+  await expect(toggle).toHaveAttribute("aria-pressed", pressed!);
+});

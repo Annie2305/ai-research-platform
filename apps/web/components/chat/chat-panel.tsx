@@ -394,7 +394,7 @@ function Transcript({ entries }: { entries: TranscriptEntry[] }) {
 
 function Entry({ who, children, note, testId }: { who: string; children: ReactNode; note?: string; testId: string }) {
   return (
-    <li data-testid={testId} className="flex flex-col gap-1">
+    <li data-testid={testId} className={cn("chat-message flex min-w-0 flex-col gap-1", who === "You" ? "chat-message-user" : "chat-message-agent")}>
       <p className="text-xs font-medium text-muted-foreground">
         {who}
         {note && <span className="ml-2 font-normal">({note})</span>}
@@ -442,7 +442,7 @@ function liveStateText(live: LiveRun): string | null {
 function LiveRunView({ live }: { live: LiveRun }) {
   const stateText = liveStateText(live);
   return (
-    <div className="mt-3 flex flex-col gap-1" data-testid="live-run">
+    <div className="chat-message chat-message-agent mt-3 flex min-w-0 flex-col gap-1" data-testid="live-run">
       <p className="text-xs font-medium text-muted-foreground">
         Agent <span className="font-normal">(replying)</span>
       </p>

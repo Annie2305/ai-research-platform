@@ -10,7 +10,7 @@ const PI_SOURCE = "/^@(earendil-works|mariozechner)\\u002F/";
 
 export default [
   {
-    ignores: ["**/node_modules/**", "**/.next/**", "**/dist/**", "**/build/**", "**/coverage/**", "test-results/**", "playwright-report/**", "**/*.d.ts"],
+    ignores: ["**/node_modules/**", "**/.next/**", "**/.next-e2e/**", "**/dist/**", "**/build/**", "**/coverage/**", "test-results/**", "playwright-report/**", "**/*.d.ts"],
   },
   {
     files: ["**/*.{ts,tsx,mts,cts,js,mjs,cjs,jsx}"],

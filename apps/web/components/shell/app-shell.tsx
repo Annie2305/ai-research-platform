@@ -3,6 +3,7 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { Group, Panel, Separator, useDefaultLayout, usePanelRef, type PanelImperativeHandle } from "react-resizable-panels";
 import { ChevronDown, ChevronUp, FolderTree, Maximize2, MessageSquare, Minimize2, PanelLeftClose, PanelRightClose } from "lucide-react";
+import { ThemeSwitch } from "@/components/shell/theme-switch";
 import { Button } from "@/components/ui/button";
 import { safeStorage, storageKeys } from "@/lib/browser-storage";
 
@@ -71,6 +72,7 @@ export function AppShell({ userId, topBar, explorer, threads, viewer, chat }: Pr
       <header className="flex h-12 shrink-0 items-center gap-3 border-b px-3">
         {topBar}
         <div className="ml-auto flex items-center gap-1">
+          <ThemeSwitch />
           <Button
             variant="ghost"
             size="icon"
@@ -194,7 +196,7 @@ export function AppShell({ userId, topBar, explorer, threads, viewer, chat }: Pr
 
 function PanelHeader({ title, children }: { title: string; children?: ReactNode }) {
   return (
-    <div className="flex h-9 shrink-0 items-center justify-between border-b px-3">
+    <div className="flex h-9 shrink-0 items-center justify-between border-b bg-muted/50 px-3">
       <h2 className="text-xs font-medium uppercase tracking-wide text-muted-foreground">{title}</h2>
       <div className="flex items-center gap-1">{children}</div>
     </div>
