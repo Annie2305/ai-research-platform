@@ -1,7 +1,7 @@
 # Backend services for local development (component-architecture §3, ticket 09).
 #   docker compose up --build        # API on http://localhost:8080, then: npm run dev:web with PLATFORM_API_URL
 # Synthetic data only. Credentials here are for local use and are not secrets.
-# Later tickets add agent-worker, job-worker, sandbox-manager, mock-simulator and the S3-compatible store.
+# Later tickets add job-worker, sandbox-manager, mock-simulator and the S3-compatible store.
 name: arp
 
 x-api-build: &api-build
@@ -58,7 +58,7 @@ services:
       DEV_AUTH_DEFAULT_USER: researcher
       API_HOST: 0.0.0.0
       API_PORT: "8080"
-      # Not used yet; the agent worker and SSE relay (ticket 10) read it.
+      # Agent-run queue and run event streams (ticket 10).
       REDIS_URL: redis://redis:6379
     ports:
       - "127.0.0.1:8080:8080"
@@ -73,6 +73,24 @@ services:
       retries: 20
       start_period: 10s
     networks: [edge, app]
+
+  # Runs agent runs from the queue (ADR-001): pi-agent-core with the scripted development model and the mock tool
+  # until configuration snapshots exist (ticket 13). No published ports, app network only.
+  agent-worker:
+    build: *api-build
+    init: true
+    command: ["/app/node_modules/.bin/tsx", "src/agent-worker/main.ts"]
+    environment:
+      DATABASE_URL: *db-url
+      REDIS_URL: redis://redis:6379
+      DEPLOYMENT_ENV: local
+      # Required, no implicit default (pi-integration §4.1, open decision D-01). `none` sends no attribution headers.
+      AGENT_PROVIDER_ATTRIBUTION: none
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
+      migrate: { condition: service_completed_successfully }
+    networks: [app]
 
 networks:
   edge: {}

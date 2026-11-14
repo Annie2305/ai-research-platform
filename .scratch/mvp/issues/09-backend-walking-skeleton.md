@@ -6,7 +6,7 @@
 
 **Status:** ready-for-human (only the Compose run remains; it needs a machine with Docker)
 
-- [ ] Compose starts API, PostgreSQL and Redis; health checks pass
+- [x] Compose starts API, PostgreSQL and Redis; health checks pass
 - [x] Create, list, get and rename workbench work through the real API; non-members get `not_found`
 - [x] The API refuses to start with dev auth outside local or CI
 - [x] Every response carries a request ID; errors use the contract's error envelope
@@ -52,3 +52,5 @@
   4. `apps/api/src/workbenches.ts:35`: name length uses UTF-16 units while the schema and database count code points (61 to 120 emoji pass the schema then get 422). Handed to ticket 11's agent.
   5. AR-13.4 audit of sign-ins and denials is not built yet; it belongs to ticket 24.
   Contract gaps confirmed, plus two more: PATCH workbench code adds `minProperties: 1` that the contract lacks, and 413 and 415 are listed nowhere.
+
+- 2026-11-14 (Compose verified during ticket 10, Opus 5.5): Docker (Colima, Docker 29.5.2, Compose 5.7.1) became available, so the Compose box is ticked. `docker compose up --build -d` with ticket 10's `compose.yaml` (which adds the `agent-worker` service) built the image, `migrate` applied 0001 and 0002 and loaded the dev seed, and `postgres`, `redis` and `api` all reported `healthy`; `GET /healthz` on 127.0.0.1:8080 returned `{"status":"ok"}`. A session and message sent with curl ran through the agent-worker (SSE: `run_started`, 40 `text_delta`, `tool_call_started`, `tool_call_finished`, `run_finished`; transcript of four committed entries). The stack was taken down with `docker compose down -v`. The Dockerfile no longer needs `--engine-strict=false` (it now also installs `@arp/agent-runtime`, and the image's Node 22.22 meets Pi's engine).
