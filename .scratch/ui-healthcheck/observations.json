@@ -1,0 +1,87 @@
+{
+  "workspace-compact-workspace-geometry-chromium": {
+    "viewport": 390,
+    "documentWidth": 546,
+    "header": [
+      {
+        "name": "Workbench: CoWoS-AP6",
+        "x": 86.859375,
+        "right": 214.125
+      },
+      {
+        "name": "Settings",
+        "x": 272.703125,
+        "right": 349.640625
+      },
+      {
+        "name": "Library",
+        "x": 361.640625,
+        "right": 430.0625
+      },
+      {
+        "name": "Dark mode",
+        "x": 442.0625,
+        "right": 474.0625
+      },
+      {
+        "name": "Hide File Explorer",
+        "x": 478.0625,
+        "right": 510.0625
+      },
+      {
+        "name": "Hide AI Chat",
+        "x": 514.0625,
+        "right": 546.0625
+      }
+    ],
+    "panels": [
+      {
+        "name": "panel-explorer",
+        "width": 77.59375
+      },
+      {
+        "name": "panel-threads",
+        "width": 77.59375
+      },
+      {
+        "name": "panel-viewer",
+        "width": 174.609375
+      },
+      {
+        "name": "panel-chat",
+        "width": 135.796875
+      }
+    ]
+  },
+  "workspace-fullscreen-keyboard-scope-chromium": {
+    "name": "Resize AI Chat",
+    "insideViewer": false,
+    "backgroundInert": false
+  },
+  "workspace-configuration-draft-dismissal-chromium": {
+    "entered": "Unpublished audit instructions",
+    "reopened": "",
+    "confirmationShown": false
+  },
+  "workspace-slow-upload-feedback-and-delete-recovery-chromium": {
+    "duringUpload": {
+      "statusMessages": [],
+      "progressIndicators": 0,
+      "label": "Upload file"
+    },
+    "undoButtonsAfterDelete": 0,
+    "searchFieldsInExplorer": 0
+  },
+  "workspace-chat-draft-switching-chromium": {
+    "entered": "Unsent research question",
+    "composerAfterReturning": "",
+    "threadButtons": [
+      "",
+      " New chat",
+      "New chatNov 14, 5:15 PM",
+      "Audit draft sourceNov 14, 5:15 PM",
+      "Viscosity trend checkNov 13, 5:15 PM"
+    ],
+    "draftPersistenceInCode": false
+  }
+}

@@ -4,6 +4,10 @@ import { useCallback, useEffect, useState } from "react";
 import Link from "next/link";
 import { useParams, useRouter } from "next/navigation";
 import type { User, Workbench } from "@arp/shared-types";
+import { Button } from "@/components/ui/button";
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { SettingsDialog } from "@/components/workbench/settings-dialog";
+import { LibraryDialog } from "@/components/workbench/library-dialog";
 import { ChatPanel } from "@/components/chat/chat-panel";
 import { ChatThreads } from "@/components/chat/chat-threads";
 import { FileExplorer } from "@/components/explorer/file-explorer";
@@ -23,7 +27,17 @@ export default function WorkbenchPage() {
   const { workbenchId } = useParams<{ workbenchId: string }>();
   const router = useRouter();
   const [state, setState] = useState<State>({ kind: "loading" });
+  const [configurationView, setConfigurationView] = useState<"settings" | "library" | null>(null);
   const viewerTabs = useViewerTabs(workbenchId);
+  const [confirmLeave, setConfirmLeave] = useState<((discard: boolean) => void) | null>(null);
+  const confirmNavigation = () => {
+    if (!viewerTabs.tabs.some((tab) => tab.dirty)) return Promise.resolve(true);
+    return new Promise<boolean>((resolve) => setConfirmLeave(() => resolve));
+  };
+  const finishConfirmation = (discard: boolean) => {
+    confirmLeave?.(discard);
+    setConfirmLeave(null);
+  };
   const [filesChanged, setFilesChanged] = useState(0);
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
   const [sessionsChanged, setSessionsChanged] = useState(0);
@@ -79,8 +93,11 @@ export default function WorkbenchPage() {
           <WorkbenchSwitcher
             workbenches={workbenches}
             current={current}
-            onSwitch={(id) => router.push(`/w/${id}`)}
+            onSwitch={async (id) => {
+              if (id !== current.id && await confirmNavigation()) router.push(`/w/${id}`);
+            }}
             onCreate={async (name) => {
+              if (!await confirmNavigation()) return;
               const created = await api.createWorkbench(name);
               router.push(`/w/${created.id}`);
             }}
@@ -88,8 +105,29 @@ export default function WorkbenchPage() {
               await api.renameWorkbench(current.id, name);
               await load();
             }}
+            onDelete={async () => {
+              if (!await confirmNavigation()) return false;
+              await api.deleteWorkbench(current.id);
+              safeStorage.setItem(storageKeys.lastWorkbench(me.id ?? ""), "");
+              router.replace("/");
+              return true;
+            }}
           />
+          <Dialog open={!!confirmLeave} onOpenChange={(open) => !open && finishConfirmation(false)}>
+            <DialogContent>
+              <DialogHeader>
+                <DialogTitle>Discard unsaved changes?</DialogTitle>
+                <DialogDescription>Leaving this workbench discards the edits you haven't saved.</DialogDescription>
+              </DialogHeader>
+              <DialogFooter>
+                <Button variant="outline" onClick={() => finishConfirmation(false)}>Keep editing</Button>
+                <Button variant="destructive" onClick={() => finishConfirmation(true)}>Discard changes</Button>
+              </DialogFooter>
+            </DialogContent>
+          </Dialog>
           <span className="text-xs text-muted-foreground" data-testid="current-role">{current.my_role}</span>
+          <SettingsDialog key={current.id} workbenchId={current.id} owner={current.my_role === "owner"} open={configurationView === "settings"} onOpenChange={open => setConfigurationView(open ? "settings" : null)} onOpenLibrary={() => setConfigurationView("library")} />
+          <LibraryDialog key={`library:${current.id}`} workbenchId={current.id} role={current.my_role} onSaved={bumpSessions} open={configurationView === "library"} onOpenChange={open => setConfigurationView(open ? "library" : null)} />
         </>
       }
       explorer={(
@@ -115,7 +153,7 @@ export default function WorkbenchPage() {
         />
       }
       viewer={<ResultViewer workbenchId={current.id} canWrite={canWrite} tabs={viewerTabs} onSaved={() => setFilesChanged((n) => n + 1)} />}
-      chat={<ChatPanel sessionId={activeSessionId} canWrite={canWrite} refreshSignal={sessionsChanged} onCreate={() => void createChat()} onSessionChanged={bumpSessions} />}
+      chat={<ChatPanel workbenchId={current.id} sessionId={activeSessionId} canWrite={canWrite} refreshSignal={sessionsChanged} onCreate={() => void createChat()} onSessionChanged={bumpSessions} />}
     />
   );
 }

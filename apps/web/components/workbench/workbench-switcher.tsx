@@ -2,7 +2,7 @@
 
 import { useState } from "react";
 import type { Workbench } from "@arp/shared-types";
-import { Check, ChevronsUpDown, Pencil, Plus } from "lucide-react";
+import { Check, ChevronsUpDown, Pencil, Plus, Trash2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import {
   DropdownMenu,
@@ -13,6 +13,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { WorkbenchNameDialog } from "./workbench-name-dialog";
+import { DeleteWorkbenchDialog } from "./delete-workbench-dialog";
 
 interface Props {
   workbenches: Workbench[];
@@ -20,13 +21,14 @@ interface Props {
   onSwitch: (id: string) => void;
   onCreate: (name: string) => Promise<void>;
   onRename: (name: string) => Promise<void>;
+  onDelete: () => Promise<boolean>;
 }
 
 const ROLE_LABEL: Record<Workbench["my_role"], string> = { owner: "Owner", editor: "Editor", viewer: "Viewer" };
 
 /** Top-navigation Workbench Switcher (v0.2 §4.5, PR-1.1). Rename is offered to owners only (PR-1.4). */
-export function WorkbenchSwitcher({ workbenches, current, onSwitch, onCreate, onRename }: Props) {
-  const [dialog, setDialog] = useState<"create" | "rename" | null>(null);
+export function WorkbenchSwitcher({ workbenches, current, onSwitch, onCreate, onRename, onDelete }: Props) {
+  const [dialog, setDialog] = useState<"create" | "rename" | "delete" | null>(null);
   const canRename = current.my_role === "owner";
 
   return (
@@ -58,8 +60,15 @@ export function WorkbenchSwitcher({ workbenches, current, onSwitch, onCreate, on
               <Pencil className="size-4" aria-hidden /> Rename current workbench…
             </DropdownMenuItem>
           )}
+          {canRename && <>
+            <DropdownMenuSeparator />
+            <DropdownMenuItem variant="destructive" onSelect={() => setDialog("delete")}>
+              <Trash2 className="size-4" aria-hidden /> Delete current workbench…
+            </DropdownMenuItem>
+          </>}
         </DropdownMenuContent>
       </DropdownMenu>
+      <DeleteWorkbenchDialog open={dialog === "delete"} onOpenChange={open => setDialog(open ? "delete" : null)} name={current.name} onDelete={onDelete} />
 
       <WorkbenchNameDialog
         open={dialog === "create"}

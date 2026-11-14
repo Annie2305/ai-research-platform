@@ -1,0 +1,59 @@
+import { defineConfig } from "@playwright/test";
+import base from "./playwright.config";
+
+/**
+ * E2E against the real backend (tickets 09 and 10): identity, workbenches and chat come from apps/api on PostgreSQL
+ * and Redis, with the agent-worker running the scripted development model; files still come from the mock (see
+ * apps/web/next.config.ts). Runs the switcher tests (shell.spec.ts) and the real chat tests (chat-real.spec.ts) by
+ * default; pass other spec files on the command line to try them.
+ *
+ * Needs a running PostgreSQL and Redis. E2E_DATABASE_URL is a database this run may WIPE: the API resets, migrates and
+ * seeds it on start (allowed only because DEPLOYMENT_ENV=ci). E2E_REDIS_URL is a Redis it may write to. Without Docker:
+ *   npm run db:local -w @arp/api -- start      # prints DATABASE_URL
+ *   npm run redis:local -w @arp/api -- start   # prints REDIS_URL
+ *   E2E_DATABASE_URL=<that URL> E2E_REDIS_URL=<that URL> npm run test:e2e:real
+ *   npm run db:local -w @arp/api -- stop && npm run redis:local -w @arp/api -- stop
+ */
+const DATABASE_URL = process.env.E2E_DATABASE_URL;
+if (!DATABASE_URL) throw new Error("E2E_DATABASE_URL is required (a PostgreSQL database this run may wipe). See playwright.real-backend.config.ts.");
+const REDIS_URL = process.env.E2E_REDIS_URL;
+if (!REDIS_URL) throw new Error("E2E_REDIS_URL is required (a Redis this run may write to). See playwright.real-backend.config.ts.");
+
+const REAL_API_PORT = 18090;
+
+type WebServer = Exclude<NonNullable<typeof base.webServer>, unknown[]>;
+const [mock, web] = base.webServer as WebServer[];
+
+export default defineConfig({
+  ...base,
+  testIgnore: undefined,
+  testMatch: process.argv.some((a) => a.endsWith(".spec.ts")) ? undefined : ["shell.spec.ts", "chat-real.spec.ts", "settings.spec.ts", "library-real.spec.ts", "library-ui-real.spec.ts", "workbench-removal.spec.ts"],
+  webServer: [
+    {
+      command: "npm run e2e:serve -w @arp/api",
+      url: `http://127.0.0.1:${REAL_API_PORT}/healthz`,
+      env: {
+        DATABASE_URL,
+        REDIS_URL,
+        AUTH_MODE: "dev",
+        DEPLOYMENT_ENV: "ci",
+        DEV_AUTH_DEFAULT_USER: "researcher",
+        API_HOST: "127.0.0.1",
+        API_PORT: String(REAL_API_PORT),
+        LOG_LEVEL: "warn",
+      },
+      reuseExistingServer: false,
+      timeout: 60_000,
+    },
+    {
+      // Starts after the API has reset and migrated the database; it has no HTTP port, so wait for its log line.
+      command: "npm run worker -w @arp/api",
+      wait: { stdout: /agent-worker started/ },
+      env: { DATABASE_URL, REDIS_URL, DEPLOYMENT_ENV: "ci", AGENT_PROVIDER_ATTRIBUTION: "none", AGENT_DEV_STREAM_DELAY_MS: "25" },
+      reuseExistingServer: false,
+      timeout: 60_000,
+    },
+    mock!,
+    { ...web!, env: { ...web!.env, PLATFORM_API_URL: `http://127.0.0.1:${REAL_API_PORT}` } },
+  ],
+});

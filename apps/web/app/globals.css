@@ -4,6 +4,31 @@
 
 @custom-variant dark (&:is(.dark *));
 
+/* Opacity-only transitions keep text crisp and avoid repainting a blurred workbench. */
+@keyframes dialog-reveal {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+.dialog-overlay[data-state="open"], .dialog-surface[data-state="open"] {
+  animation: dialog-reveal 160ms cubic-bezier(0.2, 0.8, 0.2, 1) both;
+}
+.dialog-overlay[data-state="closed"], .dialog-surface[data-state="closed"] {
+  animation: dialog-reveal 100ms ease-out reverse both;
+}
+.configuration-panel {
+  height: min(46rem, 85dvh);
+}
+.configuration-scroll {
+  scrollbar-gutter: stable;
+  overscroll-behavior: contain;
+}
+@media (prefers-reduced-motion: reduce) {
+  .dialog-overlay, .dialog-surface {
+    animation: none !important;
+  }
+}
+
 :root {
   color-scheme: light;
   --background: oklch(1 0 0);
@@ -41,7 +66,8 @@
 }
 
 @theme inline {
-  --font-sans: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, "Noto Sans", "PingFang TC", "Microsoft JhengHei", sans-serif;
+  --font-sans: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, "Noto Sans", "Noto Sans CJK TC", "Noto Sans TC", "PingFang TC", "Microsoft JhengHei", "WenQuanYi Micro Hei", sans-serif;
+  --font-mono: ui-monospace, "SFMono-Regular", Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", "Noto Sans Mono", monospace;
   --font-heading: var(--font-sans);
   --color-sidebar-ring: var(--sidebar-ring);
   --color-sidebar-border: var(--sidebar-border);
@@ -128,3 +154,38 @@
     @apply font-sans;
   }
 }
+/* Research workspace tokens: indigo actions, mint accents, quiet surfaces. */
+:root {
+  --background: #f7f8fc; --foreground: #20243b;
+  --card: #ffffff; --card-foreground: #20243b;
+  --popover: #ffffff; --popover-foreground: #20243b;
+  --primary: #4946c7; --primary-foreground: #ffffff;
+  --secondary: #e8ecfa; --secondary-foreground: #30385a;
+  --muted: #edf0f7; --muted-foreground: #536078;
+  --accent: #d9f4ea; --accent-foreground: #175847;
+  --border: #ccd3e3; --input: #b5bfd4; --ring: #6861dc;
+  --sidebar: #edf0f7; --radius: 0.75rem;
+}
+.dark {
+  color-scheme: dark;
+  --background: #141827; --foreground: #edf0fa;
+  --card: #1e2437; --card-foreground: #edf0fa;
+  --popover: #1e2437; --popover-foreground: #edf0fa;
+  --primary: #b8b4ff; --primary-foreground: #222046;
+  --secondary: #2b3350; --secondary-foreground: #edf0fa;
+  --muted: #252d43; --muted-foreground: #b6c0d7;
+  --accent: #21483f; --accent-foreground: #a8efcf;
+  --border: #46506a; --input: #596580; --ring: #b8b4ff;
+  --sidebar: #1e2437;
+}
+/* Speaker labels sit outside the soft bubbles to avoid nested box framing. */
+.chat-message { max-width: 96%; color: var(--foreground); }
+.chat-speaker { display: flex; align-items: center; gap: 0.4rem; padding-inline: 0.4rem; margin-bottom: 0.15rem; }
+.chat-speaker::before { content: ""; width: 0.375rem; height: 0.375rem; border-radius: 50%; background: var(--primary); flex-shrink: 0; }
+.chat-message-body { padding: 0.875rem 1rem; border-radius: 1.125rem; overflow-wrap: anywhere; }
+.chat-message-user { align-self: flex-end; max-width: 86%; }
+.chat-message-user > .chat-speaker { justify-content: flex-end; }
+.chat-message-user > .chat-message-body { background: var(--secondary); color: var(--secondary-foreground); border-bottom-right-radius: 0.5rem; }
+.chat-message-agent { align-self: flex-start; }
+.chat-message-agent > .chat-message-body { background: var(--card); color: var(--card-foreground); border-top-left-radius: 0.5rem; }
+.chat-message-agent > .chat-speaker::before { background: var(--accent-foreground); }

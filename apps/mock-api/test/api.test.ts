@@ -41,6 +41,35 @@ async function findFile(workbenchId: string, folderPath: string, name: string) {
 }
 
 describe("workbenches (AC-01)", () => {
+  it("soft deletion is owner-only, blocks active runs and conceals retained files and sessions", () => {
+    const local = new Store({ runStepMs: 1000 });
+    const users = seed(local);
+    const wb = local.createWorkbench(users.researcher, "Disposable study");
+    local.addMember(wb.id, users.outsider, "editor");
+    expect(() => local.deleteWorkbench(users.outsider, wb.id)).toThrow();
+    local.addMember(wb.id, users.outsider, "viewer");
+    expect(() => local.deleteWorkbench(users.outsider, wb.id)).toThrow();
+    const version = local.writeFile(users.researcher, wb.id, "/retained.txt", Buffer.from("Retained"));
+    const session = local.chat.createSession(users.researcher, wb.id);
+    const run = local.chat.sendMessage(users.researcher, session.id!, "Synthetic run");
+    expect(() => local.deleteWorkbench(users.researcher, wb.id)).toThrow("active agent runs");
+    local.chat.cancel(users.researcher, run.id!);
+    local.deleteWorkbench(users.researcher, wb.id);
+    expect(local.listWorkbenches(users.researcher).some(item => item.id === wb.id)).toBe(false);
+    expect(() => local.getWorkbench(users.researcher, wb.id)).toThrow();
+    expect(() => local.chat.getSession(users.researcher, session.id!)).toThrow();
+    expect(() => local.getFile(users.researcher, version.file_id!)).toThrow();
+  });
+  it("returns not_found for malformed URL encoding and keeps serving requests", async () => {
+    const malformed = await get("/api/v1/files/%E0");
+    expect(malformed.status).toBe(404);
+    expect(((await malformed.json()) as ApiError).code).toBe("not_found");
+
+    const next = await get("/healthz");
+    expect(next.status).toBe(200);
+    expect(await next.json()).toEqual({ status: "ok" });
+  });
+
   it("lists only workbenches the caller is a member of", async () => {
     const page = (await (await get("/api/v1/workbenches")).json()) as WorkbenchPage;
     expect(page.items!.map((w) => [w.name, w.my_role])).toEqual([

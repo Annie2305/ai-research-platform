@@ -1,3 +1,6 @@
+import type { PlatformComponents } from "@arp/shared-types";
+import type { LibraryConfig } from "./library";
+type ConfigSchemas = PlatformComponents["schemas"];
 import type { AgentRun, ApiError, ContentUrl, File, FileVersion, Folder, FolderListing, Session, TranscriptEntry, User, Workbench, WorkbenchPage } from "@arp/shared-types";
 
 /** Typed client for the platform API. Types are generated from platform-api.openapi.yaml (AR-11.5). */
@@ -10,9 +13,16 @@ export class ApiRequestError extends Error {
   }
 }
 
+export class InvalidTextEncodingError extends Error {
+  constructor() {
+    super("This file isn't valid UTF-8. Download it to open it.");
+  }
+}
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  // FormData bodies set their own multipart boundary; everything else is JSON.
-  const jsonHeaders: Record<string, string> = init?.body instanceof FormData ? {} : { "content-type": "application/json" };
+  // FormData bodies set their own multipart boundary; other bodies are JSON. Bodyless requests (cancel, delete)
+  // send no content type: the real API rejects an empty body declared as JSON.
+  const jsonHeaders: Record<string, string> = init?.body == null || init.body instanceof FormData ? {} : { "content-type": "application/json" };
   const res = await fetch(path, { ...init, headers: { ...jsonHeaders, ...init?.headers } });
   if (!res.ok) {
     const body = (await res.json().catch(() => null)) as ApiError | null;
@@ -23,10 +33,23 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
+  library: (id: string) => request<ConfigSchemas["LibraryItemPage"]>(`/api/v1/workbenches/${id}/library/items`),
+  createLibraryItem: (id: string, input: ConfigSchemas["LibraryItemInput"]) => request<ConfigSchemas["LibraryItemVersion"]>(`/api/v1/workbenches/${id}/library/items`, { method: "POST", body: JSON.stringify(input) }),
+  versionLibraryItem: (id: string, input: ConfigSchemas["LibraryItemInput"]) => request<ConfigSchemas["LibraryItemVersion"]>(`/api/v1/library/items/${id}/versions`, { method: "POST", body: JSON.stringify(input) }),
+  forkLibraryItem: (workbenchId: string, id: string, version: string) => request<ConfigSchemas["LibraryItemVersion"]>(`/api/v1/workbenches/${workbenchId}/library/items/${id}/fork`, { method: "POST", body: JSON.stringify({ version }) }),
+  applyBundle: (workbenchId: string, id: string, version: string, draft: ConfigSchemas["AgentConfigSnapshotInput"]) => request<ConfigSchemas["BundleDraft"]>(`/api/v1/workbenches/${workbenchId}/library/items/${id}/apply`, { method: "POST", body: JSON.stringify({ version, draft }) }),
+  bundleUpdates: (id: string) => request<ConfigSchemas["BundleUpdates"]>(`/api/v1/workbenches/${id}/agent-config/bundle-updates`),
+  agentConfig: (id: string) => request<LibraryConfig>(`/api/v1/workbenches/${id}/agent-config`),
+  agentConfigHistory: (id: string) => request<ConfigSchemas["AgentConfigVersion"][]>(`/api/v1/workbenches/${id}/agent-config/versions`),
+  models: () => request<ConfigSchemas["CatalogModel"][]>("/api/v1/catalog/models"),
+  tools: () => request<ConfigSchemas["ToolDefinition"][]>("/api/v1/catalog/tools"),
+  skills: () => request<ConfigSchemas["Skill"][]>("/api/v1/catalog/skills"),
+  saveAgentConfig: (id: string, version: number, input: ConfigSchemas["AgentConfigSnapshotInput"]) => request<LibraryConfig>(`/api/v1/workbenches/${id}/agent-config`, { method: "PUT", headers: { "if-match": `"${version}"` }, body: JSON.stringify(input) }),
   me: () => request<User>("/api/v1/me"),
   listWorkbenches: () => request<WorkbenchPage>("/api/v1/workbenches"),
   getWorkbench: (id: string) => request<Workbench>(`/api/v1/workbenches/${encodeURIComponent(id)}`),
   createWorkbench: (name: string) => request<Workbench>("/api/v1/workbenches", { method: "POST", body: JSON.stringify({ name }) }),
+  deleteWorkbench: (id: string) => request<void>(`/api/v1/workbenches/${encodeURIComponent(id)}`, { method: "DELETE" }),
   renameWorkbench: (id: string, name: string) =>
     request<Workbench>(`/api/v1/workbenches/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify({ name }) }),
 
@@ -76,7 +99,12 @@ export const api = {
       const body = (await res.json().catch(() => null)) as ApiError | null;
       throw new ApiRequestError(res.status, body ?? { code: "internal", message: `HTTP ${res.status}`, request_id: "" });
     }
-    return new TextDecoder().decode(await res.arrayBuffer());
+    const bytes = await res.arrayBuffer();
+    try {
+      return new TextDecoder("utf-8", { ignoreBOM: true, fatal: true }).decode(bytes);
+    } catch {
+      throw new InvalidTextEncodingError();
+    }
   },
   /** Saves a new version; `baseVersion` goes in If-Match, so a stale base fails with `version_conflict` (PR-4.4). */
   saveContent: (fileId: string, baseVersion: number, body: string) =>
@@ -94,8 +122,19 @@ export const api = {
   /** Soft delete: the transcript and runs stay for lineage; refused with `run_active` during a run. */
   deleteSession: (sessionId: string) => request<void>(`/api/v1/sessions/${encodeURIComponent(sessionId)}`, { method: "DELETE" }),
   getSession: (sessionId: string) => request<Session>(`/api/v1/sessions/${encodeURIComponent(sessionId)}`),
-  transcript: (sessionId: string) =>
-    request<{ items?: TranscriptEntry[]; next_cursor?: string | null }>(`/api/v1/sessions/${encodeURIComponent(sessionId)}/transcript`),
+  /** The whole persisted transcript, following `next_cursor` page by page (200 entries per request). */
+  transcript: async (sessionId: string) => {
+    const items: TranscriptEntry[] = [];
+    let cursor: string | null | undefined;
+    do {
+      const page: { items?: TranscriptEntry[]; next_cursor?: string | null } = await request(
+        `/api/v1/sessions/${encodeURIComponent(sessionId)}/transcript?limit=200` + (cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""),
+      );
+      items.push(...(page.items ?? []));
+      cursor = page.next_cursor;
+    } while (cursor);
+    return { items, next_cursor: null };
+  },
   /** Starts an agent run; `run_active` or `context_exceeded` when admission fails. */
   sendMessage: (sessionId: string, text: string) =>
     request<AgentRun>(`/api/v1/sessions/${encodeURIComponent(sessionId)}/messages`, { method: "POST", body: JSON.stringify({ text }) }),

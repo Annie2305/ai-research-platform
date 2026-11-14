@@ -1,0 +1,101 @@
+# Backend services for local development (component-architecture §3, ticket 09).
+#   docker compose up --build        # API on http://localhost:8080, then: npm run dev:web with PLATFORM_API_URL
+# Synthetic data only. Credentials here are for local use and are not secrets.
+# Later tickets add job-worker, sandbox-manager, mock-simulator and the S3-compatible store.
+name: arp
+
+x-api-build: &api-build
+  context: .
+  dockerfile: apps/api/Dockerfile
+
+x-db-url: &db-url postgres://arp:arp-local-only@postgres:5432/arp
+
+services:
+  postgres:
+    image: postgres:17.6-bookworm
+    environment:
+      POSTGRES_USER: arp
+      POSTGRES_PASSWORD: arp-local-only
+      POSTGRES_DB: arp
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U arp -d arp"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    networks: [app]
+
+  redis:
+    image: redis:7.4.5-bookworm
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    networks: [app]
+
+  # One-shot: versioned migrations, then the synthetic dev seed (refused outside local and ci).
+  migrate:
+    build: *api-build
+    command: ["sh", "-c", "/app/node_modules/.bin/tsx src/cli/migrate.ts up && /app/node_modules/.bin/tsx src/cli/seed-dev.ts"]
+    environment:
+      DATABASE_URL: *db-url
+      DEPLOYMENT_ENV: local
+    depends_on:
+      postgres: { condition: service_healthy }
+    restart: "no"
+    networks: [app]
+
+  api:
+    build: *api-build
+    init: true
+    environment:
+      DATABASE_URL: *db-url
+      # Dev auth kill switch: the API exits at startup if DEPLOYMENT_ENV isn't local or ci (AR-13.2).
+      AUTH_MODE: dev
+      DEPLOYMENT_ENV: local
+      DEV_AUTH_DEFAULT_USER: researcher
+      API_HOST: 0.0.0.0
+      API_PORT: "8080"
+      # Agent-run queue and run event streams (ticket 10).
+      REDIS_URL: redis://redis:6379
+    ports:
+      - "127.0.0.1:8080:8080"
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
+      migrate: { condition: service_completed_successfully }
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8080/healthz').then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 10s
+    networks: [edge, app]
+
+  # Runs agent runs from the queue (ADR-001): pi-agent-core with the scripted development model and the mock tool
+  # until configuration snapshots exist (ticket 13). No published ports, app network only.
+  agent-worker:
+    build: *api-build
+    init: true
+    command: ["/app/node_modules/.bin/tsx", "src/agent-worker/main.ts"]
+    environment:
+      DATABASE_URL: *db-url
+      REDIS_URL: redis://redis:6379
+      DEPLOYMENT_ENV: local
+      # Required, no implicit default (pi-integration §4.1, open decision D-01). `none` sends no attribution headers.
+      AGENT_PROVIDER_ATTRIBUTION: none
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
+      migrate: { condition: service_completed_successfully }
+    networks: [app]
+
+networks:
+  edge: {}
+  app:
+    internal: true
+
+volumes:
+  pgdata: {}

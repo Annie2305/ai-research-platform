@@ -10,7 +10,7 @@ A multi-workbench agentic research platform built on the Pi agent runtime.
 
 ## Current phase
 
-**Phase 1: Frontend foundation.** The web app runs against a stateful mock API with **synthetic data only**.
+**Phase 2: Backend and Pi agent.** Identity, workbenches, chat, model configuration and the Library API run on the real API (`apps/api`, PostgreSQL/Redis). File workflows still use the stateful mock API. **Synthetic data only.**
 
 ## Development
 
@@ -26,11 +26,172 @@ npm run dev:mock      # mock API on :8080, mock content origin on :8081
 npm run dev:web       # web app on :3000 (proxies /api to the mock)
 ```
 
+### Real API (identity and workbenches)
+
+The web app proxies `/api`. Routes the real API implements (`REAL_API_ROUTES` in `apps/web/next.config.ts`) go to
+`PLATFORM_API_URL` when it's set; the rest go to the mock at `MOCK_API_URL`. Both backends seed the same users and
+workbenches with the same IDs (`DEV_SEED` in `@arp/shared-types`), so seeded workbenches show their mock files and chats.
+A workbench created on the real API has no files or chats in the mock yet.
+
+**With Docker:** `docker compose up --build` starts PostgreSQL, Redis, a one-shot migrate-and-seed job and the API on
+`:8080`. Then run the mock on another port and point the web app at both:
+
+```sh
+MOCK_API_PORT=8090 npm run dev:mock
+MOCK_API_URL=http://localhost:8090 PLATFORM_API_URL=http://localhost:8080 npm run dev:web
+```
+
+**Without Docker** (needs the PostgreSQL 17 server binaries, for example `brew install postgresql@17`; set `PG_BIN` if they aren't found):
+
+```sh
+npm run db:local -w @arp/api -- start             # throwaway server on :55432, prints DATABASE_URL
+export DATABASE_URL=postgres://postgres@127.0.0.1:55432/arp DEPLOYMENT_ENV=local
+npm run db:migrate -w @arp/api && npm run db:seed -w @arp/api
+AUTH_MODE=dev DEV_AUTH_DEFAULT_USER=researcher npm run dev:api   # API on :8080
+# then the mock and web commands above
+npm run db:local -w @arp/api -- stop
+```
+
+**Dev auth** is local and CI only: the API refuses to start with `AUTH_MODE=dev` unless `DEPLOYMENT_ENV` is `local`
+or `ci` (AR-13.2). A request names its user in the `x-dev-user` header (unknown users are created on first use);
+without it, the user is `DEV_AUTH_DEFAULT_USER`.
+
+**Tests.** `npm test` runs the API's HTTP-seam tests against real PostgreSQL: a throwaway server from the local
+binaries, or the server at `TEST_DATABASE_URL` (a URL without a database name). Each run creates and drops its own
+database. `npm run test:e2e` runs the E2E suite on the mock alone; `E2E_DATABASE_URL=<url> npm run test:e2e:real`
+runs the switcher tests against the real API (that database is wiped and re-seeded).
+
+### Models and agent configuration (ticket 13)
+
+Every run uses its workbench's saved **agent configuration snapshot** (model, tools, skills, parameters). The dev seed
+gives each seeded workbench the scripted development model, so chat works without any external provider. A workbench
+without a snapshot can't start runs (`config_invalid`).
+
+- **Register a model** (Platform Admin only; the dev seed has the `platform-admin` user): `POST /api/v1/catalog/models`
+  with a complete pi-ai `Model` as `pi_model` and a **secret reference**, never the key: `env:MODEL_SECRET_<NAME>`
+  (read by the agent-worker from its environment, per request; only `MODEL_SECRET_*` names are accepted) or `none`
+  for a keyless internal gateway (not allowed for Anthropic). Supported `pi_model.api` values: `openai-completions`
+  (also OpenAI-compatible internal gateways), `openai-responses`, `anthropic-messages`, `google-generative-ai`.
+- **Select it for a workbench** (owner only): `PUT /api/v1/workbenches/{id}/agent-config` with
+  `If-Match: "<current version>"` (`"0"` before the first save). Each save is a new immutable version.
+- **Endpoint policy:** outside `local` and `ci`, both the API and the agent-worker require `MODEL_ENDPOINT_ALLOWLIST`
+  (comma-separated origins of the approved internal endpoints). Other endpoints are rejected on registration, on save
+  and when a run resolves; a run never falls back to another model. The scripted development model only runs in local
+  and ci.
+- **Live test with Google (development only):** start the worker with `MODEL_SECRET_GOOGLE` set, register
+  `google-generative-ai` with `secret_ref: "env:MODEL_SECRET_GOOGLE"`. An opt-in test drives Gemma 4 through the whole path:
+  `ARP_LIVE_GOOGLE=1 GOOGLE_API_KEY=… npm test -w @arp/api -- live-google`. Provider requests that fail before any
+  output (Gemma 4 returns HTTP 500 on roughly 40% of first attempts) are retried up to 3 times; agent runs never are.
+
+### Library API (tickets 30–31)
+
+Library skills and prompts are immutable versions in platform scope (admin-authored) or one workbench's scope
+(owner/editor-authored). A viewer can read its workbench's Library but cannot author or withdraw content.
+
+- `GET/POST /api/v1/workbenches/{id}/library/items`: list platform plus local versions, or create a local skill/prompt/bundle/preset.
+  A skill supplies `kind: "skill"`, `name`, `description`, `version`, `body_md`, optional `text_resources` and
+  `allowed_tools`. A prompt supplies `kind: "prompt"`, `prompt_kind: "system" | "message"`, `name`, `description`,
+  `version`, `body` and optional `variables` (named `{{variables}}` in message templates).
+- Platform Admins create platform items with `POST /api/v1/library/items`. Legacy catalogue skill uploads stay supported.
+- `GET/POST /api/v1/library/items/{itemId}/versions` reads history or creates a new immutable version;
+  `GET .../versions/{version}` reads that exact version, including withdrawn content for history.
+- `POST /api/v1/workbenches/{id}/library/items/{itemId}/fork` with `{ "version": "1.0.0" }` copies a visible version
+  into a new local identity at version 1.0.0 and records `forked_from`. Cross-workbench copying is refused.
+- `POST /api/v1/library/items/{itemId}/versions/{version}/withdraw` withdraws a skill/prompt version. New runs using
+  it fail with `config_invalid`; old snapshots and transcripts stay readable.
+
+An owner enables prompt versions by adding `prompts: [{ prompt_id, version }]` to a normal snapshot save. New saves
+use `agent-config-snapshot/2`; schema 1 remains readable. Rendering order is base → skills → Library system prompts
+→ workbench instructions. Message templates are returned by the API and never rendered into the system prompt.
+Open **Library** from the workbench header to browse scope, versions and enabled items. Owners can review a bundle's
+changes, add them to an unsaved draft, toggle items, then **Save configuration**. Saved bundle provenance shows
+customisation and available updates; updates require an explicit review and save. A stale save requires reloading.
+Owners and editors can create, version and fork skills, prompts and preset tools; viewers have read-only access.
+In chat, **Insert prompt** offers approved message templates enabled in the saved configuration, asks for their
+variables and appends the filled text to the message draft. Settings continues to preserve prompt and bundle references.
+Settings contains model, instructions and response preferences; item enablement lives in Library. Its **Manage in
+Library** action opens that view after settings changes have been saved. Library includes search and section shortcuts.
+The Library uses the real API; its browser fault/permission tests use route fixtures in the mock suite.
+
+### Removing a workbench
+
+An owner can choose **Delete current workbench…** in the workbench switcher and confirm its exact name.
+Editors and viewers cannot delete it. Queued or running agent runs must finish or be cancelled first.
+Removal is a soft delete: the workbench leaves listings and normal access checks reject it, while database
+records and lineage are retained. There is no workbench restore or permanent-purge action. If no accessible
+workbench remains, the home screen offers **Create workbench**. Apply migration `0007` before updating the API.
+The real metadata/chat backend and the development mock file service remain separate stores; deletion is not
+synchronized between them. The mixed preview is not the production storage implementation.
+
+### Fonts on Linux
+
+Typography uses local system sans/monospace stacks, with explicit Linux CJK (Noto Sans CJK TC, Noto Sans TC,
+WenQuanYi) and monospace (DejaVu, Liberation, Noto) fallbacks. No external font service or build-time font
+download is required. Fonts render on the **browser's machine**, so deploying the server on Linux does not
+change a Mac/Windows user's installed fonts. Managed Linux browser images should include CJK-capable fonts;
+otherwise Chinese glyph coverage depends on the available generic fallback. Validate English/繁體中文 labels,
+scientific symbols, CSV cells, code and 200% zoom on the actual client image. Identical cross-OS letterforms
+would require a separate decision to ship licensed font assets; the current stack does not bundle them.
+
+Domain Bundles use the same authoring/version/history routes with `kind: "bundle"`, `domain`, `name`, `description`,
+`version` and `manifest: { skills: [], tools: [], prompts: [], parameters?, limits? }`. Every reference must be
+approved and visible to the bundle scope; platform bundles cannot reference local or restricted platform items.
+Manifests contain no model or nested bundles. The real underfill content is delivered in ticket 34.
+
+An owner calls `POST /api/v1/workbenches/{id}/library/items/{itemId}/apply` with `{ version, draft? }`.
+It merges into the supplied unsaved draft or the current snapshot and returns `{ draft, base_etag }`; it saves nothing.
+Before the first snapshot, supply a draft with a model. Matching item identities are replaced at the requested
+version, distinct identities are retained, and bundle defaults override matching parameters/limits. Tool-name
+collisions and normal snapshot validation failures return `config_invalid`. Save the returned draft with normal
+`PUT .../agent-config` and `If-Match: <base_etag>`. Sequential applications retain both bundle references.
+
+The server computes each saved `bundles: [{ bundle_id, version, customised }]`: removing/re-versioning a manifest
+item means `true`; additions and parameter changes alone do not. Publishing a newer version never changes a saved
+snapshot or run. `GET .../agent-config/bundle-updates` reports the highest approved numeric semver and whether an
+update is available. Applying that version is explicit. Withdrawing a bundle blocks future apply/save, while
+existing runs continue using copied item references (individual item withdrawal still blocks new runs).
+
+Preset tools use those Library routes with `kind: "tool"`, `tool_kind: "preset"`, `name`, `description`, `version`,
+`base_tool: { tool_id, version }`, `fixed_arguments`, and `input_schema`. Owners/editors author local presets;
+Platform Admins register platform presets. The base must be an approved builtin (Phase 2: `mock_lookup`),
+never another preset or script. A preset inherits its base's permission, replay policy, timeout and output schema.
+
+The input schema is a closed object excluding fixed properties and retaining all unfixed required fields.
+Supported narrowing uses recursive objects/arrays, matching types, tighter bounds, enum/const restrictions,
+and unchanged pattern/uniqueItems constraints; unsupported keywords are rejected conservatively. Calls reject
+unknown properties and fixed-argument overrides. The dispatcher merges fixed values last, validates the base
+input, and checks the base permission at invocation. An owner enables the preset ID/version through the normal
+snapshot save; the base need not be enabled separately. Execution lineage records the preset ID/version and
+merged input. Duplicate exposed names, builtin shadowing, and withdrawn bases return `config_invalid`.
+The Phase 2 handler allowlist contains `mock_lookup` and the preset dispatcher; the eight production builtins
+and script dispatcher arrive with their implementation phases.
+
+D-09 limits are deployment settings. Set the **same values for API and agent-worker**, then restart both:
+
+| Environment setting | Default |
+|---|---:|
+| `LIBRARY_PROMPT_MAX_BYTES` | 8192 |
+| `LIBRARY_SYSTEM_MAX_BYTES` | 98304 |
+| `LIBRARY_MAX_TOOLS` | 32 |
+| `LIBRARY_MAX_WORKBENCH_ITEMS` | 100 |
+
+All values must be positive safe integers. Total system bytes include base text, all skills/resources, enabled
+system prompts, workbench instructions and wrappers. Each rendered skill still has the D-07 32 KiB cap. Local
+item quota counts identities across Library kinds, including withdrawn items; new versions and platform references
+do not add identities. Raising limits needs no code change; lowering requires a compatibility plan for existing configurations.
+
+Snapshot save and run admission reserve at least half of the selected model context for conversation/tool results:
+fixed system/tool definitions plus output reserve must fit within the other half. Current models have no configured
+token counter, so fixed-input estimates conservatively use UTF-8 bytes as tokens; this may reject content that a
+provider could fit. This estimate is not an exact cross-provider guarantee. Expanded messages and later conversation
+remain subject to admission/runtime `context_exceeded`; content is never truncated or compacted automatically.
+
 ### Workspace layout
 
 | Path | Purpose |
 |---|---|
 | `apps/web` | Next.js UI |
+| `apps/api` | Platform API: identity, workbenches, membership authorisation; SQL migrations in `apps/api/migrations` |
 | `apps/mock-api` | Phase 1 mock of the platform API, plus a mock content origin (ADR-017) |
 | `packages/shared-types` | Types generated from the OpenAPI contracts. Don't edit `src/generated` by hand. |
 

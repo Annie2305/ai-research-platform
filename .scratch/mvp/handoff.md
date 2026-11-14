@@ -1,0 +1,58 @@
+# Handoff: current state
+
+**Snapshot** of the project through ticket 14, the Phase 2 exit, and the UI/UX healthcheck follow-up ticketing (2026-11-14). Read it before starting a ticket. When you finish one, **rewrite** the sections below in place so they stay true. Keep the file under 80 lines. Evidence (commands, pass counts) goes in the ticket's `## Comments`, not here. Past notes: `handoff-archive/`.
+
+## Where things stand
+
+- **Branch** `feat/phase-2-backend` in `~/Desktop/ai-research-platform`, no remote. The Claude worktree's branch `Annie2305/claude` reaches it through `git merge --ff-only`.
+- **Done:** every ticket with `Status: done` (01–14, 30–33, 37, 40–42, 45). Phases 1 and 2 have exited; evidence is in `docs/implementation-plan.md`.
+- **Next:** ticket **15** (Phase 3, unified file storage). Ticket 44 has no blockers and fits before or after it. UI/UX follow-ups HC-02–08 are filed in `.scratch/ui-healthcheck/tickets.md`: six ready-for-agent; HC-06 recovery needs-triage. Suggested UI order starts with HC-03/04 draft protection.
+- **Last verification** (ticket 14): typecheck/lint pass; 212 unit tests pass, 1 live-provider skip; mock E2E 82/82; real E2E 29/29; web build and `npm audit --omit=dev` clean. Evidence: ticket 14's comments.
+- **Ticket 14 follow-up candidate:** the worker writes the terminal status before the terminal event, so an SSE reader whose block times out in that gap gets `cursor_expired` (with state) instead of the terminal event. Recoverable; one more short read would close it.
+- **Library:** searchable header dialog browses bundles/skills/tools/prompts, scope/versions and enabled state. Owners preview bundle changes, customise drafts and save with If-Match; provenance shows customisation and explicit updates. Owners/editors create/version/fork skills, prompts and presets; viewers read only. Chat inserts saved templates with variables. Bundle authoring/withdrawal remains API-only. Settings owns model/instructions/parameters, preserves item references and links to Library; item switches live only in Library. Stable modal frames, opacity-only transitions and reduced-motion support replace zoom/blur. Review: `33-design-review.md`. Schema 1 stays readable; saves use schema 2. D-09 enforced. Contract 0.4.5; migration 0006. Phase 2 handlers: mock_lookup plus preset dispatcher. Underfill is 34.
+- **Workbench removal:** owner-only typed-name confirmation; soft delete retains records and conceals access, blocks active runs and races safely with admission. Empty home offers creation. Contract 0.4.6; migration 0007. Font stacks include Linux CJK/monospace fallbacks; fonts are client-side, not bundled. UX findings/skill mapping: `.scratch/ui-healthcheck/report.md`; HC-01 fullscreen focus is fixed; draft preservation is the highest-priority open UI finding.
+
+## Working a ticket
+
+- **One ticket per session.** Start a fresh session for the next ticket; this file and the ticket carry the context across.
+- **Work solo.** Do the ticket in one agent, without sub-agents. The Product Owner asks Claude for an independent review when one is needed.
+- **Read narrow.** Locate code with `trail ask` / `rg -n`, then read only the lines you need with `sed -n`. Read the spec and long docs by section.
+- **Test in tiers.** While working, run the tests nearest the change. At the end, run each full suite once. Run `test:e2e:real` only when the change touches the real-backend path.
+- **Finish:** tick the checkboxes, add a `## Comments` entry with the evidence, set `Status: done`, rewrite this file, and commit, all in the same commit.
+
+## Waiting on the Product Owner
+
+- **Ticket 39:** the LiteLLM gateway URL, the header name, and whether its value is a secret.
+- **Ticket 38:** the status for a reused idempotency key. Proposed: 422 when the payload differs, 409 while the first request is still in progress.
+- **Contract notes from tickets 09 and 13:** a dev-login mechanism; missing 401, 413, 415, 422 and 503 entries; `If-Match: "0"`; 409 on a duplicate skill. Also: review of contract 0.4.5 (Library/bundle/preset routes), and the ticket 10 design choices (listed in ticket 10's comments).
+- **Repo housekeeping:** whether to commit `.trail/`.
+- **Later phases:** D-01, D-06 (ticket 20), ticket 23, ticket 35, R-22, D-08, and confirming that SSO is OIDC (F-29).
+
+## Gotchas
+
+These aren't in the README. Run instructions for the real stack are in the README; use those.
+
+- **Worktree `node_modules`:** the Claude worktree's install can fall behind the lockfile; run `npm ci` there if imports like `pg` fail.
+- **Owner files:** `.gitignore`, `.claude/`, `.trail/`, `skills-lock.json` and the uncommitted `docs/architecture/*` files belong to the Product Owner. Leave them out of every commit.
+- **E2E next to the preview:** set `NEXT_DIST_DIR=.next-e2e`. Give the real suite its own database and Redis db (for example `arp_e2e_ticket42` and Redis db 8). The preview worker on db 0 would otherwise take the test jobs.
+- **Sequence unit tests before E2E:** the import-boundary scanner traverses `.next-e2e` and can hit `ENOENT` or time out. API test files share one database and Redis queue, so an in-process worker from one file can take another file's runs: compare a run's stable fields, not its whole row (ticket 14 fixed the bundle test this way). `worker-process.test.ts` spawns real worker processes on Redis db 9 for that reason.
+- **E2E shares one mock store:** use unique names (`tests/e2e/helpers.ts`), exact selectors, and close Radix menus before role-based checks.
+- **iCloud duplicates:** `* 2.*` files keep appearing because the Desktop folder syncs. `apps/web/tsconfig.json` excludes them; if the typecheck fails on one anyway, delete it.
+- **Machine:** closing the lid pauses every agent, so keep the Mac open and on power for unattended runs. Docker runs through Colima (`colima start` after a reboot). Node 22.23.5 comes from `/opt/homebrew/bin/node`.
+- **Providers:** Google answers HTTP 500 to about 40% of Gemma 4 requests, so expect some `provider_error` runs. Ticket 08's recorded provider responses are hand-written, and need real captures once a provider is approved.
+- **Unverified leftovers from the ticket 09 review:** migration-runner tests, the `MOCK_API_URL` default clashing with the Compose API port, and name length counted in UTF-16 units. Check ticket 09's comments before assuming they're done.
+
+## Local preview
+
+It may be running. It doesn't survive a reboot.
+
+- **Web** http://localhost:3001: in `apps/web`, run `MOCK_API_URL=http://localhost:8080 PLATFORM_API_URL=http://127.0.0.1:8090 npx next dev --port 3001`.
+- **Services:** API :8090, agent-worker, mock :8080/:8081, PostgreSQL :55432 (`arp`), Redis :56379. Port 3000 is the Product Owner's own `next start`.
+- **Worker:** needs `AGENT_PROVIDER_ATTRIBUTION=none` and `MODEL_SECRET_GOOGLE`, read from the gitignored `api-key.rtf` with `textutil -convert txt -stdout`. Never print the key. CoWoS-AP6 uses Gemma 4; the other workbenches use the scripted model.
+- **Stop:** kill the `next dev`, `tsx` and mock processes, then `npm run db:local -w @arp/api -- stop` and `npm run redis:local -w @arp/api -- stop`.
+
+- **Preview after ticket 45:** migrations 0004–0007 have not been applied to `arp` by these sessions. Migrate before restarting the preview API/worker; use matching `LIBRARY_*` defaults. Ticket 45 tests use `arp_e2e_ticket45` and Redis db 13. Library needs the real API. The mixed preview's real metadata and mock file stores do not synchronize deletion; production file storage is later work.
+
+## Known limits carried forward
+
+The explorer doesn't refresh from the workbench event stream yet (PR-5.7; `refreshSignal` is the hook point). Listings have no pagination. Fullscreen uses a Radix focus scope and inert/aria-hidden background siblings, preserves viewer state and restores focus on exit; nested dialogs/menus retain focus and first Escape. HC-01 evidence: `.scratch/ui-healthcheck/issues/01-fullscreen-accessibility.md`.

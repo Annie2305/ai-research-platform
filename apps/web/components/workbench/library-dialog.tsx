@@ -1,0 +1,170 @@
+"use client";
+
+import { useCallback, useEffect, useState } from "react";
+import { api, ApiRequestError } from "@/lib/api";
+import { itemEnabled, itemInput, libraryError, snapshotInput, toggleItem, type LibraryItem, type LibraryConfig, type Schemas, type SnapshotInput } from "@/lib/library";
+import { Button } from "@/components/ui/button";
+import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
+import { LibraryAuthor, libraryControl } from "./library-author";
+
+type Config = LibraryConfig;
+type Author = { input: Schemas["LibraryItemInput"]; itemId?: string };
+const sections = [{ kind: "bundle", name: "Bundles" }, { kind: "skill", name: "Skills" }, { kind: "tool", name: "Tools" }, { kind: "prompt", name: "Prompts" }] as const;
+
+export function LibraryDialog({ workbenchId, role, onSaved, open, onOpenChange }: { workbenchId: string; role?: string; onSaved: () => void; open: boolean; onOpenChange: (open: boolean) => void }) {
+  const owner = role === "owner";
+  const canAuthor = owner || role === "editor";
+  const [query, setQuery] = useState("");
+  const [items, setItems] = useState<LibraryItem[]>([]);
+  const [config, setConfig] = useState<Config | null>(null);
+  const [models, setModels] = useState<Schemas["CatalogModel"][]>([]);
+  const [updates, setUpdates] = useState<Schemas["BundleUpdates"]["items"]>([]);
+  const [draft, setDraft] = useState<SnapshotInput | null>(null);
+  const [review, setReview] = useState<{ before: SnapshotInput; after: SnapshotInput; name: string } | null>(null);
+  const [author, setAuthor] = useState<Author | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [dirty, setDirty] = useState(false);
+  const [error, setError] = useState("");
+  const [problems, setProblems] = useState<string[]>([]);
+  const [conflict, setConflict] = useState(false);
+  const [notice, setNotice] = useState("");
+  const [itemError, setItemError] = useState<{ key: string; text: string } | null>(null);
+  const load = useCallback(async () => {
+    setBusy(true); setDraft(null); setError(""); setProblems([]); setConflict(false); setReview(null); setAuthor(null); setDirty(false); setNotice(""); setItemError(null);
+    try {
+      const [page, current, catalogue] = await Promise.all([
+        api.library(workbenchId),
+        api.agentConfig(workbenchId).catch(e => { if (e instanceof ApiRequestError && e.status === 404) return null; throw e; }),
+        api.models(),
+      ]);
+      const bundleUpdates = current ? await api.bundleUpdates(workbenchId) : { items: [] };
+      setItems(page.items); setConfig(current); setModels(catalogue); setUpdates(bundleUpdates.items);
+      setDraft(current?.snapshot ? snapshotInput(current.snapshot) : { model: { catalog_entry_id: catalogue.find(m => m.status === "approved")?.id ?? "" }, parameters: {}, tools: [], skills: [], prompts: [], bundles: [] });
+    } catch (e) { setError(libraryError(e)); }
+    finally { setBusy(false); }
+  }, [workbenchId]);
+  useEffect(() => { if (open) { setQuery(""); void load(); } }, [open, load]);
+  async function apply(item: LibraryItem) {
+    if (!draft || !owner) return;
+    setBusy(true); setItemError(null); setNotice("");
+    try {
+      const result = await api.applyBundle(workbenchId, item.item_id, item.version, draft);
+      // Keep the version loaded with our draft: applying must never silently rebase stale edits.
+      setReview({ before: draft, after: result.draft, name: `${item.name} · ${item.version}` });
+    } catch (e) { setItemError({ key: `${item.item_id}:${item.version}`, text: libraryError(e) }); }
+    finally { setBusy(false); }
+  }
+  async function save() {
+    if (!draft || !owner) return;
+    setBusy(true); setError(""); setProblems([]);
+    try {
+      const saved = await api.saveAgentConfig(workbenchId, config?.version ?? 0, draft);
+      setConfig(saved); setDraft(snapshotInput(saved.snapshot!)); setDirty(false); setNotice("Configuration saved.");
+      onSaved(); setUpdates((await api.bundleUpdates(workbenchId)).items);
+    } catch (e) {
+      setError(libraryError(e));
+      if (e instanceof ApiRequestError) {
+        setConflict(e.error.code === "version_conflict");
+        setProblems((e.error.details as { problems?: string[] } | undefined)?.problems ?? []);
+      }
+    } finally { setBusy(false); }
+  }
+  async function fork(item: LibraryItem) {
+    setBusy(true); setItemError(null);
+    try {
+      const forked = await api.forkLibraryItem(workbenchId, item.item_id, item.version);
+      setItems(await api.library(workbenchId).then(page => page.items));
+      setNotice(`Forked ${item.name} at ${forked.version}. The original is unchanged.`);
+      const input = itemInput(forked);
+      if (input) setAuthor({ input: { ...input, version: "1.0.1" }, itemId: forked.item_id });
+    } catch (e) { setItemError({ key: `${item.item_id}:${item.version}`, text: libraryError(e) }); }
+    finally { setBusy(false); }
+  }
+  function create(kind: "skill" | "prompt" | "tool") {
+    const common = { name: "", description: "", version: "1.0.0" };
+    const base = items.find(i => i.kind === "tool" && i.tool_kind === "builtin" && i.status === "approved");
+    setAuthor({ input: kind === "skill" ? { ...common, kind, body_md: "", allowed_tools: [], text_resources: {} }
+      : kind === "prompt" ? { ...common, kind, prompt_kind: "message", body: "", variables: [] }
+      : { ...common, kind, tool_kind: "preset", base_tool: { tool_id: base?.item_id ?? "", version: base?.version ?? "1.0.0" }, fixed_arguments: {}, input_schema: base?.kind === "tool" ? base.input_schema : { type: "object", additionalProperties: false, properties: {} } } });
+  }
+  return <Dialog open={open} onOpenChange={onOpenChange}>
+    <DialogTrigger asChild><Button variant="ghost">Library</Button></DialogTrigger>
+    <DialogContent className="configuration-panel flex flex-col overflow-hidden sm:max-w-4xl">
+      <DialogHeader className="shrink-0 border-b pb-4 pr-8"><DialogTitle>Library</DialogTitle><DialogDescription>Discover, author and enable reusable items. Save your configuration to make them available in chat.</DialogDescription></DialogHeader>
+      <div className="shrink-0 space-y-3">
+        <input aria-label="Search Library" type="search" placeholder="Find a bundle, skill, tool or prompt…" className={libraryControl} value={query} onChange={e => setQuery(e.target.value)} />
+        <nav aria-label="Library sections" className="flex flex-wrap gap-1">{sections.map(section => <a key={section.kind} href={`#library-${section.kind}`} className="rounded-md px-3 py-1.5 text-sm text-muted-foreground hover:bg-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring">{section.name}</a>)}</nav>
+      </div>
+      <div className="configuration-scroll min-h-0 flex-1 space-y-4 overflow-y-auto pr-1">
+      {(busy || notice) && <p role="status">{busy ? "Loading…" : notice}</p>}
+      {error && <p role="alert" className="text-destructive">{error}</p>}
+      {(conflict || (!draft && !busy)) && <Button onClick={() => void load()}>Reload Library</Button>}
+      {draft && <>
+        {query.trim() && <p role="status">{items.filter(i => `${i.name} ${i.description} ${i.version} ${i.scope}`.toLowerCase().includes(query.toLowerCase().trim())).length} matching items</p>}
+        <p>Saved configuration version: {config?.version ?? 0}{dirty && " · Unsaved draft"}{!owner && (canAuthor ? " · Editors can author; an owner must save the configuration." : " · Read-only")}</p>
+        {owner && !config && <label>Initial model<select aria-label="Draft model" className={libraryControl} disabled={busy || conflict || !!review} value={draft.model.catalog_entry_id} onChange={e => { setDraft({ ...draft, model: { catalog_entry_id: e.target.value } }); setDirty(true); }}>
+          {!models.some(m => m.status === "approved" && m.id === draft.model.catalog_entry_id) && <option value={draft.model.catalog_entry_id}>Choose an approved model</option>}
+          {models.filter(m => m.status === "approved").map(m => <option key={m.id} value={m.id}>{m.provider_id} / {m.model_id}</option>)}
+        </select></label>}
+        {!!config?.snapshot?.bundles?.length && <section aria-label="Saved bundle provenance" className="rounded-lg border p-3"><h3 className="font-semibold">Saved bundle provenance</h3>{config.snapshot.bundles.map(ref => {
+          const item = items.find(i => i.item_id === ref.bundle_id && i.version === ref.version);
+          const update = updates.find(u => u.bundle_id === ref.bundle_id);
+          return <p key={ref.bundle_id}>{item?.name ?? ref.bundle_id} · {ref.version}{ref.customised && " · customised"}{update?.update_available && ` · update available (${update.latest_version})`}</p>;
+        })}</section>}
+        {canAuthor && <div className="flex flex-wrap gap-2">{(["skill", "prompt", "tool"] as const).map(kind => <Button key={kind} variant="outline" disabled={busy || !!review} onClick={() => create(kind)}>Create {kind === "tool" ? "preset tool" : kind}</Button>)}</div>}
+        {author && <LibraryAuthor key={`${author.itemId ?? "new"}:${author.input.kind}:${author.input.version}`} workbenchId={workbenchId} initial={author.input} itemId={author.itemId} onCancel={() => setAuthor(null)} onSaved={item => {
+          setItems(previous => [...previous.filter(i => !(i.item_id === item.item_id && i.version === item.version)), item]); setAuthor(null); setNotice(`Published ${item.name} · ${item.version}. Configuration unchanged.`);
+        }} />}
+        {review && <section aria-label="Review bundle changes" className="space-y-3 rounded-lg border p-4">
+          <h3 className="font-semibold">Review {review.name}</h3><p>Review these changes before adding them to the unsaved draft.</p>
+          <DraftChanges before={review.before} after={review.after} items={items} />
+          <div className="flex gap-2"><Button disabled={busy} onClick={() => { setDraft(review.after); setReview(null); setDirty(true); setNotice("Bundle added to draft. Review enabled items, then save the configuration."); }}>Use bundle draft</Button><Button variant="outline" onClick={() => setReview(null)}>Cancel bundle changes</Button></div>
+        </section>}
+        {sections.map(section => <section key={section.kind} id={`library-${section.kind}`} aria-label={section.name} className="scroll-mt-2 space-y-2">
+          <h3 className="font-semibold">{section.name}</h3>
+          {!items.some(i => i.kind === section.kind) && <p className="text-muted-foreground">No {section.name.toLowerCase()} available.</p>}
+          {items.filter(i => i.kind === section.kind && `${i.name} ${i.description} ${i.version} ${i.scope}`.toLowerCase().includes(query.toLowerCase().trim())).map(item => {
+            const key = `${item.item_id}:${item.version}`;
+            const editable = itemInput(item);
+            const enabled = itemEnabled(draft, item);
+            return <article key={key} aria-label={`${item.name} ${item.version}`} className="space-y-2 rounded-lg border p-3">
+              <h4 className="font-medium">{item.name} · {item.version}</h4>
+              <p className="text-xs text-muted-foreground">{item.scope === "platform" ? "Platform" : "Workbench"} · {item.status} · {enabled ? "Enabled" : "Disabled"}{item.kind === "prompt" && ` · ${item.prompt_kind}`}</p>
+              <p>{item.description}</p>
+              {item.forked_from && <p className="text-xs">Forked from {item.forked_from.item_id} · {item.forked_from.version}</p>}
+              <div className="flex flex-wrap items-center gap-2">
+                {item.kind === "bundle" ? owner && <Button variant="outline" disabled={busy || conflict || !!review || item.status !== "approved"} onClick={() => void apply(item)}>Review bundle</Button>
+                  : <label className="flex items-center gap-2"><input type="checkbox" aria-label={`Enable ${item.name} ${item.version}`} checked={enabled} disabled={!owner || busy || conflict || !!review || (!enabled && item.status !== "approved")} onChange={e => { setDraft(toggleItem(draft, item, e.target.checked)); setDirty(true); setNotice(""); }} />Enable</label>}
+                {canAuthor && editable && <>
+                  {item.scope === "workbench" && <Button variant="outline" disabled={busy || !!review} onClick={() => { const parts = item.version.split(".").map(Number); setAuthor({ input: { ...editable, version: `${parts[0]}.${parts[1]}.${(parts[2] ?? 0) + 1}` }, itemId: item.item_id }); }}>New version</Button>}
+                  <Button variant="outline" disabled={busy || !!review} onClick={() => void fork(item)}>Fork</Button>
+                </>}
+              </div>
+              {problems.filter(p => p.includes(item.item_id) || (item.kind === "tool" && p.includes(item.name))).map(p => <p key={p} role="alert" className="text-destructive">{p}</p>)}
+              {itemError?.key === key && <p role="alert" className="text-destructive">{itemError.text}</p>}
+            </article>;
+          })}
+        </section>)}
+        <section aria-label="Configuration review" className="space-y-2 border-t pt-3"><h3 className="font-semibold">Configuration review</h3>
+          <DraftChanges before={config?.snapshot ? snapshotInput(config.snapshot) : { ...draft, tools: [], skills: [], prompts: [], bundles: [] }} after={draft} items={items} />
+          {owner && <div className="flex gap-2"><Button disabled={!dirty || busy || conflict || !!review || !draft.model.catalog_entry_id} onClick={() => void save()}>Save configuration</Button><Button variant="outline" disabled={busy} onClick={() => void load()}>Discard draft and reload</Button></div>}
+        </section>
+      </>}
+      </div>
+    </DialogContent>
+  </Dialog>;
+}
+
+function DraftChanges({ before, after, items }: { before: SnapshotInput; after: SnapshotInput; items: LibraryItem[] }) {
+  const refs = (input: SnapshotInput) => [
+    ...input.tools.map(x => ({ id: x.tool_id, version: x.version })), ...input.skills.map(x => ({ id: x.skill_id, version: x.version })),
+    ...(input.prompts ?? []).map(x => ({ id: x.prompt_id, version: x.version })), ...(input.bundles ?? []).map(x => ({ id: x.bundle_id, version: x.version })),
+  ];
+  const oldRefs = refs(before), newRefs = refs(after);
+  const label = (ref: { id: string; version: string }) => `${items.find(i => i.item_id === ref.id && i.version === ref.version)?.name ?? ref.id} · ${ref.version}`;
+  const changes = [...oldRefs.filter(a => !newRefs.some(b => a.id === b.id && a.version === b.version)).map(ref => `Remove ${label(ref)}`), ...newRefs.filter(a => !oldRefs.some(b => a.id === b.id && a.version === b.version)).map(ref => `Add ${label(ref)}`)];
+  if (before.model.catalog_entry_id !== after.model.catalog_entry_id) changes.push(`Model: ${before.model.catalog_entry_id} → ${after.model.catalog_entry_id}`);
+  if (JSON.stringify(before.parameters) !== JSON.stringify(after.parameters)) changes.push(`Parameters: ${JSON.stringify(before.parameters)} → ${JSON.stringify(after.parameters)}`);
+  if (JSON.stringify(before.limits) !== JSON.stringify(after.limits)) changes.push(`Limits: ${JSON.stringify(before.limits ?? {})} → ${JSON.stringify(after.limits ?? {})}`);
+  return changes.length ? <ul className="list-inside list-disc space-y-1 text-xs">{changes.map(change => <li key={change}>{change}</li>)}</ul> : <p className="text-xs text-muted-foreground">No changes.</p>;
+}

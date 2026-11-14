@@ -12,7 +12,7 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
-import { ApiRequestError, api } from "@/lib/api";
+import { ApiRequestError, InvalidTextEncodingError, api } from "@/lib/api";
 import { parseCsv, serializeCsv, type CsvDocument } from "@/lib/csv";
 import { formatBytes, formatDateTime, provenanceLabel } from "@/lib/format";
 import { cn } from "@/lib/utils";
@@ -40,12 +40,12 @@ interface Props {
 type Load =
   | { kind: "loading" }
   | { kind: "error"; message: string; gone: boolean }
-  | { kind: "ready"; file: ApiFile; version: FileVersion; history: FileVersion[]; format: ViewerFormat; tooLarge: boolean };
+  | { kind: "ready"; file: ApiFile; version: FileVersion; history: FileVersion[]; format: ViewerFormat; tooLarge: boolean; downloadOnly: string | null };
 
 /** An older version opened from the version picker: always read-only. */
 type Viewed =
   | { kind: "loading"; version: FileVersion }
-  | { kind: "ready"; version: FileVersion; format: ViewerFormat; tooLarge: boolean; text: string; csv: CsvDocument | null }
+  | { kind: "ready"; version: FileVersion; format: ViewerFormat; tooLarge: boolean; text: string; csv: CsvDocument | null; downloadOnly: string | null }
   | { kind: "error"; version: FileVersion; message: string };
 
 const TEXT_FORMATS: ReadonlySet<ViewerFormat> = new Set(["csv", "markdown", "txt", "html"]);
@@ -83,13 +83,19 @@ export function FilePanel({ fileId, workbenchId, canWrite, active, versionsSigna
       const version = history[0]!;
       const format = viewerFormat(version.media_type);
       const tooLarge = tooLargeFor(format, version.size ?? 0);
+      let downloadOnly: string | null = null;
       if (TEXT_FORMATS.has(format) && !tooLarge) {
-        const body = await api.readVersionText(fileId, version.id!);
-        setText(body);
-        setCsv(format === "csv" ? parseCsv(body) : null);
+        try {
+          const body = await api.readVersionText(fileId, version.id!);
+          setText(body);
+          setCsv(format === "csv" ? parseCsv(body) : null);
+        } catch (e) {
+          if (!(e instanceof InvalidTextEncodingError)) throw e;
+          downloadOnly = e.message;
+        }
       }
       onMeta(file);
-      setLoad({ kind: "ready", file, version, history, format, tooLarge });
+      setLoad({ kind: "ready", file, version, history, format, tooLarge, downloadOnly });
       setDirty(false);
       onDirtyChange(false);
     } catch (e) {
@@ -116,7 +122,7 @@ export function FilePanel({ fileId, workbenchId, canWrite, active, versionsSigna
 
   const ready = load.kind === "ready" ? load : null;
   const writable = !!ready && canWrite && !ready.file.shared;
-  const editable = writable && !ready!.tooLarge && EDITABLE_FORMATS.has(ready!.format) && !viewed;
+  const editable = writable && !ready!.tooLarge && !ready!.downloadOnly && EDITABLE_FORMATS.has(ready!.format) && !viewed;
   const editing = editable && mode === "edit";
 
   const currentBody = () => (ready?.format === "csv" && csv ? serializeCsv(csv) : text);
@@ -131,9 +137,10 @@ export function FilePanel({ fileId, workbenchId, canWrite, active, versionsSigna
     const tooLarge = tooLargeFor(format, v.size ?? 0);
     try {
       const body = TEXT_FORMATS.has(format) && !tooLarge ? await api.readVersionText(fileId, v.id!) : "";
-      setViewed({ kind: "ready", version: v, format, tooLarge, text: body, csv: format === "csv" ? parseCsv(body) : null });
+      setViewed({ kind: "ready", version: v, format, tooLarge, text: body, csv: format === "csv" ? parseCsv(body) : null, downloadOnly: null });
     } catch (e) {
-      setViewed({ kind: "error", version: v, message: errorText(e) });
+      if (e instanceof InvalidTextEncodingError) setViewed({ kind: "ready", version: v, format, tooLarge, text: "", csv: null, downloadOnly: e.message });
+      else setViewed({ kind: "error", version: v, message: errorText(e) });
     }
   }
 
@@ -226,8 +233,9 @@ export function FilePanel({ fileId, workbenchId, canWrite, active, versionsSigna
   const downloadHref = versionContentUrl(file, shown.id!);
 
   /** Renders one version of the file. Only the latest version, in edit mode, gets editors. */
-  const renderBody = (v: FileVersion, format: ViewerFormat, tooLarge: boolean, bodyText: string, bodyCsv: CsvDocument | null, edit: boolean): ReactNode => {
+  const renderBody = (v: FileVersion, format: ViewerFormat, tooLarge: boolean, bodyText: string, bodyCsv: CsvDocument | null, edit: boolean, downloadOnly: string | null): ReactNode => {
     const href = versionContentUrl(file, v.id!);
+    if (downloadOnly) return <Centered><p>{downloadOnly}</p><DownloadButton href={href} /></Centered>;
     if (tooLarge) {
       return (
         <Centered>
@@ -270,10 +278,10 @@ export function FilePanel({ fileId, workbenchId, canWrite, active, versionsSigna
   };
 
   let body: ReactNode;
-  if (!viewed) body = renderBody(latest, load.format, load.tooLarge, text, csv, editing);
+  if (!viewed) body = renderBody(latest, load.format, load.tooLarge, text, csv, editing, load.downloadOnly);
   else if (viewed.kind === "loading") body = <Centered><p role="status">Loading v{viewed.version.version}…</p></Centered>;
   else if (viewed.kind === "error") body = <Centered><p role="alert">Couldn&apos;t load v{viewed.version.version}: {viewed.message}. Pick it again to retry.</p></Centered>;
-  else body = renderBody(viewed.version, viewed.format, viewed.tooLarge, viewed.text, viewed.csv, false);
+  else body = renderBody(viewed.version, viewed.format, viewed.tooLarge, viewed.text, viewed.csv, false, viewed.downloadOnly);
 
   return (
     <div className="flex h-full flex-col">

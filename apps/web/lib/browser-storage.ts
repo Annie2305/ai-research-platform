@@ -21,6 +21,7 @@ export const safeStorage = {
 };
 
 export const storageKeys = {
+  theme: "arp:theme",
   layout: (userId: string) => `arp:layout:${userId}`,
   sidebarLayout: (userId: string) => `arp:layout-sidebar:${userId}`,
   explorerLayout: (userId: string) => `arp:layout-explorer:${userId}`,

@@ -1,0 +1,55 @@
+import { createAgentRunQueue, createRedis } from "./agent/redis.ts";
+import { buildApp } from "./app.ts";
+import { syncBuiltinTools } from "./catalog/builtin-tools.ts";
+import { loadModelPolicy } from "./catalog/model-policy.ts";
+import { ConfigError, loadConfig } from "./config.ts";
+import { createPool } from "./db/pool.ts";
+import { createDevAuthenticator } from "./identity/dev-auth.ts";
+
+/** API entry point. Configuration is checked before anything connects or listens (dev auth kill switch, AR-13.2). */
+async function main() {
+  let config;
+  let modelPolicy;
+  try {
+    config = loadConfig();
+    modelPolicy = loadModelPolicy();
+  } catch (e) {
+    if (e instanceof ConfigError) {
+      console.error(`api: ${e.message}`);
+      process.exit(78); // EX_CONFIG
+    }
+    throw e;
+  }
+
+  const pool = createPool(config.databaseUrl);
+  await syncBuiltinTools(pool); // builtin tool definitions are published from code on deploy (AR-4.4)
+  const redis = createRedis(config.redisUrl, "api");
+  const agentQueue = createAgentRunQueue(createRedis(config.redisUrl, "api-queue"));
+  const app = buildApp({
+    pool,
+    redis,
+    agentQueue,
+    authenticate: createDevAuthenticator(pool, config.devAuthDefaultSubject),
+    modelPolicy,
+    logger: { level: process.env.LOG_LEVEL ?? "info" },
+  });
+
+  const shutdown = async (signal: string) => {
+    app.log.info(`${signal}: shutting down`);
+    await app.close();
+    await agentQueue.close();
+    redis.disconnect();
+    await pool.end();
+    process.exit(0);
+  };
+  process.once("SIGTERM", () => void shutdown("SIGTERM"));
+  process.once("SIGINT", () => void shutdown("SIGINT"));
+
+  app.log.info({ deployment_env: config.deploymentEnv, auth_mode: config.authMode }, "starting");
+  await app.listen({ host: config.host, port: config.port });
+}
+
+main().catch((e) => {
+  console.error(e);
+  process.exit(1);
+});

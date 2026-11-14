@@ -4,15 +4,30 @@
 
 **Blocked by:** 07 Decision D-07, 10 Agent chat tracer bullet
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] Two workbenches with different snapshots produce runs that each reference their own snapshot version
-- [ ] Saving with a stale version returns `version_conflict`; snapshots are never updated in place
-- [ ] Unapproved models, a skill whose required tools are disabled, and oversized skills are rejected with `config_invalid`
-- [ ] A tool disabled in the snapshot is blocked before execution
-- [ ] Enabled skills appear in the system prompt within the D-07 caps
-- [ ] Provider credentials never appear in any API response, transcript or log
+- [x] Two workbenches with different snapshots produce runs that each reference their own snapshot version
+- [x] Saving with a stale version returns `version_conflict`; snapshots are never updated in place
+- [x] Unapproved models, a skill whose required tools are disabled, and oversized skills are rejected with `config_invalid`
+- [x] A tool disabled in the snapshot is blocked before execution
+- [x] Enabled skills appear in the system prompt within the D-07 caps
+- [x] Provider credentials never appear in any API response, transcript or log
 
 ## Comments
 
+- 2026-11-14 (Product Owner clarification): MVP development may test external LLM APIs with local credentials; company deployment must use approved internal LLM endpoints. Provider switching is part of this ticket's catalogue/snapshot work, not a user-supplied API-key field. Register provider protocol, model ID, endpoint and server-side secret reference separately; select the approved model per workbench and record it in each immutable run snapshot. Include a custom internal endpoint (e.g. an OpenAI-compatible gateway if that is the company's protocol); never silently fall back to a public provider. Verify two configurations resolve independently, credentials stay server-side, and an internal-only deployment rejects public entries. The company's actual protocol/authentication remains to be supplied. The current worker still uses `createDevelopmentModel`; the opt-in Google smoke script only tests the runtime seam and does not complete this ticket.
+
 - 2026-11-14: ADR-023 extends this area. Build the snapshot as `agent-config-snapshot/1` here. Scopes, prompts, Domain Bundles and schema 2 are ticket 30 and 31; don't build them in this ticket, but don't make `skills` or `tool_definitions` hard to extend with `owner_workbench_id`.
+
+- **2026-11-14 (complete):** Every acceptance check passes, plus the Product Owner clarification above. Built by Claude Opus 5.5; the security-relevant parts were reviewed by Claude Fable 5.2 (8 defects, all fixed).
+  - **Catalogue** (`apps/api/src/catalog/`): Platform Admins register models (`POST /catalog/models`) as a complete pi-ai `Model` plus a server-side `secret_ref` (`env:MODEL_SECRET_<NAME>` or `none`), never returned. Entries are immutable revisions; only status changes (approved, deprecated, revoked; revoked is final). Supported APIs: `openai-completions` (also OpenAI-compatible internal gateways), `openai-responses`, `anthropic-messages`, `google-generative-ai`. Skills are registered as `tar.gz` bundles (`SKILL.md` frontmatter plus text resources, binary rejected). Builtin tools are published from code on deploy.
+  - **Provider switching and internal-only deployments** (`model-policy.ts`): outside local and ci, the API and worker require `MODEL_ENDPOINT_ALLOWLIST`. Other endpoints are rejected on registration, on save and again when a run resolves. Runs never fall back to another model: anything unresolvable fails the run with `config_invalid`. The scripted development model runs only in local and ci.
+  - **Snapshots** (`apps/api/src/agent-config/`, migration 0003): `PUT /workbenches/{id}/agent-config` with `If-Match` (ETag is the quoted version, `"0"` before the first save) writes an immutable `agent-config-snapshot/1` version and moves the workbench pointer in one transaction. Stale or racing saves get `version_conflict`. Validation (`config_invalid`): unapproved model, unknown or withdrawn tool version, skill not visible, skill's `allowed-tools` not enabled, 32 KiB per-skill and 96 KiB total caps (D-07), `max_output_tokens` above the model's.
+  - **Runs**: admission records the workbench's current snapshot on the run and takes the context limits from its model. A workbench without a snapshot can't start runs. The worker builds each run from its own snapshot: the model bound to one pi-ai adapter with the key read per request, only the enabled tool versions (a tool outside the set is recorded as `blocked`), and the system prompt as base prompt, then `<skills>`, then the workbench prompt. Secrets are redacted from transcripts, tool rows, events and logs.
+  - **Migration 0003** backfills `agent_runs.agent_config_version_id` for ticket 10 runs (a revoked legacy entry and one snapshot per workbench), then adds the FK and NOT NULL. The dev seed gives each seeded workbench the scripted development model and adds a `platform-admin` user.
+  - **Provider retries:** pi-ai retries a request that failed before any output up to 3 times. Agent runs are still never retried. Measured: Google `gemma-4-26b-a4b-it` answers HTTP 500 to about 40% of requests, whatever the request.
+  - **Fable 5.2 review, fixed:** (1) backfilled workbenches couldn't save (version clash); (2) prototype pollution through skill frontmatter (reproduced); (3) the secret reference name leaked in run errors; (4) `none` broke keyless gateways and could let Anthropic use ambient credentials; (5) `env:` could name any worker variable, such as DATABASE_URL; (6) a save race returned 500; (7) redactor gaps; (8) the skill hash wasn't recomputed at run time. Regression tests cover 1 to 7; mutation checks confirmed tests 1 and 2 fail without their fix.
+  - **Tests:** `apps/api/test/agent-config.test.ts` (16), against a fake OpenAI-compatible gateway that records requests: Authorization header, rendered prompt order, and the key absent from responses, rows, events and logs. Also two workbenches on different snapshots, blocked tool, internal-only policy, revoke and missing secret with no fallback.
+  - **Live** (`apps/api/test/live-google.test.ts`, opt-in `ARP_LIVE_GOOGLE=1`): Gemma 4 through catalogue, snapshot, admission, worker, real Pi Google adapter, mock tool, transcript and resume. 7 of 8 runs passed; the one failure was Google's HTTP 500 on all four attempts. `gemini-3.8-flash` was dropped: even a raw request gets no response within 90 s.
+  - **Evidence (2026-11-14):** typecheck and lint exit 0; `npm test` api 81 (+1 opt-in skipped), mock-api 41, agent-runtime 34; `test:e2e` 61/61; `test:e2e:real` 15/15 twice.
+  - **For the Product Owner:** the contract now says the first save uses `If-Match: "0"` (description only), `registerSkill` can return 409 for a duplicate version, and the catalogue list returns extra display fields. There is no UI for choosing a model yet (API only). The company gateway's protocol and authentication are still to be supplied; `openai-completions` plus `MODEL_ENDPOINT_ALLOWLIST` is ready for an OpenAI-compatible gateway.
