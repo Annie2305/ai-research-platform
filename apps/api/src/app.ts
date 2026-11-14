@@ -10,6 +10,8 @@ import { AgentConfigs, etagOf, type SnapshotInput } from "./agent-config/agent-c
 import { Files } from "./files/files.ts";
 import type { Storage } from "./storage/storage.ts";
 import { registerFileRoutes } from "./files/routes.ts";
+import { ContentTokens, type ContentConfig } from "./files/content.ts";
+import { sendFileBytesAsAttachment } from "@arp/shared-types/file-serving";
 import { Library } from "./library/library.ts";
 import { registerLibraryRoutes } from "./library/routes.ts";
 import { loadLibraryCaps, type LibraryCaps } from "./library/caps.ts";
@@ -40,7 +42,11 @@ export interface AppDeps {
   libraryCaps?: LibraryCaps;
   /** Unified File Storage; defaults to the process configuration (ADR-003). */
   storage?: Storage;
+  /** Content-origin URLs for preview links and framing (ADR-017). */
+  content?: ContentConfig;
 }
+
+export const DEFAULT_CONTENT_CONFIG: ContentConfig = { contentOrigin: "http://localhost:8081", appOrigin: "http://localhost:3000" };
 
 /** An inbound `X-Request-Id` is kept when it's safe to log and echo; otherwise the API assigns one. */
 const INBOUND_REQUEST_ID = /^[A-Za-z0-9._:-]{1,128}$/;
@@ -49,7 +55,7 @@ const INBOUND_REQUEST_ID = /^[A-Za-z0-9._:-]{1,128}$/;
  * The app API listener (component-architecture §1). Conventions from the contract header:
  * every response carries `X-Request-Id`, errors use the `Error` envelope, and every `/api/v1` route is authenticated.
  */
-export function buildApp({ pool, redis, agentQueue, authenticate, modelPolicy, logger = false, libraryCaps = loadLibraryCaps(), storage }: AppDeps): FastifyInstance {
+export function buildApp({ pool, redis, agentQueue, authenticate, modelPolicy, logger = false, libraryCaps = loadLibraryCaps(), storage, content = DEFAULT_CONTENT_CONFIG }: AppDeps): FastifyInstance {
   const app = Fastify({
     logger,
     requestIdHeader: false,
@@ -103,13 +109,24 @@ export function buildApp({ pool, redis, agentQueue, authenticate, modelPolicy, l
     }
   });
 
+  const files = new Files(pool, storage);
+  const tokens = new ContentTokens(pool, files, content);
+  // Single-use download links carry their own authority (the token), so this route sits outside the authenticated
+  // v1 scope; redemption re-authorises the token's user (ADR-009, I-6).
+  app.get<{ Params: { token: string } }>("/api/v1/downloads/:token", async (req, reply) => {
+    const read = await tokens.redeemDownload(req.params.token);
+    reply.raw.setHeader("x-request-id", req.id);
+    reply.hijack();
+    sendFileBytesAsAttachment(reply.raw, read.bytes, read.version.media_type!, read.file.name!, read.version.sha256!);
+  });
+
   app.register(
     async (v1) => {
       // Authentication runs before body parsing and validation, so an anonymous caller learns nothing else.
       v1.addHook("onRequest", async (req) => {
         req.principal = await authenticate(req.headers);
       });
-      registerFileRoutes(v1, new Files(pool, storage));
+      registerFileRoutes(v1, files, tokens);
       registerRoutes(v1, new Workbenches(pool));
       registerChatRoutes(v1, new Chat(pool, agentQueue, redis, modelPolicy, libraryCaps), redis);
       registerCatalogRoutes(v1, new Catalog(pool, modelPolicy));
@@ -361,4 +378,33 @@ function registerAgentConfigRoutes(v1: FastifyInstance, configs: AgentConfigs) {
 
   v1.get<{ Params: { workbenchId: string } }>("/workbenches/:workbenchId/agent-config/versions", async (req) => configs.list(me(req).id, req.params.workbenchId));
   v1.get<{ Params: { versionId: string } }>("/agent-config-versions/:versionId", async (req) => configs.get(me(req).id, req.params.versionId));
+}
+
+/**
+ * The content-origin listener (ADR-017; security-boundaries §5.1): a second listener of the api deployable that serves
+ * only `GET /p/{token}`. It has no session or cookie handling at all; the preview token is the only credential.
+ */
+export function buildContentApp({ pool, storage, content = DEFAULT_CONTENT_CONFIG, logger = false }: Pick<AppDeps, "pool" | "storage" | "content" | "logger">): FastifyInstance {
+  const app = Fastify({ logger, requestIdHeader: false, genReqId: () => randomUUID() });
+  const tokens = new ContentTokens(pool, new Files(pool, storage), content);
+  app.setErrorHandler((err: FastifyError | ApiProblem, req, reply) => {
+    if (!(err instanceof ApiProblem) || err.status >= 500) req.log.error({ err }, "content origin error");
+    const status = err instanceof ApiProblem && err.status < 500 ? 404 : 500; // never explain why a token failed
+    return reply.status(status).header("cache-control", "no-store").header("x-content-type-options", "nosniff")
+      .send(envelope(status === 404 ? "not_found" : "internal", status === 404 ? "Not found" : "Internal error", req.id));
+  });
+  app.setNotFoundHandler((req, reply) => reply.status(404).send(envelope("not_found", "Not found", req.id)));
+  app.get("/healthz", async () => ({ status: "ok" }));
+  app.get<{ Params: { token: string } }>("/p/:token", async (req, reply) => {
+    reply.hijack();
+    try {
+      await tokens.servePreview(req.params.token, reply.raw);
+    } catch (e) {
+      const status = e instanceof ApiProblem && e.status < 500 ? 404 : 500;
+      if (status === 500) req.log.error({ err: e }, "content origin error");
+      reply.raw.writeHead(status, { "content-type": "application/json", "cache-control": "no-store", "x-content-type-options": "nosniff" });
+      reply.raw.end(JSON.stringify(envelope(status === 404 ? "not_found" : "internal", status === 404 ? "Not found" : "Internal error", req.id)));
+    }
+  });
+  return app;
 }

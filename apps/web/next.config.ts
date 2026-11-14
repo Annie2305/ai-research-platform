@@ -27,6 +27,7 @@ const REAL_API_ROUTES = [
   "/api/v1/files/:fileId/versions/:versionId/restore",
   // Preview tokens are deliberately routed to the real backend as well: never mix real versions with mock bytes.
   "/api/v1/files/:fileId/versions/:versionId/preview-token",
+  "/api/v1/files/:fileId/versions/:versionId/download-link", "/api/v1/downloads/:token",
   "/api/v1/catalog/models", "/api/v1/catalog/tools", "/api/v1/catalog/skills",
   "/api/v1/workbenches/:workbenchId/agent-config",
   "/api/v1/workbenches/:workbenchId/agent-config/versions",

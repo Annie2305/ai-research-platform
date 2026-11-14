@@ -1,5 +1,5 @@
 import { createAgentRunQueue, createRedis } from "./agent/redis.ts";
-import { buildApp } from "./app.ts";
+import { buildApp, buildContentApp } from "./app.ts";
 import { syncBuiltinTools } from "./catalog/builtin-tools.ts";
 import { loadModelPolicy } from "./catalog/model-policy.ts";
 import { ConfigError, loadConfig } from "./config.ts";
@@ -34,11 +34,14 @@ async function main() {
     authenticate: createDevAuthenticator(pool, config.devAuthDefaultSubject),
     modelPolicy,
     logger: { level: process.env.LOG_LEVEL ?? "info" },
+    content: { contentOrigin: config.contentOrigin, appOrigin: config.appOrigin },
   });
+  const contentApp = buildContentApp({ pool, content: { contentOrigin: config.contentOrigin, appOrigin: config.appOrigin }, logger: { level: process.env.LOG_LEVEL ?? "info" } });
 
   const shutdown = async (signal: string) => {
     app.log.info(`${signal}: shutting down`);
     await app.close();
+    await contentApp.close();
     await agentQueue.close();
     redis.disconnect();
     await pool.end();
@@ -49,6 +52,8 @@ async function main() {
 
   app.log.info({ deployment_env: config.deploymentEnv, auth_mode: config.authMode }, "starting");
   await app.listen({ host: config.host, port: config.port });
+  await contentApp.listen({ host: config.host, port: config.contentPort });
+  app.log.info({ content_origin: config.contentOrigin, app_origin: config.appOrigin }, "content origin listening");
 }
 
 main().catch((e) => {

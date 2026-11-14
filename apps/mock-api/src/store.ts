@@ -72,6 +72,7 @@ export class Store {
   private files = new Map<string, StoredFile>();
   private versions = new Map<string, StoredVersion>();
   private previewTokens = new Map<string, PreviewToken>();
+  private downloadTokens = new Map<string, PreviewToken>();
   private grants: StoredGrant[] = [];
 
   // ---------------------------------------------------------------- users
@@ -497,6 +498,26 @@ export class Store {
     const expires = Date.now() + PREVIEW_TOKEN_TTL_MS;
     this.previewTokens.set(token, { user_id: userId, version_id: version.id, expires_at: expires });
     return { token, expires_at: new Date(expires).toISOString() };
+  }
+
+  /** Single-use download link bound to (user, version), like the real API (ticket 17). */
+  createDownloadToken(userId: string, fileId: string, versionId: string): { token: string; expires_at: string } {
+    const { version } = this.readVersion(userId, fileId, versionId);
+    const token = randomBytes(32).toString("base64url");
+    const expires = Date.now() + PREVIEW_TOKEN_TTL_MS;
+    this.downloadTokens.set(token, { user_id: userId, version_id: version.id, expires_at: expires });
+    return { token, expires_at: new Date(expires).toISOString() };
+  }
+
+  /** Consumes the token first (single use), then re-authorises its user. */
+  redeemDownloadToken(token: string): { version: StoredVersion; name: string } {
+    const t = this.downloadTokens.get(token);
+    this.downloadTokens.delete(token);
+    if (!t || t.expires_at < Date.now()) throw new NotFound();
+    const version = this.versions.get(t.version_id);
+    if (!version) throw new NotFound();
+    const { file } = this.readVersion(t.user_id, version.file_id, version.id);
+    return { version, name: file.name };
   }
 
   /** Content-origin redemption: re-authorises the token's user on every fetch (security-boundaries I-6). */

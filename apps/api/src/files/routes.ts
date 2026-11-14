@@ -2,13 +2,14 @@ import type { FastifyInstance, FastifyRequest } from "fastify";
 import { sendFileBytesAsAttachment } from "@arp/shared-types/file-serving";
 import { ApiProblem, validationFailed } from "../errors.ts";
 import { Files, MAX_FILE_BYTES } from "./files.ts";
+import type { ContentTokens } from "./content.ts";
 
 const name = { type: "string", minLength: 1, maxLength: 255 };
 const id = { type: "string" };
 const object = (properties: Record<string, unknown>, required: string[] = []) => ({ type: "object", additionalProperties: false, properties, required });
 const integer = (min: number) => ({ type: "integer", minimum: min });
 
-export function registerFileRoutes(v1: FastifyInstance, files: Files) {
+export function registerFileRoutes(v1: FastifyInstance, files: Files, tokens: ContentTokens) {
   v1.register(async scope => {
     scope.addContentTypeParser("multipart/form-data", { parseAs: "buffer", bodyLimit: MAX_FILE_BYTES + 64 * 1024 }, async (req: FastifyRequest, body: string | Buffer) => {
       try {
@@ -47,6 +48,8 @@ export function registerFileRoutes(v1: FastifyInstance, files: Files) {
     });
     scope.post<F & { Body: { destination_workbench_id: string; path: string; version?: number } }>("/files/:fileId/copy", { schema: { body: object({ destination_workbench_id: id, path: { type: "string", maxLength: 4096 }, version: integer(1) }, ["destination_workbench_id", "path"]) } }, async (req, reply) => reply.code(201).send(await files.copy(req.principal!.id, req.params.fileId, req.body.destination_workbench_id, req.body.path, req.body.version)));
     scope.post<V>("/files/:fileId/versions/:versionId/restore", async (req, reply) => reply.code(201).send(await files.restore(req.principal!.id, req.params.fileId, req.params.versionId)));
+    scope.post<V>("/files/:fileId/versions/:versionId/preview-token", async (req, reply) => reply.code(201).send(await tokens.preview(req.principal!.id, req.params.fileId, req.params.versionId)));
+    scope.post<V>("/files/:fileId/versions/:versionId/download-link", async (req, reply) => reply.code(201).send(await tokens.downloadLink(req.principal!.id, req.params.fileId, req.params.versionId)));
     for (const path of ["/files/:fileId/content", "/files/:fileId/versions/:versionId/content"]) {
       scope.get<{ Params: { fileId: string; versionId?: string } }>(path, async (req, reply) => {
         const read = await files.read(req.principal!.id, req.params.fileId, req.params.versionId);

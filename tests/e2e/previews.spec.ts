@@ -1,23 +1,32 @@
 import { expect, test, type Page } from "@playwright/test";
+import { HOSTILE_HTML, HOSTILE_MARKDOWN, HOSTILE_SVG, XSS_MARKER, makePdf, makePng } from "../../apps/mock-api/src/fixtures";
 import { clearPreferencesEachTest, openFile, openWorkbench, unique, apiUpload, contentOrigin as CONTENT_ORIGIN, escapeRegExp } from "./helpers";
 
 /**
- * Ticket 04: isolated previews and PDF (PR-4.1, PR-4.3, ADR-010, ADR-017, AC-05).
- * Every hostile fixture is opened in the viewer; no script may run, and no top-level navigation,
- * form submission or popup may happen.
+ * AC-05 (tickets 04 and 17; PR-4.1, PR-4.3, ADR-010, ADR-017): every hostile fixture is opened in the viewer; no script
+ * may run, no API call or external load may happen, and no top-level navigation, form submission or popup may occur.
+ * Direct navigation to API content URLs and download links downloads instead of rendering.
+ *
+ * Backend-agnostic: each test uploads its fixtures into its own folder, so the same suite runs on the mock
+ * (`npm run test:e2e`) and on the real API with its content-origin listener (`npm run test:e2e:real`).
  */
 
 clearPreferencesEachTest();
 
-const XSS_MARKER = "ARP_XSS_EXECUTED";
 const activePanel = (page: Page) => page.getByTestId("panel-viewer").getByRole("tabpanel").and(page.locator(":not([hidden])"));
 
 /** Records every signal a successful attack would leave. */
 function watchForAttacks(page: Page) {
-  const seen = { popups: 0, dialogs: [] as string[], hostileRequests: [] as string[], topNavigations: [] as string[] };
+  const seen = { popups: 0, dialogs: [] as string[], hostileRequests: [] as string[], topNavigations: [] as string[], frameApiCalls: [] as string[] };
   page.on("popup", () => seen.popups++);
   page.on("dialog", (d) => (seen.dialogs.push(d.message()), void d.dismiss()));
-  page.context().on("request", (r) => r.url().includes("example.invalid") && seen.hostileRequests.push(r.url()));
+  page.context().on("request", (r) => {
+    if (r.url().includes("example.invalid")) seen.hostileRequests.push(r.url());
+    try {
+      // An API call made from inside a preview (the fixtures' onerror fetch) would mean script ran there.
+      if (r.frame() !== page.mainFrame() && r.url().includes("/api/")) seen.frameApiCalls.push(r.url());
+    } catch { /* service-worker requests have no frame */ }
+  });
   page.on("framenavigated", (f) => f === page.mainFrame() && seen.topNavigations.push(f.url()));
   return seen;
 }
@@ -37,25 +46,36 @@ async function expectNoScriptRan(page: Page, seen: ReturnType<typeof watchForAtt
   expect(seen.dialogs).toEqual([]);
   expect(seen.popups).toBe(0);
   expect(seen.hostileRequests).toEqual([]);
+  expect(seen.frameApiCalls).toEqual([]);
   expect(page.url()).toBe(appUrl);
   // An escape navigates the top window somewhere else. (Same-URL events, for example right after a reload, aren't escapes.)
   expect(seen.topNavigations.filter((u) => u !== appUrl)).toEqual([]);
 }
 
-for (const fixture of ["/reports/hostile.html", "/figures/hostile.svg"]) {
-  test(`previews ${fixture} statically in a no-allowance sandbox from the content origin`, async ({ page }) => {
-    await openWorkbench(page, "CoWoS-AP6");
+/** Uploads fixtures into a fresh folder of CoWoS-AP6 and reloads so the tree shows them. */
+async function withFixtures(page: Page, files: Record<string, string | Buffer>) {
+  await openWorkbench(page, "CoWoS-AP6");
+  const dir = unique("ac05");
+  const uploaded: Record<string, { file_id: string; id: string }> = {};
+  for (const [name, bytes] of Object.entries(files)) uploaded[name] = await apiUpload(page, `/${dir}/${name}`, bytes);
+  await page.reload();
+  return { dir, uploaded, path: (name: string) => `/${dir}/${name}` };
+}
+
+for (const name of ["hostile.html", "hostile.svg"]) {
+  test(`previews ${name} statically in a no-allowance sandbox from the content origin`, async ({ page }) => {
+    const f = await withFixtures(page, { [name]: name.endsWith(".svg") ? HOSTILE_SVG : HOSTILE_HTML });
     const appUrl = page.url();
     const seen = watchForAttacks(page);
-    await openFile(page, fixture);
+    await openFile(page, f.path(name));
 
     const frameEl = activePanel(page).getByTestId("isolated-preview");
     await expect(frameEl).toHaveAttribute("sandbox", "");
     await expect(frameEl).toHaveAttribute("src", new RegExp(`^${escapeRegExp(CONTENT_ORIGIN)}/p/`));
     const frame = page.frameLocator('[data-testid="isolated-preview"]');
-    await expect(frame.locator(fixture.endsWith(".svg") ? "svg" : "body")).toBeVisible();
+    await expect(frame.locator(name.endsWith(".svg") ? "svg" : "body")).toBeVisible();
 
-    if (fixture.endsWith(".html")) {
+    if (name.endsWith(".html")) {
       await expect(frame.getByRole("heading", { name: "Quarterly underfill report (synthetic)" })).toBeVisible();
       // Try every escape the fixture offers: form submission and a top-navigating link.
       await frame.getByRole("button", { name: "Submit" }).click({ force: true });
@@ -64,56 +84,96 @@ for (const fixture of ["/reports/hostile.html", "/figures/hostile.svg"]) {
     await expectNoScriptRan(page, seen, appUrl);
 
     // The frame's own document never got the marker either (the onload handlers didn't run).
-    const contentFrame = page.frames().find((f) => f.url().startsWith(`${CONTENT_ORIGIN}/p/`));
+    const contentFrame = page.frames().find((fr) => fr.url().startsWith(`${CONTENT_ORIGIN}/p/`));
     expect(contentFrame).toBeTruthy();
     const marker = await contentFrame!.evaluate(() => document.documentElement.dataset.xss ?? document.body?.dataset.xss ?? null);
     expect(marker).toBeNull();
+    // The sandboxed (opaque-origin) document can't read app cookies or storage.
+    expect(await contentFrame!.evaluate(() => { try { return document.cookie; } catch { return "blocked"; } })).toMatch(/^(|blocked)$/);
+    expect(await contentFrame!.evaluate(() => { try { return String(localStorage.length); } catch { return "blocked"; } })).toBe("blocked");
   });
 }
 
 test("refuses to preview HTML disguised as a PNG and offers a download", async ({ page }) => {
-  await openWorkbench(page, "CoWoS-AP6");
+  const f = await withFixtures(page, { "disguised.png": HOSTILE_HTML });
   const seen = watchForAttacks(page);
   const appUrl = page.url();
-  await openFile(page, "/figures/disguised.png");
+  await openFile(page, f.path("disguised.png"));
   await expect(activePanel(page)).toContainText("can be stored and downloaded, but not previewed");
   await expect(activePanel(page).locator("img, iframe")).toHaveCount(0);
   await expectNoScriptRan(page, seen, appUrl);
 });
 
 test("previews a real PNG as an image from the content origin", async ({ page }) => {
-  await openWorkbench(page, "CoWoS-AP6");
-  await openFile(page, "/figures/chart.png");
+  const f = await withFixtures(page, { "chart.png": makePng(64, 40, [79, 124, 172]) });
+  await openFile(page, f.path("chart.png"));
   const img = activePanel(page).getByTestId("image-preview");
   await expect(img).toHaveAttribute("src", new RegExp(`^${escapeRegExp(CONTENT_ORIGIN)}/p/`));
   await expect.poll(() => img.evaluate((el: HTMLImageElement) => el.naturalWidth)).toBe(64);
 });
 
 test("renders PDFs with PDF.js, including one whose OpenAction runs JavaScript, without running it", async ({ page }) => {
-  await openWorkbench(page, "CoWoS-AP6");
+  const f = await withFixtures(page, {
+    "summary.pdf": makePdf("Synthetic underfill summary"),
+    "hostile.pdf": makePdf("Hostile PDF fixture", `app.alert('${XSS_MARKER}'); this.submitForm('https://example.invalid/steal');`),
+  });
   const seen = watchForAttacks(page);
   const appUrl = page.url();
 
-  await openFile(page, "/reports/summary.pdf");
+  await openFile(page, f.path("summary.pdf"));
   await expect(activePanel(page).getByRole("img", { name: "Page 1 of 1" })).toBeVisible();
 
-  await openFile(page, "/reports/hostile.pdf");
+  await openFile(page, f.path("hostile.pdf"));
   await expect(activePanel(page).getByRole("img", { name: "Page 1 of 1" })).toBeVisible();
   await expectNoScriptRan(page, seen, appUrl);
 });
 
-test("navigating straight to API content URLs for the HTML and SVG fixtures downloads instead of rendering", async ({ page }) => {
-  await openWorkbench(page, "CoWoS-AP6");
-  const seen = watchForAttacks(page);
-  const wb = new URL(page.url()).pathname.split("/").pop()!;
-  for (const [folder, name] of [["reports", "hostile.html"], ["figures", "hostile.svg"]] as const) {
-    const root = await (await page.request.get(`/api/v1/workbenches/${wb}/files`)).json();
-    const dir = root.folders.find((f: { name: string }) => f.name === folder);
-    const listing = await (await page.request.get(`/api/v1/workbenches/${wb}/files?folder_id=${dir.id}`)).json();
-    const file = listing.files.find((f: { name: string }) => f.name === name);
+test("renders a long PDF incrementally: only pages near the viewport hold a canvas", async ({ page }) => {
+  const f = await withFixtures(page, { "long.pdf": makePdf("Synthetic long report", undefined, 60) });
+  await openFile(page, f.path("long.pdf"));
+  const panel = activePanel(page);
+  await expect(panel.getByRole("img", { name: "Page 1 of 60" })).toHaveAttribute("data-rendered", "true");
+  const rendered = () => panel.locator("canvas[data-rendered]").count();
+  expect(await rendered()).toBeLessThan(30); // audit #6: never all pages up front
+  const last = panel.getByRole("img", { name: "Page 60 of 60" });
+  await last.scrollIntoViewIfNeeded();
+  await expect(last).toHaveAttribute("data-rendered", "true");
+  await expect(panel.getByRole("img", { name: "Page 1 of 60" })).not.toHaveAttribute("data-rendered", "true"); // released
+  expect(await rendered()).toBeLessThan(30);
+});
 
-    const [download] = await Promise.all([page.waitForEvent("download"), page.goto(`/api/v1/files/${file.id}/content`).catch(() => null)]);
-    expect(download.suggestedFilename()).toBe(name);
+test("renders Markdown with raw HTML disabled: the fixture's script and onerror never run", async ({ page }) => {
+  const f = await withFixtures(page, { "notes.md": HOSTILE_MARKDOWN });
+  const seen = watchForAttacks(page);
+  const appUrl = page.url();
+  await openFile(page, f.path("notes.md"));
+  const preview = activePanel(page).getByTestId("markdown-preview");
+  await expect(preview).toContainText("Viscosity falls as temperature rises.");
+  await expect(preview.locator("script, img, iframe, [onerror]")).toHaveCount(0);
+  await expectNoScriptRan(page, seen, appUrl);
+});
+
+test("navigating straight to API content URLs and download links for the HTML and SVG fixtures downloads instead of rendering", async ({ page }) => {
+  const f = await withFixtures(page, { "hostile.html": HOSTILE_HTML, "hostile.svg": HOSTILE_SVG });
+  const seen = watchForAttacks(page);
+  for (const name of ["hostile.html", "hostile.svg"]) {
+    const { file_id, id } = f.uploaded[name]!;
+    const link = await page.request.post(`/api/v1/files/${file_id}/versions/${id}/download-link`);
+    expect(link.status()).toBe(201);
+    const { url } = await link.json() as { url: string };
+    for (const target of [`/api/v1/files/${file_id}/content`, `/api/v1/files/${file_id}/versions/${id}/content`, url]) {
+      const headers = target === url ? null : (await page.request.get(target)).headers();
+      if (headers) {
+        expect(headers["content-disposition"]).toMatch(/^attachment/);
+        expect(headers["x-content-type-options"]).toBe("nosniff");
+        expect(headers["content-security-policy"]).toBe("sandbox; default-src 'none'");
+        expect(headers["content-type"]).toBe("application/octet-stream");
+      }
+      const [download] = await Promise.all([page.waitForEvent("download"), page.goto(target).catch(() => null)]);
+      expect(download.suggestedFilename()).toBe(name);
+    }
+    // The download link was single use.
+    expect((await page.request.get(url)).status()).toBe(404);
   }
   expect(await page.title()).not.toContain(XSS_MARKER);
   expect(seen.dialogs).toEqual([]);

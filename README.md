@@ -31,8 +31,9 @@ npm run dev:web       # web app on :3000 (proxies /api to the mock)
 The web app proxies `/api`. Routes the real API implements (`REAL_API_ROUTES` in `apps/web/next.config.ts`) go to
 `PLATFORM_API_URL` when it's set; the rest go to the mock at `MOCK_API_URL`. Both backends seed the same users and
 workbenches with the same IDs (`DEV_SEED` in `@arp/shared-types`). Real workbenches start with an empty file tree;
-mock fixture files are separate. File metadata, bytes and preview-token requests always go to the same backend.
-Content-origin previews for real files arrive in ticket 17; attachment downloads already use safe byte-serving headers.
+mock fixture files are separate. File metadata, bytes, preview tokens and download links always go to the same backend.
+With `PLATFORM_API_URL` set, point `NEXT_PUBLIC_CONTENT_ORIGIN` at the real API's content origin (below) so the app's
+CSP allows its preview frames.
 
 **With Docker:** `docker compose up --build` starts PostgreSQL, Redis, an S3-compatible store (SeaweedFS) with a
 one-shot bucket job, a one-shot migrate-and-seed job, the job-worker and the API on `:8080` (`ARP_API_PORT` changes
@@ -98,6 +99,24 @@ snapshot. Each invocation rechecks permissions and stays inside its run's workbe
 to other workbenches. Tool inputs and outputs use logical paths and IDs. UTF-8 `write_file` is limited to 1 MiB;
 uploads and UI saves to 50 MiB.
 Resource grants (ticket 25) are not implemented on the real backend yet; its shared listing is empty.
+
+### Content origin, previews and download links (ticket 17)
+
+The API process runs a second listener, the **content origin**, which serves only `GET /p/{token}`. HTML, SVG, PNG
+and JPEG previews come from it with a script-free CSP sandbox (`frame-ancestors` = the app origin), `nosniff` and
+`no-referrer`; images are served only after a magic-byte check. It never reads cookies: the 5-minute preview token is
+the only credential, and every fetch re-authorises the token's user. All API-origin bytes stay attachments (active
+types as `application/octet-stream`). `POST …/download-link` returns a root-relative, single-use link bound to the
+user and version, re-authorised at redemption. Only token hashes are stored; the job-worker purges expired ones.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `CONTENT_PORT` | 8081 | Content listener port (must differ from `API_PORT`) |
+| `CONTENT_ORIGIN` | `http://localhost:<CONTENT_PORT>` | Public origin used in preview URLs; in production a separate registrable domain |
+| `APP_ORIGIN` | `http://localhost:3000` | Origin allowed to frame previews; must differ from `CONTENT_ORIGIN` |
+
+In the local preview the mock already uses 8081, so start the real API with `CONTENT_PORT=8091` and the web app with
+`NEXT_PUBLIC_CONTENT_ORIGIN=http://localhost:8091`. Compose publishes it on `ARP_CONTENT_PORT` (default 8081).
 
 ### Object storage and packing (ticket 16)
 

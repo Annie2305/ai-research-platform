@@ -344,6 +344,14 @@ export function createApiServer(store: Store, config: MockConfig): Server {
     const { version, file } = store.readVersion(userId, params.fileId!, params.versionId!);
     sendFileBytesAsAttachment(res, version.bytes, version.media_type, file.name, version.sha256);
   });
+  r.on("POST", "/api/v1/files/{fileId}/versions/{versionId}/download-link", ({ res, params, userId }) => {
+    const { token, expires_at } = store.createDownloadToken(userId, params.fileId!, params.versionId!);
+    sendJson(res, 201, { url: `/api/v1/downloads/${token}`, expires_at });
+  });
+  r.on("GET", "/api/v1/downloads/{token}", ({ res, params }) => {
+    const { version, name } = store.redeemDownloadToken(params.token!);
+    sendFileBytesAsAttachment(res, version.bytes, version.media_type, name, version.sha256);
+  });
   r.on("POST", "/api/v1/files/{fileId}/versions/{versionId}/preview-token", ({ res, params, userId }) => {
     const { token, expires_at } = store.createPreviewToken(userId, params.fileId!, params.versionId!);
     sendJson(res, 201, { url: `${config.contentOrigin}/p/${token}`, expires_at });

@@ -22,6 +22,11 @@ const REDIS_URL = process.env.E2E_REDIS_URL;
 if (!REDIS_URL) throw new Error("E2E_REDIS_URL is required (a Redis this run may write to). See playwright.real-backend.config.ts.");
 
 const REAL_API_PORT = 18090;
+// The real API's content-origin listener (ticket 17). The web app frames previews from it, and the AC-05 specs assert
+// preview URLs against it (helpers read E2E_CONTENT_ORIGIN, inherited by the test workers).
+const REAL_CONTENT_PORT = 18091;
+const REAL_CONTENT_ORIGIN = `http://localhost:${REAL_CONTENT_PORT}`;
+process.env.E2E_CONTENT_ORIGIN = REAL_CONTENT_ORIGIN;
 // Unified File Storage (ticket 16), shared by the API, agent-worker and job-worker. A 4 KiB object minimum makes the
 // job-worker pack and place standalone objects underneath the UI workflows, so reads are checked after packing too.
 const STORAGE = {
@@ -37,7 +42,7 @@ const [mock, web] = base.webServer as WebServer[];
 export default defineConfig({
   ...base,
   testIgnore: undefined,
-  testMatch: process.argv.some((a) => a.endsWith(".spec.ts")) ? undefined : ["shell.spec.ts", "chat-real.spec.ts", "settings.spec.ts", "library-real.spec.ts", "library-ui-real.spec.ts", "workbench-removal.spec.ts", "storage-real.spec.ts"],
+  testMatch: process.argv.some((a) => a.endsWith(".spec.ts")) ? undefined : ["shell.spec.ts", "chat-real.spec.ts", "settings.spec.ts", "library-real.spec.ts", "library-ui-real.spec.ts", "workbench-removal.spec.ts", "storage-real.spec.ts", "previews.spec.ts"],
   webServer: [
     {
       command: "npm run e2e:serve -w @arp/api",
@@ -51,6 +56,9 @@ export default defineConfig({
         API_HOST: "127.0.0.1",
         API_PORT: String(REAL_API_PORT),
         LOG_LEVEL: "warn",
+        CONTENT_PORT: String(REAL_CONTENT_PORT),
+        CONTENT_ORIGIN: REAL_CONTENT_ORIGIN,
+        APP_ORIGIN: "http://localhost:13000",
         ...STORAGE,
       },
       reuseExistingServer: false,
@@ -72,6 +80,6 @@ export default defineConfig({
       timeout: 60_000,
     },
     mock!,
-    { ...web!, env: { ...web!.env, PLATFORM_API_URL: `http://127.0.0.1:${REAL_API_PORT}` } },
+    { ...web!, env: { ...web!.env, PLATFORM_API_URL: `http://127.0.0.1:${REAL_API_PORT}`, NEXT_PUBLIC_CONTENT_ORIGIN: REAL_CONTENT_ORIGIN } },
   ],
 });

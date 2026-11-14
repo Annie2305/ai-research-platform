@@ -3,6 +3,7 @@ import { createPool } from "../db/pool.ts";
 import { storageSetupFromEnv } from "../storage/default.ts";
 import { FAULT_POINTS, InjectedFault, Storage, type FaultHook, type FaultPoint } from "../storage/storage.ts";
 import { runStorageCycle, type Log } from "./cycle.ts";
+import { purgeExpiredTokens } from "../files/content.ts";
 
 /**
  * job-worker entry point (component-architecture §1): storage packing, cleanup, orphan detection and GC.
@@ -60,6 +61,8 @@ log("info", "job-worker started", { deployment_env: process.env.DEPLOYMENT_ENV, 
 while (!stopping) {
   try {
     await runStorageCycle(storage, log, () => stopping);
+    const purged = await purgeExpiredTokens(pool);
+    if (purged) log("info", "expired access tokens purged", { count: purged });
   } catch (e) {
     log("error", "storage pass failed", { error: (e as Error).message });
   }

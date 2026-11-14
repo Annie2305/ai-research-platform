@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: AI Research Platform API
-  version: 0.4.7
+  version: 0.4.8
   summary: Public REST and SSE API of the AI Research Platform (v1 routes).
   description: |
     Phase 0 contract for spec v0.4. The frontend (Phase 1 mocks included) and all integration tests use only this API.
@@ -596,15 +596,17 @@ paths:
     post:
       tags: [content]
       operationId: createDownloadLink
+      description: Bound to (user, version, `download`), single use, valid for 5 minutes, re-authorised at redemption. Only the token's SHA-256 is stored.
       responses:
         "201": { description: Single-use download URL (AR-11.6), content: { application/json: { schema: { $ref: "#/components/schemas/ContentUrl" } } } }
+        "404": { $ref: "#/components/responses/Error" }
   /api/v1/downloads/{token}:
     parameters: [ { name: token, in: path, required: true, schema: { type: string } } ]
     get:
       tags: [content]
       operationId: redeemDownload
       security: []
-      description: Re-authorises the token's user at redemption (ADR-009). Single use. Always an attachment.
+      description: Re-authorises the token's user at redemption (ADR-009). Single use. Always an attachment. An unknown, used, expired or no-longer-authorised token is 404.
       responses:
         "200": { $ref: "#/components/responses/FileBytes" }
         "404": { $ref: "#/components/responses/Error" }
@@ -1278,7 +1280,8 @@ components:
     ContentUrl:
       type: object
       required: [url, expires_at]
-      properties: { url: { type: string, format: uri }, expires_at: { type: string, format: date-time } }
+      description: Preview URLs are absolute (content origin). Download links are root-relative (`/api/v1/downloads/{token}`), so the browser redeems them through the app origin's API path.
+      properties: { url: { type: string, format: uri-reference }, expires_at: { type: string, format: date-time } }
 
     Session:
       type: object

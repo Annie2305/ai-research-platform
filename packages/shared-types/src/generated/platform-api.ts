@@ -669,6 +669,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
+        /** @description Bound to (user, version, `download`), single use, valid for 5 minutes, re-authorised at redemption. Only the token's SHA-256 is stored. */
         post: operations["createDownloadLink"];
         delete?: never;
         options?: never;
@@ -685,7 +686,7 @@ export interface paths {
             };
             cookie?: never;
         };
-        /** @description Re-authorises the token's user at redemption (ADR-009). Single use. Always an attachment. */
+        /** @description Re-authorises the token's user at redemption (ADR-009). Single use. Always an attachment. An unknown, used, expired or no-longer-authorised token is 404. */
         get: operations["redeemDownload"];
         put?: never;
         post?: never;
@@ -1536,8 +1537,9 @@ export interface components {
             files?: components["schemas"]["File"][];
             next_cursor?: string | null;
         };
+        /** @description Preview URLs are absolute (content origin). Download links are root-relative (`/api/v1/downloads/{token}`), so the browser redeems them through the app origin's API path. */
         ContentUrl: {
-            /** Format: uri */
+            /** Format: uri-reference */
             url: string;
             /** Format: date-time */
             expires_at: string;
@@ -3170,6 +3172,7 @@ export interface operations {
                     "application/json": components["schemas"]["ContentUrl"];
                 };
             };
+            404: components["responses"]["Error"];
         };
     };
     redeemDownload: {

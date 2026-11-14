@@ -71,6 +71,19 @@ describe("dev auth kill switch", () => {
   }
 });
 
+describe("content origin configuration (ADR-017)", () => {
+  const base = { AUTH_MODE: "dev", DEPLOYMENT_ENV: "local", DATABASE_URL: "postgres://x", REDIS_URL: "redis://x" };
+  it("defaults to a separate listener on 8081 framed only by the app origin", () => {
+    expect(loadConfig(base)).toMatchObject({ contentPort: 8081, contentOrigin: "http://localhost:8081", appOrigin: "http://localhost:3000" });
+  });
+  it("refuses a content origin equal to the app origin, a shared port, or a non-origin URL", () => {
+    expect(() => loadConfig({ ...base, CONTENT_ORIGIN: "http://localhost:3000" })).toThrow(/differ/);
+    expect(() => loadConfig({ ...base, API_PORT: "9000", CONTENT_PORT: "9000" })).toThrow(/CONTENT_PORT/);
+    expect(() => loadConfig({ ...base, CONTENT_ORIGIN: "http://localhost:8081/p" })).toThrow(/bare origin/);
+    expect(() => loadConfig({ ...base, APP_ORIGIN: "javascript:alert(1)" })).toThrow(ConfigError);
+  });
+});
+
 describe("health", () => {
   it("returns 503 in the error envelope when PostgreSQL is unreachable", async () => {
     const { buildApp } = await import("../src/app.ts");
@@ -107,6 +120,7 @@ describe("migrations (AR-9.1)", () => {
         { version: "0007", name: "0007_workbench_soft_delete.sql" },
         { version: "0008", name: "0008_file_storage.sql" },
         { version: "0009", name: "0009_object_storage.sql" },
+        { version: "0010", name: "0010_access_tokens.sql" },
       ]);
     } finally {
       await pool.end();
