@@ -103,6 +103,7 @@ describe("migrations (AR-9.1)", () => {
         { version: "0003", name: "0003_catalog_and_agent_config.sql" },
         { version: "0004", name: "0004_library.sql" },
         { version: "0005", name: "0005_domain_bundles.sql" },
+        { version: "0006", name: "0006_preset_tools.sql" },
       ]);
     } finally {
       await pool.end();

@@ -29,6 +29,9 @@ export type ProducedEntryKind = "system" | "user" | "assistant";
 
 /** A platform tool, independent of Pi's `AgentTool` type (built by the tool registry). */
 export interface PlatformTool {
+  /** Library identity and effective input for platform lineage (presets have a separate exposed name). */
+  toolId?: string;
+  executionInput?: (args: Record<string, unknown>) => Record<string, unknown>;
   name: string;
   /** Tool version recorded on `tool_executions` (agent-tools.md). */
   version: string;

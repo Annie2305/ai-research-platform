@@ -30,6 +30,8 @@ const BUILTINS: BuiltinSpec[] = [
   },
 ];
 
+export const BUILTIN_HANDLER_IDS = Object.freeze(BUILTINS.map((spec) => spec.toolId));
+
 export function builtinTool(toolId: string, version: string, options: BuiltinToolOptions = {}): PlatformTool | undefined {
   return BUILTINS.find((b) => b.toolId === toolId && b.version === version)?.build(options);
 }

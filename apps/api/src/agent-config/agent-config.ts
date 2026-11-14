@@ -1,3 +1,4 @@
+import { presetBase, presetDefinition, type PresetRow } from "../library/presets.ts";
 import { bundleCustomised, mergeBundle, newerVersion, resolveBundle, type BundleReference } from "../library/bundles.ts";
 import { createHash } from "node:crypto";
 import {
@@ -184,6 +185,10 @@ export async function resolveContents(db: Queryable, workbenchId: string, refs: 
     if (toolNames.has(row.name)) problems.push(`tools: duplicate name ${row.name}`);
     toolNames.add(row.name);
     if (row.kind !== "builtin" && builtinNames.has(row.name)) problems.push(`tools: ${row.name} shadows a builtin tool`);
+    if (row.kind === "preset") {
+      try { await presetBase(db, presetDefinition(row as unknown as PresetRow)); }
+      catch (e) { if (!(e instanceof ApiProblem)) throw e; problems.push(`tools: invalid preset ${row.tool_id}: ${e.message}`); }
+    } else if (row.kind !== "builtin") problems.push(`tools: unsupported handler kind ${row.kind}`);
     tools.push(row);
   }
   const skills: RenderableSkill[] = [];

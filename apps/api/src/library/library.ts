@@ -11,10 +11,16 @@ import { inTransaction } from "../db/pool.ts";
 import { authorize } from "../workbench/authorization.ts";
 import { loadLibraryCaps, type LibraryCaps } from "./caps.ts";
 
+import { presetBase, type PresetDefinition } from "./presets.ts";
+
 type Db = Pick<pg.Pool, "query"> | Pick<pg.PoolClient, "query">;
 type Kind = "skill" | "prompt" | "tool" | "bundle";
 export interface ItemInput {
-  kind: "skill" | "prompt" | "bundle";
+  kind: "skill" | "prompt" | "bundle" | "tool";
+  tool_kind?: "preset";
+  base_tool?: PresetDefinition["base_tool"];
+  fixed_arguments?: Record<string, unknown>;
+  input_schema?: Record<string, unknown>;
   name: string;
   description: string;
   version: string;
@@ -70,7 +76,7 @@ export class Library {
     if (kind === "bundle") return { ...common, bundle_id: item_id, domain: row.domain, manifest: row.manifest, manifest_sha256: row.manifest_sha256 };
     if (kind === "skill") return { ...common, skill_id: item_id, body_md: row.body_md, text_resources: row.text_resources, allowed_tools: row.allowed_tools, rendered_bytes: row.rendered_bytes };
     if (kind === "prompt") return { ...common, prompt_id: item_id, prompt_kind: row.kind, body: row.body, variables: row.variables };
-    return { ...common, tool_id: item_id, tool_kind: row.kind, input_schema: row.input_schema, output_schema: row.output_schema, required_permission: row.required_permission };
+    return { ...common, tool_id: item_id, tool_kind: row.kind, input_schema: row.input_schema, output_schema: row.output_schema, required_permission: row.required_permission, ...(row.kind === "preset" ? { base_tool: { tool_id: row.base_tool_id, version: row.base_tool_version }, fixed_arguments: row.fixed_arguments } : {}) };
   }
 
   async get(p: Principal, itemId: string, version: string) {
@@ -126,7 +132,9 @@ export class Library {
     };
     text(input.name, "name"); text(input.description, "description");
     if (!/^\d+\.\d+\.\d+$/.test(input.version)) throw validationFailed("version must be semver");
-    if (input.kind === "bundle") {
+    if (input.kind === "tool") {
+      if (input.tool_kind !== "preset" || !/^[a-z][a-z0-9_]{2,47}$/.test(input.name) || !input.base_tool || !input.fixed_arguments || !input.input_schema) throw validationFailed("A preset requires a tool name, base_tool, fixed_arguments and input_schema");
+    } else if (input.kind === "bundle") {
       text(input.domain, "domain");
       if (!input.manifest || "model" in input.manifest) throw validationFailed("A bundle requires a manifest without a model");
     } else if (input.kind === "skill") {
@@ -161,7 +169,14 @@ export class Library {
     this.validate(input);
     if (input.kind !== identity.kind) throw validationFailed("A Library Item's kind cannot change");
     try {
-      if (input.kind === "bundle") {
+      if (input.kind === "tool") {
+        const base = await presetBase(db, input as PresetDefinition);
+        await db.query(
+          `INSERT INTO tool_definitions(tool_id,version,kind,owner_workbench_id,name,description,input_schema,output_schema,required_permission,replay,timeout_ms,status,created_by,base_tool_id,base_tool_version,fixed_arguments)
+           VALUES($1,$2,'preset',$3,$4,$5,$6::jsonb,$7::jsonb,$8,$9,$10,'approved',$11,$12,$13,$14::jsonb)`,
+          [identity.item_id,input.version,identity.owner_workbench_id,input.name,input.description,JSON.stringify(input.input_schema),JSON.stringify(base.output_schema),base.required_permission,base.replay,base.timeout_ms,p.id,input.base_tool!.tool_id,input.base_tool!.version,JSON.stringify(input.fixed_arguments)],
+        );
+      } else if (input.kind === "bundle") {
         const manifest = input.manifest!;
         // Scope is a property of the bundle, not the registering admin's memberships.
         for (const [kind, refs, table, column] of [
@@ -215,7 +230,7 @@ export class Library {
     else if (!p.is_platform_admin) throw forbidden("Platform Admin only");
     return inTransaction(this.pool, async (tx) => {
       if (workbenchId) { await authorize(tx, p.id, workbenchId, "library.write"); await this.quota(tx, workbenchId); }
-      const identity: Identity = { item_id: workbenchId ? `${input.kind === "skill" ? "ws" : input.kind === "bundle" ? "wb" : "wp"}_${uuidv7().replace(/-/g, "")}` : `${input.kind}-${uuidv7()}`, kind: input.kind, owner_workbench_id: workbenchId, forked_from: null };
+      const identity: Identity = { item_id: workbenchId ? `${input.kind === "skill" ? "ws" : input.kind === "bundle" ? "wb" : input.kind === "tool" ? "wt" : "wp"}_${uuidv7().replace(/-/g, "")}` : (input.kind === "tool" ? `pt_${uuidv7().replace(/-/g, "")}` : `${input.kind}-${uuidv7()}`), kind: input.kind, owner_workbench_id: workbenchId, forked_from: null };
       await tx.query("INSERT INTO library_items(item_id,kind,owner_workbench_id,created_by) VALUES($1,$2,$3,$4)", [identity.item_id,identity.kind,workbenchId,p.id]);
       return this.insertVersion(tx, p, identity, input);
     });

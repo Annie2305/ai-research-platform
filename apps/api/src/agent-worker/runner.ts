@@ -180,10 +180,12 @@ export async function executeRun(deps: RunnerDeps, runId: string): Promise<RunOu
           }));
       },
       toolStarted: async ({ toolCallId, toolName, args, turn }) => {
+        const tool = config.tools.find((t) => t.name === toolName);
+        const effectiveInput = tool?.executionInput?.((args && typeof args === "object" && !Array.isArray(args) ? args : {}) as Record<string, unknown>) ?? args ?? {};
         await withRunLock(deps.pool, runId, async (tx) => tx.query(
           `INSERT INTO tool_executions (id, agent_run_id, tool_call_id, tool_id, tool_version, turn_index, input, status)
            VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, 'started')`,
-          [uuidv7(), runId, toolCallId, toolName, config.tools.find((t) => t.name === toolName)?.version ?? "unknown", turnBase + turn, toJsonb(redact.json(args ?? {}))],
+          [uuidv7(), runId, toolCallId, tool?.toolId ?? toolName, tool?.version ?? "unknown", turnBase + turn, toJsonb(redact.json(effectiveInput))],
         ));
         await publisher.publish("tool_call_started", { tool_call_id: toolCallId, tool_id: toolName, arguments: redact.json(args ?? {}) });
       },

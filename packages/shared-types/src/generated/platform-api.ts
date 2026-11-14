@@ -1235,7 +1235,31 @@ export interface components {
         LibraryItemId: string;
         /** @description Immutable semantic version; forks start at 1.0.0. */
         LibraryVersion: string;
-        LibraryItemInput: components["schemas"]["LibrarySkillInput"] | components["schemas"]["LibraryPromptInput"] | components["schemas"]["LibraryBundleInput"];
+        LibraryItemInput: components["schemas"]["LibrarySkillInput"] | components["schemas"]["LibraryPromptInput"] | components["schemas"]["LibraryBundleInput"] | components["schemas"]["LibraryPresetInput"];
+        PresetBaseTool: {
+            tool_id: string;
+            version: components["schemas"]["LibraryVersion"];
+        };
+        /** @description Preset over one approved builtin. Fixed arguments must satisfy the base schema and are excluded from the exposed input schema. Schemas must be closed objects and retain all unfixed required fields. Narrowing supports recursive objects and arrays, matching types, tighter numeric/length/item bounds, enum/const restrictions, and unchanged pattern/uniqueItems constraints. Unsupported schema keywords are rejected conservatively. Runtime calls reject unknown properties; fixed values win on merge. */
+        LibraryPresetInput: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            kind: "LibraryPresetInput";
+            /** @constant */
+            tool_kind: "preset";
+            version: components["schemas"]["LibraryVersion"];
+            name: string;
+            description: string;
+            base_tool: components["schemas"]["PresetBaseTool"];
+            fixed_arguments: {
+                [key: string]: unknown;
+            };
+            input_schema: {
+                [key: string]: unknown;
+            };
+        };
         LibrarySkillInput: {
             /**
              * @description discriminator enum property added by openapi-typescript
@@ -1409,6 +1433,10 @@ export interface components {
                 [key: string]: unknown;
             };
             required_permission: string;
+            base_tool?: components["schemas"]["PresetBaseTool"];
+            fixed_arguments?: {
+                [key: string]: unknown;
+            };
         } & {
             /**
              * @description discriminator enum property added by openapi-typescript

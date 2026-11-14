@@ -10,6 +10,11 @@ const manifestProperties = { skills, tools, prompts, parameters, limits };
 const manifestSchema = { type: "object", additionalProperties: false, required: ["skills", "tools", "prompts"], properties: manifestProperties } as const;
 const itemInput = {
   oneOf: [
+    { type: "object", additionalProperties: false, required: ["kind", "tool_kind", "name", "description", "version", "base_tool", "fixed_arguments", "input_schema"], properties: {
+      ...common, kind: { const: "tool" }, tool_kind: { const: "preset" }, name: { type: "string", pattern: "^[a-z][a-z0-9_]{2,47}$" },
+      base_tool: { type: "object", additionalProperties: false, required: ["tool_id", "version"], properties: { tool_id: { type: "string" }, version } },
+      fixed_arguments: { type: "object", additionalProperties: true }, input_schema: { type: "object", additionalProperties: true },
+    } },
     { type: "object", additionalProperties: false, required: ["kind", "name", "description", "version", "domain", "manifest"], properties: {
       ...common, kind: { const: "bundle" }, domain: { type: "string", minLength: 1, maxLength: 120 }, manifest: manifestSchema,
     } },

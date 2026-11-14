@@ -88,7 +88,7 @@ without a snapshot can't start runs (`config_invalid`).
 Library skills and prompts are immutable versions in platform scope (admin-authored) or one workbench's scope
 (owner/editor-authored). A viewer can read its workbench's Library but cannot author or withdraw content.
 
-- `GET/POST /api/v1/workbenches/{id}/library/items`: list platform plus local versions, or create a local skill/prompt/bundle.
+- `GET/POST /api/v1/workbenches/{id}/library/items`: list platform plus local versions, or create a local skill/prompt/bundle/preset.
   A skill supplies `kind: "skill"`, `name`, `description`, `version`, `body_md`, optional `text_resources` and
   `allowed_tools`. A prompt supplies `kind: "prompt"`, `prompt_kind: "system" | "message"`, `name`, `description`,
   `version`, `body` and optional `variables` (named `{{variables}}` in message templates).
@@ -122,6 +122,21 @@ item means `true`; additions and parameter changes alone do not. Publishing a ne
 snapshot or run. `GET .../agent-config/bundle-updates` reports the highest approved numeric semver and whether an
 update is available. Applying that version is explicit. Withdrawing a bundle blocks future apply/save, while
 existing runs continue using copied item references (individual item withdrawal still blocks new runs).
+
+Preset tools use those Library routes with `kind: "tool"`, `tool_kind: "preset"`, `name`, `description`, `version`,
+`base_tool: { tool_id, version }`, `fixed_arguments`, and `input_schema`. Owners/editors author local presets;
+Platform Admins register platform presets. The base must be an approved builtin (Phase 2: `mock_lookup`),
+never another preset or script. A preset inherits its base's permission, replay policy, timeout and output schema.
+
+The input schema is a closed object excluding fixed properties and retaining all unfixed required fields.
+Supported narrowing uses recursive objects/arrays, matching types, tighter bounds, enum/const restrictions,
+and unchanged pattern/uniqueItems constraints; unsupported keywords are rejected conservatively. Calls reject
+unknown properties and fixed-argument overrides. The dispatcher merges fixed values last, validates the base
+input, and checks the base permission at invocation. An owner enables the preset ID/version through the normal
+snapshot save; the base need not be enabled separately. Execution lineage records the preset ID/version and
+merged input. Duplicate exposed names, builtin shadowing, and withdrawn bases return `config_invalid`.
+The Phase 2 handler allowlist contains `mock_lookup` and the preset dispatcher; the eight production builtins
+and script dispatcher arrive with their implementation phases.
 
 D-09 limits are deployment settings. Set the **same values for API and agent-worker**, then restart both:
 

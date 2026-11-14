@@ -1,7 +1,7 @@
 import { createDevelopmentModel, createProviderModel, DEVELOPMENT_API, type PlatformTool } from "@arp/agent-runtime";
 import type pg from "pg";
 import { loadRunConfiguration, RunConfigError } from "../agent-config/agent-config.ts";
-import { builtinTool } from "../catalog/builtin-tools.ts";
+import { resolveTool } from "../catalog/tool-registry.ts";
 import { KEYLESS_PLACEHOLDER, resolveSecret, secretRefProblems, type ModelPolicy } from "../catalog/model-policy.ts";
 import { MOCK_TOOL_ID } from "./mock-tool.ts";
 import type { ResolvedRun, RunResolver } from "./runner.ts";
@@ -32,11 +32,9 @@ export function snapshotResolver(options: SnapshotResolverOptions): RunResolver 
     const config = await loadRunConfiguration(options.pool, options.policy, run.agent_config_version_id, options.libraryCaps ?? loadLibraryCaps(env));
     const { snapshot, entry } = config;
 
-    const tools: PlatformTool[] = snapshot.tools.map((t) => {
-      const tool = builtinTool(t.tool_id, t.version, { mockDelayMs: options.devToolDelayMs ?? 0 });
-      if (!tool) throw new RunConfigError(`tool ${t.tool_id} ${t.version} has no implementation in this worker`);
-      return tool;
-    });
+    const tools: PlatformTool[] = await Promise.all(snapshot.tools.map((t) => resolveTool(
+      options.pool, t, { userId: run.user_id, workbenchId: run.workbench_id }, { mockDelayMs: options.devToolDelayMs ?? 0 },
+    )));
 
     const secrets: string[] = [];
     let model;

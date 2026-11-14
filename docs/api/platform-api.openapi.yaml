@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: AI Research Platform API
-  version: 0.4.4
+  version: 0.4.5
   summary: Public REST and SSE API of the AI Research Platform (v1 routes).
   description: |
     Phase 0 contract for spec v0.4. The frontend (Phase 1 mocks included) and all integration tests use only this API.
@@ -985,7 +985,34 @@ components:
         - { $ref: "#/components/schemas/LibrarySkillInput" }
         - { $ref: "#/components/schemas/LibraryPromptInput" }
         - { $ref: "#/components/schemas/LibraryBundleInput" }
+        - { $ref: "#/components/schemas/LibraryPresetInput" }
       discriminator: { propertyName: kind }
+    PresetBaseTool:
+      type: object
+      additionalProperties: false
+      required: [tool_id, version]
+      properties:
+        tool_id: { type: string }
+        version: { $ref: "#/components/schemas/LibraryVersion" }
+    LibraryPresetInput:
+      type: object
+      additionalProperties: false
+      required: [kind, tool_kind, version, name, description, base_tool, fixed_arguments, input_schema]
+      description: >-
+        Preset over one approved builtin. Fixed arguments must satisfy the base schema and are excluded from
+        the exposed input schema. Schemas must be closed objects and retain all unfixed required fields.
+        Narrowing supports recursive objects and arrays, matching types, tighter numeric/length/item bounds,
+        enum/const restrictions, and unchanged pattern/uniqueItems constraints. Unsupported schema keywords
+        are rejected conservatively. Runtime calls reject unknown properties; fixed values win on merge.
+      properties:
+        kind: { type: string, const: tool }
+        tool_kind: { type: string, const: preset }
+        version: { $ref: "#/components/schemas/LibraryVersion" }
+        name: { type: string, pattern: '^[a-z][a-z0-9_]{2,47}$' }
+        description: { type: string, minLength: 1, maxLength: 2000 }
+        base_tool: { $ref: "#/components/schemas/PresetBaseTool" }
+        fixed_arguments: { type: object, additionalProperties: true }
+        input_schema: { type: object, additionalProperties: true }
     LibrarySkillInput:
       type: object
       additionalProperties: false
@@ -1134,7 +1161,7 @@ components:
       allOf:
         - { $ref: "#/components/schemas/LibraryItemCommon" }
         - type: object
-          description: Read-only builtin tool metadata in ticket 30; custom-tool authoring arrives in later tickets.
+          description: Builtin or custom tool metadata. Presets include immutable base_tool and fixed_arguments.
           required: [tool_id, input_schema, output_schema, required_permission]
           properties:
             kind: { type: string, const: tool }
@@ -1143,6 +1170,8 @@ components:
             input_schema: { type: object, additionalProperties: true }
             output_schema: { type: object, additionalProperties: true }
             required_permission: { type: string }
+            base_tool: { $ref: "#/components/schemas/PresetBaseTool" }
+            fixed_arguments: { type: object, additionalProperties: true }
     LibraryItemVersion:
       oneOf:
         - { $ref: "#/components/schemas/LibrarySkillVersion" }
