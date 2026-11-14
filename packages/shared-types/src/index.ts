@@ -26,3 +26,5 @@ export type RunEvent = Schemas["RunEvent"];
 export type WorkbenchEvent = Schemas["WorkbenchEvent"];
 
 export type ApiPath = keyof paths;
+
+export { DEV_SEED } from "./dev-seed.ts";

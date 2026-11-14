@@ -14,8 +14,10 @@
     "typecheck": "npm run typecheck --workspaces --if-present",
     "test": "npm run test --workspaces --if-present",
     "dev:mock": "npm run dev -w @arp/mock-api",
+    "dev:api": "npm run dev -w @arp/api",
     "dev:web": "npm run dev -w @arp/web",
-    "test:e2e": "playwright test"
+    "test:e2e": "playwright test",
+    "test:e2e:real": "playwright test -c playwright.real-backend.config.ts"
   },
   "devDependencies": {
     "@playwright/test": "1.65.0",

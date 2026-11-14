@@ -1,0 +1,28 @@
+{
+  "name": "@arp/api",
+  "private": true,
+  "type": "module",
+  "description": "Platform API (Phase 2): identity, workbenches and membership authorisation against PostgreSQL. Routes follow docs/api/platform-api.openapi.yaml.",
+  "scripts": {
+    "start": "tsx src/main.ts",
+    "dev": "tsx watch src/main.ts",
+    "db:migrate": "tsx src/cli/migrate.ts up",
+    "db:reset": "tsx src/cli/migrate.ts reset",
+    "db:seed": "tsx src/cli/seed-dev.ts",
+    "db:local": "tsx scripts/db-local.ts",
+    "e2e:serve": "tsx src/cli/migrate.ts reset && tsx src/cli/seed-dev.ts && tsx src/main.ts",
+    "test": "vitest run",
+    "typecheck": "tsc -p tsconfig.json"
+  },
+  "dependencies": {
+    "@arp/shared-types": "*",
+    "fastify": "5.12.7",
+    "pg": "8.23.1",
+    "tsx": "4.23.15"
+  },
+  "devDependencies": {
+    "@types/node": "22.20.5",
+    "@types/pg": "8.23.1",
+    "vitest": "5.1.0"
+  }
+}

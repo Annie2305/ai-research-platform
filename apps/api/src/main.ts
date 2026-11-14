@@ -1,0 +1,42 @@
+import { buildApp } from "./app.ts";
+import { ConfigError, loadConfig } from "./config.ts";
+import { createPool } from "./db/pool.ts";
+import { createDevAuthenticator } from "./identity/dev-auth.ts";
+
+/** API entry point. Configuration is checked before anything connects or listens (dev auth kill switch, AR-13.2). */
+async function main() {
+  let config;
+  try {
+    config = loadConfig();
+  } catch (e) {
+    if (e instanceof ConfigError) {
+      console.error(`api: ${e.message}`);
+      process.exit(78); // EX_CONFIG
+    }
+    throw e;
+  }
+
+  const pool = createPool(config.databaseUrl);
+  const app = buildApp({
+    pool,
+    authenticate: createDevAuthenticator(pool, config.devAuthDefaultSubject),
+    logger: { level: process.env.LOG_LEVEL ?? "info" },
+  });
+
+  const shutdown = async (signal: string) => {
+    app.log.info(`${signal}: shutting down`);
+    await app.close();
+    await pool.end();
+    process.exit(0);
+  };
+  process.once("SIGTERM", () => void shutdown("SIGTERM"));
+  process.once("SIGINT", () => void shutdown("SIGINT"));
+
+  app.log.info({ deployment_env: config.deploymentEnv, auth_mode: config.authMode }, "starting");
+  await app.listen({ host: config.host, port: config.port });
+}
+
+main().catch((e) => {
+  console.error(e);
+  process.exit(1);
+});

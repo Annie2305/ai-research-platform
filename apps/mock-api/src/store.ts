@@ -115,8 +115,7 @@ export class Store {
   private grants: StoredGrant[] = [];
 
   // ---------------------------------------------------------------- users
-  addUser(display_name: string, is_platform_admin = false): string {
-    const id = randomUUID();
+  addUser(display_name: string, is_platform_admin = false, id: string = randomUUID()): string {
     this.users.set(id, { id, display_name, is_platform_admin });
     return id;
   }
@@ -140,10 +139,10 @@ export class Store {
   }
 
   // ---------------------------------------------------------------- workbenches
-  createWorkbench(userId: string, name: string): Workbench {
+  /** `id` is set only by the seed, which shares fixed IDs with the real API's dev seed (`DEV_SEED`). */
+  createWorkbench(userId: string, name: string, id: string = randomUUID()): Workbench {
     const trimmed = name.trim();
     if (!trimmed || trimmed.length > 120) throw new ValidationFailed("name must be 1..120 characters");
-    const id = randomUUID();
     this.workbenches.set(id, { id, name: trimmed, settings: {}, created_at: new Date().toISOString() });
     this.members.set(id, new Map([[userId, "owner"]]));
     this.createFolderInternal(id, null, ""); // root

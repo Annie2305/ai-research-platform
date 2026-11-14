@@ -1,0 +1,10 @@
+# Keep the build context small and free of local state.
+**/node_modules
+**/.next
+**/test-results
+**/playwright-report
+.git
+.scratch
+.trail
+.claude
+docs

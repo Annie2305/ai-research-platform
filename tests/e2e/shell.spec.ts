@@ -1,4 +1,5 @@
 import { expect, test, type Locator, type Page } from "@playwright/test";
+import { unique } from "./helpers";
 
 /**
  * Phase 1 slice 2: three-column layout (PR-6.1, PR-6.2) and Workbench Switcher (PR-1.1, PR-1.4, AC-01).
@@ -99,9 +100,10 @@ test.describe("workbench switcher", () => {
     await openFirstWorkbench(page);
     await page.getByRole("button", { name: /^Workbench: / }).click();
     await page.getByRole("menuitem", { name: "Create workbench…" }).click();
-    await page.getByLabel("Name", { exact: true }).fill("E2E Created Workbench");
+    const name = unique("E2E Created Workbench");
+    await page.getByLabel("Name", { exact: true }).fill(name);
     await page.getByRole("button", { name: "Create" }).click();
-    await expect(page.getByRole("button", { name: "Workbench: E2E Created Workbench" })).toBeVisible();
+    await expect(page.getByRole("button", { name: `Workbench: ${name}` })).toBeVisible();
     await expect(page.getByTestId("current-role")).toHaveText("owner");
   });
 
@@ -109,16 +111,18 @@ test.describe("workbench switcher", () => {
     await openFirstWorkbench(page);
     await page.getByRole("button", { name: /^Workbench: / }).click();
     await page.getByRole("menuitem", { name: "Create workbench…" }).click();
-    await page.getByLabel("Name", { exact: true }).fill("Before Rename");
+    const before = unique("Before Rename");
+    const after = unique("After Rename");
+    await page.getByLabel("Name", { exact: true }).fill(before);
     await page.getByRole("button", { name: "Create" }).click();
-    await expect(page.getByRole("button", { name: "Workbench: Before Rename" })).toBeVisible();
+    await expect(page.getByRole("button", { name: `Workbench: ${before}` })).toBeVisible();
     const urlBefore = page.url();
 
-    await page.getByRole("button", { name: "Workbench: Before Rename" }).click();
+    await page.getByRole("button", { name: `Workbench: ${before}` }).click();
     await page.getByRole("menuitem", { name: "Rename current workbench…" }).click();
-    await page.getByLabel("Name", { exact: true }).fill("After Rename");
+    await page.getByLabel("Name", { exact: true }).fill(after);
     await page.getByRole("button", { name: "Rename" }).click();
-    await expect(page.getByRole("button", { name: "Workbench: After Rename" })).toBeVisible();
+    await expect(page.getByRole("button", { name: `Workbench: ${after}` })).toBeVisible();
     expect(page.url()).toBe(urlBefore);
   });
 

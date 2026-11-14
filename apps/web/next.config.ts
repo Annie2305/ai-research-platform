@@ -1,13 +1,26 @@
 import type { NextConfig } from "next";
 
-/** Phase 1: the app talks to the mock API through a same-origin /api proxy (AR-11.5). */
+/**
+ * The app talks to the platform API through a same-origin /api proxy (AR-11.5).
+ *
+ * Backend selection (ticket 09): routes the real API implements go to PLATFORM_API_URL when it's set; every other
+ * route still goes to the mock at MOCK_API_URL. Without PLATFORM_API_URL, everything goes to the mock (Phase 1).
+ * The mock and the real dev seed share user and workbench IDs (`DEV_SEED`), so seeded workbenches show their mock
+ * files and chats. Add a route to REAL_API_ROUTES when the real API implements it.
+ */
 const MOCK_API_URL = process.env.MOCK_API_URL ?? "http://localhost:8080";
+const PLATFORM_API_URL = process.env.PLATFORM_API_URL;
 const CONTENT_ORIGIN = process.env.NEXT_PUBLIC_CONTENT_ORIGIN ?? "http://localhost:8081";
+
+/** Routes served by the real API (path-to-regexp; `:id` matches one segment only). */
+const REAL_API_ROUTES = ["/api/v1/me", "/api/v1/workbenches", "/api/v1/workbenches/:workbenchId"];
 
 const nextConfig: NextConfig = {
   transpilePackages: ["@arp/shared-types"],
   async rewrites() {
-    return [{ source: "/api/:path*", destination: `${MOCK_API_URL}/api/:path*` }];
+    // Rewrites are tried in order; the first match wins.
+    const real = PLATFORM_API_URL ? REAL_API_ROUTES.map((source) => ({ source, destination: `${PLATFORM_API_URL}${source}` })) : [];
+    return [...real, { source: "/api/:path*", destination: `${MOCK_API_URL}/api/:path*` }];
   },
   async headers() {
     // App CSP (security-boundaries §5.3): previews may only be framed or loaded from the content origin.

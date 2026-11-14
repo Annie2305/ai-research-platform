@@ -1,0 +1,120 @@
+import { spawn } from "node:child_process";
+import { createRequire } from "node:module";
+import { fileURLToPath } from "node:url";
+import { describe, expect, inject, it } from "vitest";
+import { ConfigError, loadConfig } from "../src/config.ts";
+import { migrateUp } from "../src/db/migrate.ts";
+import { createPool } from "../src/db/pool.ts";
+import { uuidv7 } from "../src/ids.ts";
+import { freePort } from "../scripts/local-postgres.ts";
+
+/** Startup: the dev auth kill switch (AR-13.2, security-boundaries §7), migrations and health. */
+
+const API_DIR = fileURLToPath(new URL("..", import.meta.url));
+const TSX_CLI = createRequire(import.meta.url).resolve("tsx/cli");
+
+/** Runs the real entry point (`src/main.ts`) with exactly `env` plus PATH. */
+function runApi(env: Record<string, string>) {
+  const child = spawn(process.execPath, [TSX_CLI, "src/main.ts"], {
+    cwd: API_DIR,
+    env: { PATH: process.env.PATH ?? "", LOG_LEVEL: "warn", ...env },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  let output = "";
+  child.stdout.on("data", (d) => (output += d));
+  child.stderr.on("data", (d) => (output += d));
+  const exited = new Promise<number | null>((resolve) => child.on("exit", (code) => resolve(code)));
+  return { child, exited, output: () => output };
+}
+
+describe("dev auth kill switch", () => {
+  for (const deploymentEnv of ["production", "staging", "pilot", "", "LOCAL"]) {
+    it(`refuses to start with AUTH_MODE=dev and DEPLOYMENT_ENV=${JSON.stringify(deploymentEnv)}`, async () => {
+      const env: Record<string, string> = { AUTH_MODE: "dev", DATABASE_URL: inject("databaseUrl"), API_PORT: String(await freePort()) };
+      if (deploymentEnv) env.DEPLOYMENT_ENV = deploymentEnv;
+      const api = runApi(env);
+      expect(await api.exited).toBe(78);
+      expect(api.output()).toContain("Refusing to start: AUTH_MODE=dev is allowed only when DEPLOYMENT_ENV is local or ci");
+    });
+  }
+
+  it("refuses to start without AUTH_MODE, or with a mode that isn't implemented", () => {
+    expect(() => loadConfig({ DEPLOYMENT_ENV: "local", DATABASE_URL: "postgres://x" })).toThrow(ConfigError);
+    expect(() => loadConfig({ AUTH_MODE: "sso", DEPLOYMENT_ENV: "production", DATABASE_URL: "postgres://x" })).toThrow(/not supported/);
+  });
+
+  for (const deploymentEnv of ["local", "ci"]) {
+    it(`starts with dev auth in ${deploymentEnv} and serves /healthz`, async () => {
+      const port = await freePort();
+      const api = runApi({ AUTH_MODE: "dev", DEPLOYMENT_ENV: deploymentEnv, DATABASE_URL: inject("databaseUrl"), API_PORT: String(port), API_HOST: "127.0.0.1" });
+      try {
+        let res: Response | undefined;
+        for (let i = 0; i < 100 && !res; i++) {
+          res = await fetch(`http://127.0.0.1:${port}/healthz`).catch(() => undefined);
+          if (!res) await new Promise((r) => setTimeout(r, 100));
+        }
+        expect(res?.status, api.output()).toBe(200);
+        expect(res!.headers.get("x-request-id")).toBeTruthy();
+      } finally {
+        api.child.kill("SIGTERM");
+        await api.exited;
+      }
+    });
+  }
+});
+
+describe("health", () => {
+  it("returns 503 in the error envelope when PostgreSQL is unreachable", async () => {
+    const { buildApp } = await import("../src/app.ts");
+    const pool = createPool(`postgres://postgres@127.0.0.1:${await freePort()}/none`);
+    const app = buildApp({ pool, authenticate: async () => ({ id: "x", display_name: "x", is_platform_admin: false }) });
+    try {
+      const res = await app.inject({ method: "GET", url: "/healthz" });
+      expect(res.statusCode).toBe(503);
+      expect(res.json()).toMatchObject({ code: "internal", retryable: true, request_id: res.headers["x-request-id"] });
+    } finally {
+      await app.close();
+      await pool.end();
+    }
+  });
+});
+
+describe("migrations (AR-9.1)", () => {
+  it("are recorded and re-running them is a no-op", async () => {
+    const pool = createPool(inject("databaseUrl"));
+    try {
+      expect(await migrateUp(pool)).toEqual([]);
+      const { rows } = await pool.query("SELECT version, name FROM schema_migrations ORDER BY version");
+      expect(rows).toEqual([{ version: "0001", name: "0001_identity_and_workbenches.sql" }]);
+    } finally {
+      await pool.end();
+    }
+  });
+
+  it("create the data-model §2 columns for users, workbenches and workbench_members", async () => {
+    const pool = createPool(inject("databaseUrl"));
+    try {
+      const { rows } = await pool.query<{ table_name: string; column_name: string; data_type: string }>(
+        `SELECT table_name, column_name, data_type FROM information_schema.columns
+         WHERE table_schema = 'public' AND table_name IN ('users', 'workbenches', 'workbench_members')
+         ORDER BY table_name, ordinal_position`,
+      );
+      const cols = (t: string) => rows.filter((r) => r.table_name === t).map((r) => r.column_name);
+      expect(cols("users")).toEqual(["id", "identity_provider_id", "display_name", "status", "is_platform_admin", "created_at"]);
+      expect(cols("workbenches")).toEqual(["id", "name", "created_by", "current_agent_config_version_id", "settings", "created_at", "updated_at"]);
+      expect(cols("workbench_members")).toEqual(["workbench_id", "user_id", "role", "added_by", "created_at"]);
+      for (const r of rows.filter((x) => x.column_name.endsWith("_at"))) expect(r.data_type).toBe("timestamp with time zone");
+    } finally {
+      await pool.end();
+    }
+  });
+});
+
+describe("UUIDv7", () => {
+  it("is version 7, variant 10, and sorts in creation order even within one millisecond", () => {
+    const ids = Array.from({ length: 5000 }, () => uuidv7(1_700_000_000_000));
+    for (const id of ids.slice(0, 50)) expect(id).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+    expect([...ids].sort()).toEqual(ids);
+    expect(new Set(ids).size).toBe(ids.length);
+  });
+});
