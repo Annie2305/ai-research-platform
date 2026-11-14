@@ -7,6 +7,7 @@ import { EVENT_FIELD, runEventsKey } from "../agent/redis.ts";
 import { appendEntry, loadMessages, repairInterruptedTurns } from "../chat/transcript-store.ts";
 import { toJsonb } from "../db/jsonb.ts";
 import { uuidv7 } from "../ids.ts";
+import { recordEdges } from "../lineage/lineage.ts";
 
 /**
  * Executes one queued agent run (component-architecture §4.1, pi-integration §6.2).
@@ -182,11 +183,16 @@ export async function executeRun(deps: RunnerDeps, runId: string): Promise<RunOu
       toolStarted: async ({ toolCallId, toolName, args, turn }) => {
         const tool = config.tools.find((t) => t.name === toolName);
         const effectiveInput = tool?.executionInput?.((args && typeof args === "object" && !Array.isArray(args) ? args : {}) as Record<string, unknown>) ?? args ?? {};
-        await withRunLock(deps.pool, runId, async (tx) => tx.query(
-          `INSERT INTO tool_executions (id, agent_run_id, tool_call_id, tool_id, tool_version, turn_index, input, status)
-           VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, 'started')`,
-          [uuidv7(), runId, toolCallId, tool?.toolId ?? toolName, tool?.version ?? "unknown", turnBase + turn, toJsonb(redact.json(effectiveInput))],
-        ));
+        const toolExecutionId = uuidv7();
+        await withRunLock(deps.pool, runId, async (tx) => {
+          await tx.query(
+            `INSERT INTO tool_executions (id, agent_run_id, tool_call_id, tool_id, tool_version, turn_index, input, status)
+             VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, 'started')`,
+            [toolExecutionId, runId, toolCallId, tool?.toolId ?? toolName, tool?.version ?? "unknown", turnBase + turn, toJsonb(redact.json(effectiveInput))],
+          );
+          // Lineage (AR-10.1, Agent Run → Tool Executions), in the same transaction as the execution record.
+          await recordEdges(tx, [{ sourceType: "tool_execution", sourceId: toolExecutionId, relation: "executed_in", targetType: "agent_run", targetId: runId, workbenchId: run.workbench_id }]);
+        });
         await publisher.publish("tool_call_started", { tool_call_id: toolCallId, tool_id: toolName, arguments: redact.json(args ?? {}) });
       },
       toolFinished: async ({ toolCallId, toolName, status, summary, details, durationMs }) => {

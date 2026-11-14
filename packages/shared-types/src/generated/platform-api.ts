@@ -811,7 +811,13 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** @description [C] route. Starts an agent run. Rejected if a run is already active (`run_active`) or the admission check fails (`context_exceeded`). */
+        /**
+         * @description [C] route. Starts an agent run. Rejected if a run is already active (`run_active`) or the admission check fails (`context_exceeded`).
+         *     `file_refs` are attachments (PR-3.4): upload the file first, then reference its immutable version. Every version must belong
+         *     to a file in the session's workbench (otherwise 422 `validation_failed`). The user transcript entry stores them as
+         *     `message.attachments` (version_id, file_id, version, name, path, media_type, size, sha256) plus a text block for the model,
+         *     and the run records `used` lineage edges to them (ticket 18).
+         */
         post: operations["sendMessage"];
         delete?: never;
         options?: never;
@@ -1039,6 +1045,12 @@ export interface paths {
             };
             cookie?: never;
         };
+        /**
+         * @description Causes of a file version, breadth first to `depth` hops along effect → cause edges (data-model §7). Visible node keys are
+         *     `<entity_type>:<id>`; nodes in workbenches the caller can't read are redacted references, never expanded (ADR-020; grants
+         *     extend visibility in ticket 25). Agent runs and tool executions are visible only to the run's user (chat sessions are private).
+         *     An unreadable root is 404. At most 500 nodes (`truncated`).
+         */
         get: operations["getFileVersionLineage"];
         put?: never;
         post?: never;
@@ -1079,6 +1091,7 @@ export interface paths {
             };
             cookie?: never;
         };
+        /** @description Like file lineage, plus the run's own tool executions (`executed_in`) and outputs (`generated_by`) pointing at the root. */
         get: operations["getAgentRunLineage"];
         put?: never;
         post?: never;
@@ -1678,6 +1691,8 @@ export interface components {
         };
         LineageGraph: {
             root: string;
+            /** @description True when the 500-node budget cut the graph short. Causes (configuration snapshot first) are kept before the root's own effects. */
+            truncated?: boolean;
             nodes: components["schemas"]["LineageNode"][];
             edges: {
                 source: string;
@@ -3416,7 +3431,7 @@ export interface operations {
                     "application/json": components["schemas"]["Error"];
                 };
             };
-            /** @description `config_invalid` */
+            /** @description `config_invalid`, or `validation_failed` for an invalid `file_refs` entry */
             422: {
                 headers: {
                     [name: string]: unknown;

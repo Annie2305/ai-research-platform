@@ -11,6 +11,8 @@ import { Files } from "./files/files.ts";
 import type { Storage } from "./storage/storage.ts";
 import { registerFileRoutes } from "./files/routes.ts";
 import { ContentTokens, type ContentConfig } from "./files/content.ts";
+import { Lineage } from "./lineage/lineage.ts";
+import { DEV_LINEAGE_REDACTION_KEY } from "./config.ts";
 import { sendFileBytesAsAttachment } from "@arp/shared-types/file-serving";
 import { Library } from "./library/library.ts";
 import { registerLibraryRoutes } from "./library/routes.ts";
@@ -44,6 +46,8 @@ export interface AppDeps {
   storage?: Storage;
   /** Content-origin URLs for preview links and framing (ADR-017). */
   content?: ContentConfig;
+  /** HMAC key for redacted lineage references (ADR-020). */
+  lineageRedactionKey?: string;
 }
 
 export const DEFAULT_CONTENT_CONFIG: ContentConfig = { contentOrigin: "http://localhost:8081", appOrigin: "http://localhost:3000" };
@@ -55,7 +59,7 @@ const INBOUND_REQUEST_ID = /^[A-Za-z0-9._:-]{1,128}$/;
  * The app API listener (component-architecture §1). Conventions from the contract header:
  * every response carries `X-Request-Id`, errors use the `Error` envelope, and every `/api/v1` route is authenticated.
  */
-export function buildApp({ pool, redis, agentQueue, authenticate, modelPolicy, logger = false, libraryCaps = loadLibraryCaps(), storage, content = DEFAULT_CONTENT_CONFIG }: AppDeps): FastifyInstance {
+export function buildApp({ pool, redis, agentQueue, authenticate, modelPolicy, logger = false, libraryCaps = loadLibraryCaps(), storage, content = DEFAULT_CONTENT_CONFIG, lineageRedactionKey = DEV_LINEAGE_REDACTION_KEY }: AppDeps): FastifyInstance {
   const app = Fastify({
     logger,
     requestIdHeader: false,
@@ -127,6 +131,7 @@ export function buildApp({ pool, redis, agentQueue, authenticate, modelPolicy, l
         req.principal = await authenticate(req.headers);
       });
       registerFileRoutes(v1, files, tokens);
+      registerLineageRoutes(v1, new Lineage(pool, lineageRedactionKey));
       registerRoutes(v1, new Workbenches(pool));
       registerChatRoutes(v1, new Chat(pool, agentQueue, redis, modelPolicy, libraryCaps), redis);
       registerCatalogRoutes(v1, new Catalog(pool, modelPolicy));
@@ -261,16 +266,16 @@ function registerChatRoutes(v1: FastifyInstance, chat: Chat, redis: Redis) {
             file_refs: {
               type: "array",
               maxItems: 20,
-              items: { type: "object", required: ["version_id"], properties: { version_id: { type: "string" } } },
+              items: { type: "object", required: ["version_id"], additionalProperties: false, properties: { version_id: { type: "string" } } },
             },
           },
         },
       },
     },
     async (req, reply) => {
-      // File references need the storage module (Phase 3); refuse them rather than drop them silently.
-      if (req.body.file_refs?.length) throw validationFailed("file_refs are not supported yet", { field: "file_refs" });
-      return reply.status(202).send(await chat.sendMessage(me(req).id, req.params.sessionId, req.body.text, req.id));
+      // Attachments are committed as workbench files first (upload), then referenced here by version (PR-3.4).
+      const fileRefs = (req.body.file_refs ?? []).map((r) => r.version_id);
+      return reply.status(202).send(await chat.sendMessage(me(req).id, req.params.sessionId, req.body.text, req.id, fileRefs));
     },
   );
 
@@ -407,4 +412,13 @@ export function buildContentApp({ pool, storage, content = DEFAULT_CONTENT_CONFI
     }
   });
   return app;
+}
+
+function registerLineageRoutes(v1: FastifyInstance, lineage: Lineage) {
+  const depth = { type: "object", additionalProperties: false, properties: { depth: { type: "string", pattern: "^(10|[1-9])$" } } } as const;
+  type Q = { Querystring: { depth?: string } };
+  v1.get<{ Params: { versionId: string } } & Q>("/lineage/files/:versionId", { schema: { querystring: depth } }, async (req) =>
+    lineage.fileVersion(me(req).id, req.params.versionId, Number(req.query.depth ?? 3)));
+  v1.get<{ Params: { runId: string } } & Q>("/lineage/agent-runs/:runId", { schema: { querystring: depth } }, async (req) =>
+    lineage.agentRun(me(req).id, req.params.runId, Number(req.query.depth ?? 3)));
 }

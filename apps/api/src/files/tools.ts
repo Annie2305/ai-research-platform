@@ -39,11 +39,14 @@ export function fileTool(name: FileToolId, context?: FileToolContext): PlatformT
           const v = await files.write(user, wb, args.path as string, content, args.expected_version as number | undefined, context.runId ? { kind: "agent_run", ref: context.runId } : undefined);
           result = { file_id: v.file_id, version_id: v.id, version: v.version, path: (await files.get(user, v.file_id!)).path };
         } else if (name === "read_file") {
-          const file = await files.find(user, wb, args as { path?: string; file_id?: string });
-          const versions = await files.versions(user, file.id!);
+          // By file_id (pinned attachments, earlier reads) a deleted file's versions stay readable; by path only live files.
+          const byId = args.file_id !== undefined;
+          const file = await files.find(user, wb, args as { path?: string; file_id?: string }, byId);
+          const versions = await files.versions(user, file.id!, byId);
           const version = args.version === undefined ? versions[0] : versions.find(v => v.version === args.version);
           if (!version) throw new ApiProblem(404, "not_found", "Not found");
           const read = await files.read(user, file.id!, version.id);
+          if (context.runId) await files.recordAgentRead(context.runId, wb, version.id!);
           const offset = (args.offset as number | undefined) ?? 0;
           const end = Math.min(read.bytes.length, offset + ((args.max_bytes as number | undefined) ?? 65536));
           let text: string;

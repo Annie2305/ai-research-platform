@@ -12,6 +12,18 @@ import { ApiProblem, notFound, validationFailed } from "../errors.ts";
 import { isUuid, uuidv7 } from "../ids.ts";
 import { authorize } from "../workbench/authorization.ts";
 import { appendEntry, listEntries, nextTurnIndex, repairInterruptedTurns } from "./transcript-store.ts";
+import { recordEdges, type Edge } from "../lineage/lineage.ts";
+
+/** A chat attachment pinned to an immutable file version (PR-3.4), as stored on the user transcript entry. */
+export interface Attachment { version_id: string; file_id: string; version: number; name: string; path: string; media_type: string; size: number; sha256: string }
+
+/** What the model sees for the attachments: logical paths and IDs it can pass to `read_file`, never storage details. */
+export function attachmentNote(attachments: Attachment[]): string {
+  return [
+    "Attached files (pinned versions; read them with read_file using file_id and version):",
+    ...attachments.map((a) => `- ${a.path} — file_id ${a.file_id}, version ${a.version} (version_id ${a.version_id}, ${a.media_type}, ${a.size} bytes, sha256 ${a.sha256})`),
+  ].join("\n");
+}
 
 /**
  * Chat sessions and agent runs (PR-3.1 to PR-3.5a, ADR-013, ADR-022).
@@ -230,8 +242,10 @@ export class Chat {
    * committed transcript entry; then the run goes onto the agent queue. If the queue can't be reached, the run is
    * failed (`internal`) so the session isn't left blocked, and the caller gets a retryable error.
    */
-  async sendMessage(userId: string, sessionId: string, text: string, requestId: string): Promise<AgentRun> {
+  async sendMessage(userId: string, sessionId: string, text: string, requestId: string, fileRefs: string[] = []): Promise<AgentRun> {
     if (!text.trim()) throw validationFailed("text must not be blank", { field: "text" });
+    const refs = [...new Set(fileRefs)];
+    if (refs.some((r) => !isUuid(r))) throw validationFailed("file_refs must be file version IDs", { field: "file_refs" });
     const run = await inTransaction(this.pool, async (tx) => {
       const s = await this.ownSession(tx, userId, sessionId, true);
       await tx.query("SELECT id FROM workbenches WHERE id=$1 FOR UPDATE", [s.workbench_id]);
@@ -240,6 +254,15 @@ export class Chat {
       if (active.rowCount) throw new ApiProblem(409, "run_active", "A run is already active in this session; wait for it or cancel it");
       await repairInterruptedTurns(tx, sessionId);
       const config = await this.runConfiguration(tx, s.workbench_id);
+      // Attachments must be versions of files in this session's workbench; a guessed ID from elsewhere is refused
+      // without saying whether it exists.
+      const attachments = refs.length ? (await tx.query<Attachment>(
+        `SELECT v.id AS version_id, v.file_id, v.version, f.name, rtrim(p.path,'/') || '/' || f.name AS path, v.media_type, v.size, v.sha256
+         FROM file_versions v JOIN files f ON f.id=v.file_id JOIN folder_paths p ON p.id=f.folder_id
+         WHERE v.id = ANY($1::uuid[]) AND v.workbench_id=$2 AND f.deleted_at IS NULL`, [refs, s.workbench_id])).rows : [];
+      if (attachments.length !== refs.length) throw validationFailed("file_refs must be versions of live files in this workbench", { field: "file_refs" });
+      attachments.sort((a, b) => refs.indexOf(a.version_id) - refs.indexOf(b.version_id));
+      const note = attachments.length ? attachmentNote(attachments) : undefined;
       // A run that already overflowed means the session is full: the next message would overflow again (ADR-019).
       const { rows: lastRun } = await tx.query<{ failure_code: string | null }>(
         "SELECT failure_code FROM agent_runs WHERE session_id = $1 AND ended_at IS NOT NULL ORDER BY ended_at DESC LIMIT 1",
@@ -264,7 +287,7 @@ export class Chat {
       const inputTokens = measured && measured.agent_config_version_id !== config.versionId
         ? lastInputTokens + config.fixedInputTokens
         : Math.max(lastInputTokens, config.fixedInputTokens);
-      const estimatedTokens = Math.ceil(Buffer.byteLength(text, "utf8") / 3);
+      const estimatedTokens = Math.ceil(Buffer.byteLength(text + (note ?? ""), "utf8") / 3);
       if (inputTokens + estimatedTokens + config.maxOutputTokens > config.contextWindow) {
         throw new ApiProblem(409, "context_exceeded", "This message would exceed the model context window; start a new chat", {
           last_input_tokens: lastInputTokens,
@@ -293,8 +316,21 @@ export class Chat {
         turnIndex,
         kind: "user",
         status: "committed",
-        message: { role: "user", content: [{ type: "text", text }], timestamp: Date.now() },
+        message: {
+          role: "user",
+          content: note ? [{ type: "text", text }, { type: "text", text: note }] : [{ type: "text", text }],
+          timestamp: Date.now(),
+          // Structured references for the UI (ticket 43); stripped before the transcript reaches the model.
+          ...(attachments.length ? { attachments } : {}),
+        },
       });
+      // Lineage (AR-10): the run is configured by its snapshot and uses its attachments as inputs.
+      const runEdge = { sourceType: "agent_run" as const, sourceId: runId, workbenchId: s.workbench_id };
+      const edges: Edge[] = [
+        { ...runEdge, relation: "configured_by", targetType: "agent_config_version", targetId: config.versionId },
+        ...attachments.map((a) => ({ ...runEdge, relation: "used" as const, targetType: "file_version" as const, targetId: a.version_id })),
+      ];
+      await recordEdges(tx, edges);
       if (s.title === DEFAULT_TITLE) {
         await tx.query("UPDATE chat_sessions SET title = $2 WHERE id = $1", [sessionId, Array.from(safeText(text).trim().replace(/\s+/g, " ")).slice(0, 60).join("")]);
       }

@@ -84,6 +84,15 @@ describe("content origin configuration (ADR-017)", () => {
   });
 });
 
+describe("lineage redaction key (ADR-020)", () => {
+  const base = { AUTH_MODE: "dev", DATABASE_URL: "postgres://x", REDIS_URL: "redis://x" };
+  it("uses the development key only in local and ci, and refuses short keys", () => {
+    expect(loadConfig({ ...base, DEPLOYMENT_ENV: "ci" }).lineageRedactionKey).toBe("arp-local-only-lineage-redaction-key");
+    expect(() => loadConfig({ ...base, DEPLOYMENT_ENV: "local", LINEAGE_REDACTION_KEY: "short" })).toThrow(/32 characters/);
+    expect(loadConfig({ ...base, DEPLOYMENT_ENV: "local", LINEAGE_REDACTION_KEY: "k".repeat(32) }).lineageRedactionKey).toBe("k".repeat(32));
+  });
+});
+
 describe("health", () => {
   it("returns 503 in the error envelope when PostgreSQL is unreachable", async () => {
     const { buildApp } = await import("../src/app.ts");
@@ -121,6 +130,7 @@ describe("migrations (AR-9.1)", () => {
         { version: "0008", name: "0008_file_storage.sql" },
         { version: "0009", name: "0009_object_storage.sql" },
         { version: "0010", name: "0010_access_tokens.sql" },
+        { version: "0011", name: "0011_lineage.sql" },
       ]);
     } finally {
       await pool.end();

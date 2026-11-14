@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: AI Research Platform API
-  version: 0.4.8
+  version: 0.4.9
   summary: Public REST and SSE API of the AI Research Platform (v1 routes).
   description: |
     Phase 0 contract for spec v0.4. The frontend (Phase 1 mocks included) and all integration tests use only this API.
@@ -690,7 +690,12 @@ paths:
     post:
       tags: [sessions]
       operationId: sendMessage
-      description: "[C] route. Starts an agent run. Rejected if a run is already active (`run_active`) or the admission check fails (`context_exceeded`)."
+      description: |
+        [C] route. Starts an agent run. Rejected if a run is already active (`run_active`) or the admission check fails (`context_exceeded`).
+        `file_refs` are attachments (PR-3.4): upload the file first, then reference its immutable version. Every version must belong
+        to a file in the session's workbench (otherwise 422 `validation_failed`). The user transcript entry stores them as
+        `message.attachments` (version_id, file_id, version, name, path, media_type, size, sha256) plus a text block for the model,
+        and the run records `used` lineage edges to them (ticket 18).
       parameters: [ { $ref: "#/components/parameters/IdempotencyKey" } ]
       requestBody:
         required: true
@@ -702,12 +707,12 @@ paths:
               additionalProperties: false
               properties:
                 text: { type: string, minLength: 1, maxLength: 100000 }
-                file_refs: { type: array, maxItems: 20, items: { type: object, required: [version_id], properties: { version_id: { $ref: "#/components/schemas/Uuid" } } } }
+                file_refs: { type: array, maxItems: 20, items: { type: object, required: [version_id], additionalProperties: false, properties: { version_id: { $ref: "#/components/schemas/Uuid" } } } }
       responses:
         "202": { description: Run created, content: { application/json: { schema: { $ref: "#/components/schemas/AgentRun" } } } }
         "403": { $ref: "#/components/responses/Error" }
         "409": { description: "`run_active` or `context_exceeded`", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
-        "422": { description: "`config_invalid`", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+        "422": { description: "`config_invalid`, or `validation_failed` for an invalid `file_refs` entry", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
   /api/v1/agent-runs/{runId}:
     parameters: [ { $ref: "#/components/parameters/RunId" } ]
     get:
@@ -825,6 +830,11 @@ paths:
     get:
       tags: [lineage]
       operationId: getFileVersionLineage
+      description: |
+        Causes of a file version, breadth first to `depth` hops along effect → cause edges (data-model §7). Visible node keys are
+        `<entity_type>:<id>`; nodes in workbenches the caller can't read are redacted references, never expanded (ADR-020; grants
+        extend visibility in ticket 25). Agent runs and tool executions are visible only to the run's user (chat sessions are private).
+        An unreadable root is 404. At most 500 nodes (`truncated`).
       responses:
         "200": { description: Lineage graph, content: { application/json: { schema: { $ref: "#/components/schemas/LineageGraph" } } } }
         "404": { $ref: "#/components/responses/Error" }
@@ -840,6 +850,7 @@ paths:
     get:
       tags: [lineage]
       operationId: getAgentRunLineage
+      description: Like file lineage, plus the run's own tool executions (`executed_in`) and outputs (`generated_by`) pointing at the root.
       responses:
         "200": { description: Lineage graph, content: { application/json: { schema: { $ref: "#/components/schemas/LineageGraph" } } } }
   /api/v1/lineage/python-executions/{executionId}:
@@ -1395,6 +1406,7 @@ components:
       required: [root, nodes, edges]
       properties:
         root: { type: string }
+        truncated: { type: boolean, description: "True when the 500-node budget cut the graph short. Causes (configuration snapshot first) are kept before the root's own effects." }
         nodes: { type: array, items: { $ref: "#/components/schemas/LineageNode" } }
         edges:
           type: array

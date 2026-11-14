@@ -26,7 +26,12 @@ export interface ApiConfig {
   contentPort: number;
   contentOrigin: string;
   appOrigin: string;
+  /** HMAC key for redacted lineage references (ADR-020); required outside local and ci. */
+  lineageRedactionKey: string;
 }
+
+/** Development-only redaction key: fine for synthetic data, refused outside local and ci. */
+export const DEV_LINEAGE_REDACTION_KEY = "arp-local-only-lineage-redaction-key";
 
 function origin(name: string, raw: string | undefined, fallback: string): string {
   const value = raw?.trim() || fallback;
@@ -69,6 +74,10 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ApiConfig {
   // registrable domain, which is a deployment review item, not something a URL check can prove).
   if (contentOrigin === appOrigin) throw new ConfigError("CONTENT_ORIGIN must differ from APP_ORIGIN (ADR-017).");
 
+  const lineageKey = env.LINEAGE_REDACTION_KEY?.trim();
+  if (lineageKey !== undefined && lineageKey.length < 32) throw new ConfigError("LINEAGE_REDACTION_KEY must be at least 32 characters.");
+  if (!lineageKey && !(DEV_AUTH_ENVIRONMENTS as readonly string[]).includes(deploymentEnv)) throw new ConfigError("LINEAGE_REDACTION_KEY is required outside local and ci (ADR-020).");
+
   const subject = env.DEV_AUTH_DEFAULT_USER?.trim() || undefined;
   return {
     deploymentEnv,
@@ -81,6 +90,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ApiConfig {
     contentPort,
     contentOrigin,
     appOrigin,
+    lineageRedactionKey: lineageKey || DEV_LINEAGE_REDACTION_KEY,
   };
 }
 

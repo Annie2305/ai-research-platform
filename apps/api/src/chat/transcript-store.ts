@@ -89,7 +89,12 @@ export async function loadMessages(db: Queryable, sessionId: string): Promise<St
     "SELECT message FROM session_transcript_entries WHERE session_id = $1 AND status <> 'provisional' ORDER BY seq",
     [sessionId],
   );
-  return rows.map((r) => r.message);
+  // `attachments` on a user entry is for the UI; the model gets the same references as a text block.
+  return rows.map((r) => {
+    if (!("attachments" in r.message)) return r.message;
+    const { attachments: _attachments, ...message } = r.message;
+    return message as StoredMessage;
+  });
 }
 
 /** Repairs every finished interrupted run in a session, plus an optional current run before it is terminalized. */

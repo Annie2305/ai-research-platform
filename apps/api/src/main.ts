@@ -35,6 +35,7 @@ async function main() {
     modelPolicy,
     logger: { level: process.env.LOG_LEVEL ?? "info" },
     content: { contentOrigin: config.contentOrigin, appOrigin: config.appOrigin },
+    lineageRedactionKey: config.lineageRedactionKey,
   });
   const contentApp = buildContentApp({ pool, content: { contentOrigin: config.contentOrigin, appOrigin: config.appOrigin }, logger: { level: process.env.LOG_LEVEL ?? "info" } });
 

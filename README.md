@@ -100,6 +100,23 @@ to other workbenches. Tool inputs and outputs use logical paths and IDs. UTF-8 `
 uploads and UI saves to 50 MiB.
 Resource grants (ticket 25) are not implemented on the real backend yet; its shared listing is empty.
 
+### Lineage and chat attachments (ticket 18)
+
+Every agent run records lineage (insert-only `lineage_edges`, effect → cause): `configured_by` its configuration
+snapshot, `used` for each version it reads with `read_file` and each attachment, `executed_in` for its tool
+executions; an agent-written version is `generated_by` the run and `derived_from` every version the run used before
+the write. Copies and restores record `copied_from` / `restored_from`. Edges reference immutable version IDs, so
+renaming, moving, deleting or packing an input never changes a trace. `GET /api/v1/lineage/files/{versionId}` and
+`/lineage/agent-runs/{runId}` (`depth` 1–10, default 3) return the graph; nodes in workbenches the caller can't read are
+redacted references (`rdx_…`, HMAC with `LINEAGE_REDACTION_KEY`, required outside local/ci; a development default is
+used in local/ci) and are never expanded. Chat sessions are private, so runs and tool executions are visible only to
+the run's user; colleagues see them as redacted references. Graphs stop at 500 nodes (`truncated: true`), keeping the
+configuration snapshot and other causes first.
+
+Chat attachments: upload the file into the workbench, then send `file_refs: [{ version_id }]` with the message. The
+versions must belong to the session's workbench. The user transcript entry pins them as `message.attachments` (for the
+UI, ticket 43) and adds a text block with logical paths and IDs that the agent can pass to `read_file`.
+
 ### Content origin, previews and download links (ticket 17)
 
 The API process runs a second listener, the **content origin**, which serves only `GET /p/{token}`. HTML, SVG, PNG
