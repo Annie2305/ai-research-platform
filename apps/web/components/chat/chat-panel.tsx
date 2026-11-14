@@ -257,7 +257,7 @@ export function ChatPanel({ sessionId, canWrite, onCreate, onSessionChanged, ref
           const el = e.currentTarget;
           pinned.current = el.scrollHeight - el.scrollTop - el.clientHeight < 48;
         }}
-        className="min-h-0 flex-1 overflow-auto px-3 py-3"
+        className="min-h-0 flex-1 overflow-auto px-4 py-5"
         aria-label="Conversation"
         role="log"
       >
@@ -272,7 +272,7 @@ export function ChatPanel({ sessionId, canWrite, onCreate, onSessionChanged, ref
       </p>
 
       {canWrite ? (
-        <form onSubmit={submit} className="shrink-0 border-t p-2">
+        <form onSubmit={submit} className="shrink-0 border-t border-border/60 bg-card/50 p-3">
           {sendError && (
             <p role="alert" className="mb-1.5 flex items-start gap-1.5 text-xs text-destructive">
               <CircleAlert className="mt-px size-3.5 shrink-0" aria-hidden />
@@ -292,7 +292,7 @@ export function ChatPanel({ sessionId, canWrite, onCreate, onSessionChanged, ref
               rows={2}
               autoComplete="off"
               placeholder="Ask about this workbench…"
-              className="max-h-40 min-h-10 flex-1 resize-y rounded-md border bg-background px-2.5 py-1.5 text-sm outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+              className="max-h-40 min-h-10 min-w-0 flex-1 resize-y rounded-2xl border border-border/70 bg-background px-3.5 py-2.5 text-sm leading-relaxed outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
             />
             {live ? (
               <Button type="button" variant="outline" size="sm" onClick={() => void cancel()} disabled={live.state === "cancelling"}>
@@ -353,7 +353,7 @@ function Transcript({ entries }: { entries: TranscriptEntry[] }) {
   for (const e of entries) if (e.entry_kind === "tool_result") results.set(String((e.message as Record<string, unknown>)?.toolCallId), e);
 
   return (
-    <ol className="flex flex-col gap-3">
+    <ol className="flex flex-col gap-5">
       {entries.map((e) => {
         const message = e.message as Record<string, unknown> | undefined;
         if (e.entry_kind === "user") {
@@ -395,11 +395,11 @@ function Transcript({ entries }: { entries: TranscriptEntry[] }) {
 function Entry({ who, children, note, testId }: { who: string; children: ReactNode; note?: string; testId: string }) {
   return (
     <li data-testid={testId} className={cn("chat-message flex min-w-0 flex-col gap-1", who === "You" ? "chat-message-user" : "chat-message-agent")}>
-      <p className="text-xs font-medium text-muted-foreground">
+      <p className="chat-speaker text-xs font-medium text-muted-foreground">
         {who}
         {note && <span className="ml-2 font-normal">({note})</span>}
       </p>
-      <div className="flex flex-col gap-2 text-sm">{children}</div>
+      <div className="chat-message-body flex min-w-0 flex-col gap-2 text-sm leading-relaxed">{children}</div>
     </li>
   );
 }
@@ -442,11 +442,11 @@ function liveStateText(live: LiveRun): string | null {
 function LiveRunView({ live }: { live: LiveRun }) {
   const stateText = liveStateText(live);
   return (
-    <div className="chat-message chat-message-agent mt-3 flex min-w-0 flex-col gap-1" data-testid="live-run">
-      <p className="text-xs font-medium text-muted-foreground">
+    <div className="chat-message chat-message-agent mt-5 flex min-w-0 flex-col gap-1" data-testid="live-run">
+      <p className="chat-speaker text-xs font-medium text-muted-foreground">
         Agent <span className="font-normal">(replying)</span>
       </p>
-      <div className="flex flex-col gap-2 text-sm">
+      <div className="chat-message-body flex min-w-0 flex-col gap-2 text-sm leading-relaxed">
         {live.segments.map((s, i) =>
           s.kind === "text" ? (
             <p key={i} className="whitespace-pre-wrap break-words" data-testid="live-text">

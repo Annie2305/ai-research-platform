@@ -35,6 +35,8 @@ const REAL_API_ROUTES = [
 ];
 
 const nextConfig: NextConfig = {
+  // The Next.js menu has its own theme preference, unrelated to the application.
+  devIndicators: false,
   distDir: process.env.NEXT_DIST_DIR ?? ".next",
   transpilePackages: ["@arp/shared-types"],
   async rewrites() {
