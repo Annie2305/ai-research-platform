@@ -293,7 +293,7 @@ These are **not** resolved by v0.4. They're listed separately so nothing is mark
 | F-25 Pi SDK assumptions | Open (residual) | **Largely addressed by verification** (R-01 to R-03). Residual runtime assumptions S-1a to S-1d remain and are scheduled for Phase 2. **Not marked resolved.** |
 | F-29 SSO protocol | Open (external) | Unchanged |
 | F-34 PostgreSQL PITR approval | Open (external) | Unchanged. More important now that the transcript also lives in PostgreSQL. |
-| F-41 v0.2 source is RTF with a `.md` extension | **Resolved** (2026-11-13, after v0.4) | The original was renamed to `Architecture & Technical Specification v0.2.rtf`, and a Markdown conversion was committed as `… v0.2.md`. A word-for-word comparison against the RTF text extraction matches all 2,601 words. |
+| F-41 v0.2 source is RTF with a `.md` extension | **Resolved** (2026-11-13, after v0.4) | The original was renamed to `Architecture & Technical Specification v0.2.rtf`, and a Markdown conversion was committed as `… v0.2.md`. A word-for-word comparison against the RTF text extraction matches all 2,601 words. **Update 2026-11-14:** the Product Owner removed the RTF; the Markdown (now in `docs/specs/archive/`) is the source of record. |
 | F-47 Real S3 minimum-object policy | Open (external) | Unchanged |
 | F-48 Who operates the Simulator Worker in Kubernetes | Open (external) | Unchanged. Also blocks real-simulator adoption of the OpenAPI contract. |
 | F-49 Performance baselines | Open | Scheduled for Phases 2–4. Python metrics added (AR-14.3). |
