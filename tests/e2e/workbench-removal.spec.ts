@@ -68,7 +68,7 @@ test("removing the final listed workbench leaves a usable create action", async 
   await expect(page.getByRole("button", { name: `Workbench: ${name}`, exact: true })).toBeVisible();
 });
 
-test("typography exposes system, Linux CJK and monospace fallbacks without external font requests", async ({ page }) => {
+test("typography prefers Menlo with local CJK and monospace fallbacks without external font requests", async ({ page }) => {
   const fontRequests: string[] = [];
   page.on("request", request => { if (request.resourceType() === "font") fontRequests.push(request.url()); });
   await openWorkbench(page, "CoWoS-AP6");
@@ -81,6 +81,8 @@ test("typography exposes system, Linux CJK and monospace fallbacks without exter
     code.remove();
     return { body: getComputedStyle(document.body).fontFamily, mono };
   });
+  expect(fonts.body.split(",")[0]?.trim()).toBe("Menlo");
+  expect(fonts.mono.split(",")[0]?.trim()).toBe("Menlo");
   expect(fonts.body).toContain("system-ui");
   expect(fonts.body).toContain("Noto Sans CJK TC");
   expect(fonts.mono).toContain("DejaVu Sans Mono");
