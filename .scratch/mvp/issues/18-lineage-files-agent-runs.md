@@ -13,4 +13,4 @@
 
 ## Comments
 
-2026-11-14: Ticket 42 adds the chat composer UX for `@` references to existing files and desktop-file drag-and-drop uploads. Keep immutable version references and attachment persistence here; ticket 42 integrates that support with the composer and verifies that the agent can read the referenced files. The Product Owner declined a File Explorer entry point.
+2026-11-14: Ticket 43 adds the chat composer UX for `@` references to existing files and desktop-file drag-and-drop uploads. Keep immutable version references and attachment persistence here; ticket 43 integrates that support with the composer and verifies that the agent can read the referenced files. The Product Owner declined a File Explorer entry point.

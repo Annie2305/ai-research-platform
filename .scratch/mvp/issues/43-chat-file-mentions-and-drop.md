@@ -1,4 +1,4 @@
-# 42: Chat file references with @ mentions and desktop drag-and-drop
+# 43: Chat file references with @ mentions and desktop drag-and-drop
 
 **What to build:** Product Owner feedback: file reference entry points belong in the AI Chat composer. Type `@` to select an existing workbench file, or drag files from the desktop into the composer to upload and reference them. No File Explorer action is requested. The agent must be able to read the referenced content, not merely see a filename.
 

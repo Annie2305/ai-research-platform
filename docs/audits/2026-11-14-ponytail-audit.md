@@ -130,25 +130,17 @@
 
 ## Routing
 
-Decided on 2026-11-14. Findings are routed by whether the code survives into production.
+Updated on 2026-11-14. Keep ticket 42 limited to data loss and crashes; route the remaining work to tickets that will touch the same code.
 
-**Frontend code (stays until production): one new ticket, "42 Phase 1 hardening".**
-It takes findings 1, 2, 5, 6, 9, 10, 11 and 12, plus 3: the mock-crash fix is one line, and the mock remains the E2E stand-in in later phases.
-This is not split into phase-exit tickets, so unrelated UI bugs never block a phase exit.
-(Originally planned as "38". That number now belongs to `38-idempotency-keys`, so it's 42.)
-
-**Mock-only findings (the mock is replaced later): don't fix the mock. Check the real backend instead.**
-Tickets 09 to 13 were finished on `feat/phase-2-backend` while this audit was being written. So findings 4, 8 and 13 become checks in the Phase 2 exit, not new acceptance criteria on closed tickets.
-
-| Finding | Goes into | Check or acceptance criterion |
+| Findings | Ticket | Scope |
 |---|---|---|
-| 4 tool call with no result after cancel | 14 phase-2-exit (verify the work from 11) | Cancelling at any point, including after a tool call finished, never leaves a `toolCall` without a `tool_result` in the transcript. |
-| 13 resume skips an event | 14 phase-2-exit (verify the work from 10) | Reconnecting after cursor expiry, with or without a cursor, neither drops nor repeats an event. |
-| 8 `null` body returns 500 | 14 phase-2-exit (verify the work from 09) | Malformed input (a `null`, array or non-JSON body) always gets a 4xx, never a 500. |
-| 7 failed write leaves folders | 15 unified-file-storage-tracer (still open) | All checks run before any write. Writes happen in one transaction, so a failure leaves nothing behind. |
+| #1, #2, #3, #5 | [42 Phase 1 hardening](../../.scratch/mvp/issues/42-phase-1-hardening.md) | Dirty workbench navigation, UTF-8/BOM preservation, malformed URL 404 and chat session races. |
+| #6 | [17 content-origin-real](../../.scratch/mvp/issues/17-content-origin-real.md) | Incremental PDF rendering. |
+| #7, #9, #10, #11, #12 | [15 unified-file-storage-tracer](../../.scratch/mvp/issues/15-unified-file-storage-tracer.md) | Atomic failed-write acceptance criterion, CSV tests, explorer/helper duplication and CSV row copying. |
+| #4, #8, #13 | [14 phase-2-exit](../../.scratch/mvp/issues/14-phase-2-exit.md) | Verify real-backend cancellation repair, malformed input errors and cursor-expiry reconnect. |
 
-Tickets link to this file ("see audit #4") instead of copying its text.
+Tickets link to this report rather than copying the findings. Tickets 09 to 13 are already finished; #4, #8 and #13 check the real backend instead of changing the mock.
 
-**Re-checked on `76fa9fe` (`feat/phase-2-backend`, after tickets 40 and 41):** findings 2, 3, 5, 6, 7 and 9 are all still present. Tickets 40 and 41 touched `chat-panel.tsx`, `app-shell.tsx`, `api.ts` and `http.ts`, so the line numbers above can be off by a few lines.
+**Re-checked on `76fa9fe`:** findings 2, 3, 5, 6, 7 and 9 were still present. Find code by name because audit line numbers may have drifted.
 
-**Next steps (not started):** write ticket 42, add the checks above to tickets 14 and 15, and add a row for 42 to the handoff's ticket table.
+**Numbering:** the previously planned chat file mentions and desktop attachments ticket was renumbered to 43 to reserve 42 for this hardening work; its scope and prerequisites are unchanged.
