@@ -4,7 +4,7 @@
 
 **Blocked by:** 01 File Explorer: browse, upload, create folders
 
-**Status:** ready-for-agent
+**Status:** done
 
 - [x] Several files can be open in tabs; switching tabs keeps unsaved edits
 - [x] CSV renders as a paged grid; editing cells and saving creates a new version

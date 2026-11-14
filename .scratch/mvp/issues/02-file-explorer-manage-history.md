@@ -4,7 +4,7 @@
 
 **Blocked by:** 01 File Explorer: browse, upload, create folders
 
-**Status:** ready-for-agent
+**Status:** done
 
 - [x] Rename and move keep the same file ID and version history (PR-5.3)
 - [x] Copy creates a new file whose first version has the same content

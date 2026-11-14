@@ -10,7 +10,7 @@ Issues live as local markdown files under `.scratch/<feature-slug>/` in this rep
 
 ### Triage labels
 
-Default five-role vocabulary (`needs-triage`, `needs-info`, `ready-for-agent`, `ready-for-human`, `wontfix`), recorded as a `Status:` line in each ticket file. See `docs/agents/triage-labels.md`.
+Five triage roles (`needs-triage`, `needs-info`, `ready-for-agent`, `ready-for-human`, `wontfix`) plus `done` for finished tickets, recorded as a `Status:` line in each ticket file. Set `Status: done` in the same commit that finishes a ticket. See `docs/agents/triage-labels.md`.
 
 ### Domain docs
 

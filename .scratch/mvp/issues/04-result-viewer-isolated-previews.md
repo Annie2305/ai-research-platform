@@ -4,7 +4,7 @@
 
 **Blocked by:** 03 Result Viewer: tabs and editable text formats
 
-**Status:** ready-for-agent
+**Status:** done
 
 - [x] HTML and SVG previews load from content-origin preview URLs in an iframe with no sandbox allowances
 - [x] PNG and JPEG previews load from the content origin; HTML disguised as PNG is refused for preview

@@ -4,7 +4,7 @@
 
 **Blocked by:** 02, 04, 05
 
-**Status:** ready-for-agent
+**Status:** done
 
 - [x] One E2E demo path: switch workbench, browse and upload, open, edit and save a file, preview a figure, chat with the mock agent
 - [x] Typecheck, HTTP-seam tests and all E2E tests pass on a clean checkout

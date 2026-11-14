@@ -4,7 +4,7 @@
 
 **Blocked by:** 09 Backend walking skeleton
 
-**Status:** ready-for-agent
+**Status:** done
 
 - [x] Only the agent-runtime module imports Pi (enforced by lint); versions pinned exactly
 - [x] Sending a message streams tokens and tool events to the browser; closing the browser doesn't cancel the run

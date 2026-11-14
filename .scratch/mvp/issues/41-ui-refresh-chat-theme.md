@@ -7,7 +7,7 @@
 
 **Blocked by:** None
 
-**Status:** ready-for-agent
+**Status:** done
 
 - [x] User and agent messages are visually distinct (alignment or bubble, colour, label); tool cards and interruption notes stay readable; WCAG AA contrast in both themes
 - [x] One theme switch drives every region (shell, explorer, viewer, chat, settings, menus, dialogs) through shared tokens; the choice is remembered (`apps/web/lib/browser-storage.ts`)

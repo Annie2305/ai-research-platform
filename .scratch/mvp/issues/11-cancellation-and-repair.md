@@ -4,7 +4,7 @@
 
 **Blocked by:** 10 Agent chat tracer bullet
 
-**Status:** ready-for-agent
+**Status:** done
 
 - [x] Cancel during a blocking mock tool ends the run as cancelled, and the turn is repaired
 - [x] With pub/sub disabled, cancel still completes through polling within the poll interval plus grace

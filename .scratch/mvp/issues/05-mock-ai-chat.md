@@ -4,7 +4,7 @@
 
 **Blocked by:** None (can start immediately)
 
-**Status:** ready-for-agent
+**Status:** done
 
 - [x] Session list per workbench; create a session; reopen a past session with its full transcript (user, assistant, tool-call, tool-result and interruption entries)
 - [x] Sending a message streams text deltas and tool events over SSE from the mock

@@ -4,7 +4,7 @@
 
 **Blocked by:** 06 Phase 1 exit
 
-**Status:** ready-for-agent
+**Status:** done
 
 - [x] Right-clicking a file or folder in the File Explorer opens its actions (rename, move, copy, version history, delete); right-clicking empty space offers upload and new folder. The keyboard opens the same menu (Shift+F10 or the context-menu key). Viewers and shared items get only read actions.
 - [x] Right-clicking a chat thread offers Rename and Delete. The API contract gains `PATCH /sessions/{id}` (title) and `DELETE /sessions/{id}` (soft delete: hidden from the list, transcript and runs kept for lineage; refused with `run_active` while a run is active). Sessions stay private to their creator.

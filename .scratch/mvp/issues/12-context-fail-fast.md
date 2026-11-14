@@ -4,7 +4,7 @@
 
 **Blocked by:** 10 Agent chat tracer bullet
 
-**Status:** ready-for-agent
+**Status:** done
 
 - [x] Admission check rejects an oversized message with 409 `context_exceeded` and creates no run
 - [x] A scripted overflow during a run fails it with `context_exceeded`, repairs the turn, and sends the code over SSE

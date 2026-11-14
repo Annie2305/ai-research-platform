@@ -4,7 +4,7 @@
 
 **Blocked by:** 07 Decision D-07, 10 Agent chat tracer bullet
 
-**Status:** ready-for-agent
+**Status:** done
 
 - [x] Two workbenches with different snapshots produce runs that each reference their own snapshot version
 - [x] Saving with a stale version returns `version_conflict`; snapshots are never updated in place

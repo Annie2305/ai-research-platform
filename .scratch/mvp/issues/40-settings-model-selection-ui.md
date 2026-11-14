@@ -4,7 +4,7 @@
 
 **Blocked by:** 13 Agent configuration snapshots
 
-**Status:** ready-for-agent
+**Status:** done
 
 - [x] Shows the current model, tools, skills, workbench prompt and version, plus the version history
 - [x] An owner saves a new version with `If-Match`; `version_conflict` shows a reload prompt; `config_invalid` shows each problem next to its field

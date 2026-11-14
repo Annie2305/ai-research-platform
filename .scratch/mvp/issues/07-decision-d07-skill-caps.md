@@ -4,7 +4,7 @@
 
 **Blocked by:** None (can start immediately)
 
-**Status:** ready-for-human
+**Status:** done
 
 - [x] Decision recorded in the spec's open-decisions table (D-07) with date
 - [x] If the caps change, ADR-021's consequences are noted accordingly

@@ -4,7 +4,7 @@
 
 **Blocked by:** 06 Phase 1 exit
 
-**Status:** ready-for-agent
+**Status:** done
 
 - [x] S-1a: 20 concurrent scripted runs in one process produce independent, correct transcripts
 - [x] S-1b: AgentMessages from scripted and recorded provider output survive JSON round-trip unchanged

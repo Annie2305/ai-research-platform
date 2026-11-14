@@ -4,7 +4,7 @@
 
 **Blocked by:** None (can start immediately)
 
-**Status:** ready-for-agent
+**Status:** done
 
 - [x] Opening a workbench shows its root folders and files in the File Explorer panel; folders expand to show their children
 - [x] Uploading a file into a folder adds it to the tree without a page reload; the new entry shows its name and latest version
