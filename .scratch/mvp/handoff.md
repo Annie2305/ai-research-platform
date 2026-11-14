@@ -1,12 +1,12 @@
 # Handoff: current state
 
-**Snapshot** of the project through ticket 45, the owner's workbench removal/font request and HC-01 fullscreen accessibility fix (2026-11-14). Read it before starting a ticket. When you finish one, **rewrite** the sections below in place so they stay true. Keep the file under 80 lines. Evidence (commands, pass counts) goes in the ticket's `## Comments`, not here. Past notes: `handoff-archive/`.
+**Snapshot** of the project through ticket 45, the owner's workbench removal/font request and UI/UX healthcheck follow-up ticketing (2026-11-14). Read it before starting a ticket. When you finish one, **rewrite** the sections below in place so they stay true. Keep the file under 80 lines. Evidence (commands, pass counts) goes in the ticket's `## Comments`, not here. Past notes: `handoff-archive/`.
 
 ## Where things stand
 
 - **Branch** `feat/phase-2-backend` in `~/Desktop/ai-research-platform`, no remote. The Claude worktree's branch `Annie2305/claude` reaches it through `git merge --ff-only`.
 - **Done:** every ticket with `Status: done` (01–13, 30–33, 37, 40–42, 45). Phase 1 has exited. Phase 2 still needs its exit, 14.
-- **Next:** ticket **14**. Ticket 44 has no blockers and fits before or after it.
+- **Next:** ticket **14**. Ticket 44 has no blockers and fits before or after it. UI/UX follow-ups HC-02–08 are filed in `.scratch/ui-healthcheck/tickets.md`: six ready-for-agent; HC-06 recovery needs-triage. Suggested UI order starts with HC-03/04 draft protection.
 - **Last verification** (HC-01): typecheck/lint pass; 201 unit tests pass after the known bundle-race targeted rerun, 1 live-provider skip; mock E2E 82/82; fullscreen audit probe 1/1. Evidence: `.scratch/ui-healthcheck/issues/01-fullscreen-accessibility.md`. Real E2E remains ticket 45’s 29/29 (no backend change).
 
 - **Library:** searchable header dialog browses bundles/skills/tools/prompts, scope/versions and enabled state. Owners preview bundle changes, customise drafts and save with If-Match; provenance shows customisation and explicit updates. Owners/editors create/version/fork skills, prompts and presets; viewers read only. Chat inserts saved templates with variables. Bundle authoring/withdrawal remains API-only. Settings owns model/instructions/parameters, preserves item references and links to Library; item switches live only in Library. Stable modal frames, opacity-only transitions and reduced-motion support replace zoom/blur. Review: `33-design-review.md`. Schema 1 stays readable; saves use schema 2. D-09 enforced. Contract 0.4.5; migration 0006. Phase 2 handlers: mock_lookup plus preset dispatcher. Underfill is 34.
