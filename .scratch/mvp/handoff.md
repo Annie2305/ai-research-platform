@@ -4,7 +4,7 @@
 
 ## Where things stand
 
-- **Branch** `feat/phase-3-storage` (from `main` after PR #1 merged Phase 2) in `~/Desktop/ai-research-platform`, local `origin` tracking ref is at the HC-02 learning (`ff4b7da`); HC-08 (`9e154ea`), ticket 15 (`bee3474`) and the HC-08 learning (`1da4584`) are committed locally, not pushed. One branch per phase, merged to `main` by PR at the phase exit; don't squash, because tickets cite commit hashes. Codex and Claude both work in this checkout on this branch; run one agent at a time so neither overwrites the other's uncommitted edits.
+- **Branch** `feat/phase-3-storage` (from `main` after PR #1 merged Phase 2) in `~/Desktop/ai-research-platform`, pushed to `origin` through the post-15 handoff refresh: HC-08 (`9e154ea`), ticket 15 (`bee3474`), the HC-08 learning (`1da4584`) and this handoff. One branch per phase, merged to `main` by PR at the phase exit; don't squash, because tickets cite commit hashes. Codex and Claude both work in this checkout on this branch; run one agent at a time so neither overwrites the other's uncommitted edits.
 - **Done:** MVP tickets with `Status: done` (01–15, 30–33, 37, 40–42, 45), plus HC-01–04 and HC-08. Ticket 15 is committed as `bee3474`; its acceptance criteria and audit fixes are complete. Phases 1 and 2 have exited; evidence is in `docs/implementation-plan.md`.
 - **Next:** Phase 3 ticket **16** (S3 standalone/packing/recovery), then 17 (content tokens) and 18 (lineage/attachments). Start a fresh session for each ticket. HC-08 does not block storage work. HC-05, HC-07 and HC-06 (needs triage) follow Phase 3, because 15 rewrites upload, delete and file search; HC-05 sits next to MVP 43. Ticket 44 has no blockers. Order and reasons: `.scratch/ui-healthcheck/tickets.md`.
 - **Last verification** (15): typecheck, lint, unit/integration suites, mock and real E2E, production web build and Trail check passed. Commands, counts, the corrected migration assertion and isolated test database details are in `.scratch/mvp/issues/15-unified-file-storage-tracer.md` › Comments. Healthcheck probes were last run at HC-02; `npm audit --omit=dev` was last checked at ticket 14.
@@ -30,7 +30,7 @@
 - **Ticket 39:** the LiteLLM gateway URL, the header name, and whether its value is a secret.
 - **Ticket 38:** the status for a reused idempotency key. Proposed: 422 when the payload differs, 409 while the first request is still in progress.
 - **Contract notes from tickets 09 and 13:** a dev-login mechanism; missing 401, 413, 415, 422 and 503 entries; `If-Match: "0"`; 409 on a duplicate skill. Also: review of contract 0.4.5 (Library/bundle/preset routes), and the ticket 10 design choices (listed in ticket 10's comments).
-- **Repo housekeeping:** whether to commit the rest of `.trail/`. The HC-02 learning (`.trail/learnings/2026-11-14-compact-layout-moves-pane-content-through-annieteng.md`) is committed at the Product Owner's request.
+- **Repo housekeeping:** whether to commit the rest of `.trail/`. The HC-02 and HC-08 learnings (`.trail/learnings/2026-11-14-compact-layout-moves-pane-content-through-annieteng.md`, `…-library-save-actions-live-in-a-annieteng.md`) are committed at the Product Owner's request.
 - **Later phases:** D-01, D-06 (ticket 20), ticket 23, ticket 35, R-22, D-08, and confirming that SSO is OIDC (F-29).
 
 ## Gotchas
