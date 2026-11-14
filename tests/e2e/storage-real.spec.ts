@@ -1,0 +1,91 @@
+import { expect, test } from "@playwright/test";
+import { apiUpload, clearPreferencesEachTest, item, openFile, openWorkbench, runAction, seedFile, unique, workbenchIdOf } from "./helpers";
+
+clearPreferencesEachTest();
+
+test("real Explorer uploads, renames, moves, copies, downloads and deletes files", async ({ page }) => {
+  await openWorkbench(page, "CoWoS-AP6");
+  const dir = unique("storage");
+  const wb = workbenchIdOf(page);
+  const folder = await page.request.post("/api/v1/folders", { data: { workbench_id: wb, name: dir } });
+  expect(folder.status()).toBe(201);
+  const destination = unique("destination");
+  expect((await page.request.post("/api/v1/folders", { data: { workbench_id: wb, name: destination } })).status()).toBe(201);
+  await page.reload();
+  await item(page, dir).click();
+  const filename = `${unique("uploaded")}.txt`;
+  const picker = page.waitForEvent("filechooser");
+  await page.getByRole("button", { name: "Upload file", exact: true }).click();
+  await (await picker).setFiles({ name: filename, mimeType: "text/html", buffer: Buffer.from("uploaded bytes\r\n研究") });
+  await expect(item(page, filename)).toContainText("v1");
+  await item(page, filename).click();
+  await runAction(page, "Rename");
+  const renamed = `${unique("renamed")}.txt`;
+  await page.getByLabel("File name", { exact: true }).fill(renamed);
+  await page.getByRole("button", { name: "Rename", exact: true }).click();
+  await expect(item(page, renamed)).toContainText("v1");
+  await item(page, renamed).click();
+  await runAction(page, "Make a copy");
+  await page.getByRole("button", { name: "Make copy", exact: true }).click();
+  const copy = renamed.replace(".txt", " copy.txt");
+  await expect(item(page, copy)).toContainText("v1");
+  await openFile(page, `/${dir}/${copy}`);
+  const download = page.waitForEvent("download");
+  await page.getByTestId("panel-viewer").getByRole("link", { name: /^Download / }).click();
+  expect((await download).suggestedFilename()).toBe(copy);
+  const listing = await page.request.get(`/api/v1/workbenches/${wb}/files?folder_id=${(await folder.json()).id}`);
+  const file = (await listing.json()).files.find((f: { name: string }) => f.name === copy);
+  const bytes = await page.request.get(`/api/v1/files/${file.id}/content`);
+  expect(await bytes.text()).toBe("uploaded bytes\r\n研究");
+  await item(page, renamed).click();
+  await runAction(page, "Move");
+  await item(page, destination).click();
+  await page.getByRole("button", { name: "Move here", exact: true }).click();
+  await expect(item(page, destination).getByRole("treeitem", { name: renamed, exact: true })).toBeVisible();
+  await item(page, renamed).click();
+  await runAction(page, "Delete");
+  await page.getByRole("dialog").getByRole("button", { name: "Delete file", exact: true }).click();
+  await expect(item(page, renamed)).toHaveCount(0);
+});
+
+test("real Viewer edits CSV, rejects a stale save, and restores immutable history", async ({ page }) => {
+  const dir = unique("csv-real");
+  await seedFile(page, `/${dir}/data.csv`, '\uFEFFname,value\r\n"quoted ""name""",1\r\n');
+  await openFile(page, `/${dir}/data.csv`);
+  const panel = page.getByTestId("panel-viewer");
+  await panel.getByRole("button", { name: "Edit", exact: true }).click();
+  await panel.getByRole("textbox", { name: "Row 1, value" }).fill("2");
+  await panel.getByRole("button", { name: "Save", exact: true }).click();
+  await expect(item(page, "data.csv")).toContainText("v2");
+  const v3 = await apiUpload(page, `/${dir}/data.csv`, "name,value\nconcurrent,3\n");
+  await panel.getByRole("button", { name: "Edit", exact: true }).click();
+  await panel.getByRole("textbox", { name: "Row 1, value" }).fill("4");
+  await panel.getByRole("button", { name: "Save", exact: true }).click();
+  await expect(panel.getByRole("alert")).toContainText(/newer version/);
+  await panel.getByRole("button", { name: "Reload latest", exact: true }).click();
+  await expect(panel.getByRole("cell", { name: "concurrent", exact: true })).toBeVisible();
+  const versions = await page.request.get(`/api/v1/files/${v3.file_id}/versions`);
+  const history = await versions.json();
+  const saved = await page.request.get(`/api/v1/files/${v3.file_id}/versions/${history.find((v: { version: number }) => v.version === 2).id}/content`);
+  expect(await saved.text()).toBe('\uFEFFname,value\r\n"quoted ""name""",2\r\n');
+  await panel.getByRole("button", { name: /^Version: v3/ }).click();
+  await page.getByTestId("version-option").last().click();
+  await panel.getByRole("button", { name: /Restore/ }).click();
+  await expect(item(page, "data.csv")).toContainText("v4");
+});
+
+test("real viewer membership permits reads and rejects edits", async ({ page }) => {
+  const dir = unique("viewer-real");
+  await openWorkbench(page, "CoWoS-AP6");
+  // The synthetic outsider owns Shared Methods and can seed a file for the researcher's viewer role.
+  const list = await page.request.get("/api/v1/workbenches", { headers: { "x-dev-user": "outsider" } });
+  const methods = (await list.json()).items.find((w: { name: string }) => w.name === "Shared Methods");
+  const upload = await page.request.post(`/api/v1/workbenches/${methods.id}/files`, { headers: { "x-dev-user": "outsider" }, multipart: { path: `/${dir}.txt`, file: { name: "file.txt", mimeType: "text/plain", buffer: Buffer.from("read only") } } });
+  expect(upload.status()).toBe(201);
+  const v = await upload.json();
+  await openWorkbench(page, "Shared Methods");
+  await openFile(page, `/${dir}.txt`);
+  await expect(page.getByTestId("text-preview")).toHaveText("read only");
+  await expect(page.getByRole("button", { name: "Edit", exact: true })).toHaveCount(0);
+  expect((await page.request.put(`/api/v1/files/${v.file_id}/content`, { headers: { "content-type": "application/octet-stream", "if-match": "1" }, data: "forbidden" })).status()).toBe(403);
+});

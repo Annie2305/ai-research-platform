@@ -41,6 +41,17 @@ async function findFile(workbenchId: string, folderPath: string, name: string) {
 }
 
 describe("workbenches (AC-01)", () => {
+  it("failed writes and copies never materialise folders", () => {
+    const local = new Store();
+    const ids = seed(local);
+    const before = local.listFolder(ids.researcher, ids.ap6);
+    expect(() => local.writeFile(ids.researcher, ids.ap6, "/ghost/deep/x.txt", Buffer.from("x"), 3)).toThrow();
+    expect(local.listFolder(ids.researcher, ids.ap6)).toEqual(before);
+    const source = local.writeFile(ids.researcher, ids.ap6, "/source.txt", Buffer.from("x"));
+    const withSource = local.listFolder(ids.researcher, ids.ap6);
+    expect(() => local.copyFile(ids.researcher, source.file_id!, ids.ap6, "/ghost/../x.txt")).toThrow();
+    expect(local.listFolder(ids.researcher, ids.ap6)).toEqual(withSource);
+  });
   it("soft deletion is owner-only, blocks active runs and conceals retained files and sessions", () => {
     const local = new Store({ runStepMs: 1000 });
     const users = seed(local);

@@ -105,6 +105,7 @@ describe("migrations (AR-9.1)", () => {
         { version: "0005", name: "0005_domain_bundles.sql" },
         { version: "0006", name: "0006_preset_tools.sql" },
         { version: "0007", name: "0007_workbench_soft_delete.sql" },
+        { version: "0008", name: "0008_file_storage.sql" },
       ]);
     } finally {
       await pool.end();

@@ -32,6 +32,7 @@ import {
 import { ApiRequestError, api } from "@/lib/api";
 import { safeStorage } from "@/lib/browser-storage";
 import { openContextMenuFromKeyboard } from "@/lib/context-menu-key";
+import { copyName, fileErrorText as errorText } from "@/lib/file-actions";
 import { cn } from "@/lib/utils";
 import { DeleteDialog } from "./delete-dialog";
 import { NameDialog } from "./name-dialog";
@@ -490,6 +491,30 @@ export function FileExplorer({ workbenchId, canWrite, onOpenFile, onOpenVersions
   const showHistory = selected?.kind === "file";
   entryIndex.current = new Map();
 
+  const ownTree = (
+    <div
+      data-testid="explorer-root-drop"
+      className={cn("min-h-full py-1", dragging && "select-none", dropKey === ROOT && "bg-accent/50 ring-1 ring-inset ring-ring/40")}
+      {...dropHandlers(ROOT_PLACE)}
+    >
+      {loadError ? (
+        <p role="alert" className="px-3 py-2 text-xs text-destructive">
+          Couldn't load files: {loadError}. Reload the page to try again.
+        </p>
+      ) : (
+        // Bottom padding keeps empty space to drop on, which moves items to the top level.
+        <ul role="tree" aria-label="Workbench files" className="pb-6" onKeyDown={onTreeKeyDown}>
+          {renderListing(listings[ROOT], ROOT_PLACE, 1, {
+            shared: false,
+            emptyText: canWrite ? "No files yet. Upload a file or drop one here." : "This workbench has no files yet.",
+            childListing: (f) => listings[f.id],
+            load: (f) => () => refresh(f.id),
+          })}
+        </ul>
+      )}
+    </div>
+  );
+
   return (
     <div className="flex h-full flex-col text-sm">
       <div className="flex flex-col gap-1 border-b px-2 py-1.5">
@@ -537,18 +562,16 @@ export function FileExplorer({ workbenchId, canWrite, onOpenFile, onOpenVersions
             onChange={(e) => e.target.files?.length && void uploadFiles(Array.from(e.target.files), target)}
           />
         </div>
-        {(canWrite || selected) && (
-          <div className="flex min-w-0 items-center gap-1 px-1 text-xs text-muted-foreground">
-            <span className="truncate" data-testid="explorer-target" title={selected?.shared ? selected.path : target.path}>
-              {selected?.shared ? `Shared: ${selected.name} (read-only)` : canWrite ? `Into: ${target.path}` : `Selected: ${selected?.path}`}
-            </span>
-            {selected && !moving && (
-              <Button variant="ghost" size="icon-xs" aria-label="Clear selection" onClick={() => setSelected(null)}>
-                <X aria-hidden />
-              </Button>
-            )}
-          </div>
-        )}
+        <div className="flex min-h-6 min-w-0 items-center gap-1 px-1 text-xs text-muted-foreground">
+          <span className="truncate" data-testid="explorer-target" title={selected?.shared ? selected.path : target.path}>
+            {selected?.shared ? `Shared: ${selected.name} (read-only)` : canWrite ? `Into: ${target.path}` : selected ? `Selected: ${selected.path}` : "Select a file or folder"}
+          </span>
+          {selected && !moving && (
+            <Button variant="ghost" size="icon-xs" aria-label="Clear selection" onClick={() => setSelected(null)}>
+              <X aria-hidden />
+            </Button>
+          )}
+        </div>
       </div>
 
       {moving && (
@@ -594,28 +617,7 @@ export function FileExplorer({ workbenchId, canWrite, onOpenFile, onOpenVersions
               <Group id="explorer-split" orientation="vertical" className="h-full" defaultLayout={split.defaultLayout} onLayoutChanged={split.onLayoutChanged}>
                 <Panel id="own" defaultSize="70%" minSize="20%">
                   <div className="h-full overflow-auto">
-        <div
-          data-testid="explorer-root-drop"
-          className={cn("min-h-full py-1", dragging && "select-none", dropKey === ROOT && "bg-accent/50 ring-1 ring-inset ring-ring/40")}
-          {...dropHandlers(ROOT_PLACE)}
-        >
-          {loadError ? (
-            <p role="alert" className="px-3 py-2 text-xs text-destructive">
-              Couldn't load files: {loadError}. Reload the page to try again.
-            </p>
-          ) : (
-            // Bottom padding keeps empty space to drop on, which moves items to the top level.
-            <ul role="tree" aria-label="Workbench files" className="pb-6" onKeyDown={onTreeKeyDown}>
-              {renderListing(listings[ROOT], ROOT_PLACE, 1, {
-                shared: false,
-                emptyText: canWrite ? "No files yet. Upload a file or drop one here." : "This workbench has no files yet.",
-                childListing: (f) => listings[f.id],
-                load: (f) => () => refresh(f.id),
-              })}
-            </ul>
-          )}
-        </div>
-
+                {ownTree}
                   </div>
                 </Panel>
                 <Separator className="h-px bg-border transition-colors hover:bg-ring data-[separator=active]:bg-ring" aria-label="Resize shared section" />
@@ -643,28 +645,7 @@ export function FileExplorer({ workbenchId, canWrite, onOpenFile, onOpenVersions
               </Group>
             ) : (
               <div className="h-full overflow-auto">
-        <div
-          data-testid="explorer-root-drop"
-          className={cn("min-h-full py-1", dragging && "select-none", dropKey === ROOT && "bg-accent/50 ring-1 ring-inset ring-ring/40")}
-          {...dropHandlers(ROOT_PLACE)}
-        >
-          {loadError ? (
-            <p role="alert" className="px-3 py-2 text-xs text-destructive">
-              Couldn't load files: {loadError}. Reload the page to try again.
-            </p>
-          ) : (
-            // Bottom padding keeps empty space to drop on, which moves items to the top level.
-            <ul role="tree" aria-label="Workbench files" className="pb-6" onKeyDown={onTreeKeyDown}>
-              {renderListing(listings[ROOT], ROOT_PLACE, 1, {
-                shared: false,
-                emptyText: canWrite ? "No files yet. Upload a file or drop one here." : "This workbench has no files yet.",
-                childListing: (f) => listings[f.id],
-                load: (f) => () => refresh(f.id),
-              })}
-            </ul>
-          )}
-        </div>
-
+                {ownTree}
               </div>
             )}
           </div>
@@ -887,18 +868,3 @@ function TreeNote({ level, children }: { level: number; children: ReactNode }) {
 const indent = (level: number, extra = 0) => ({ paddingLeft: `${(level - 1) * 14 + 6 + extra}px` });
 
 const joinPath = (folderPath: string, name: string) => (folderPath === "/" ? "" : folderPath) + "/" + name;
-
-/** "data.csv" → "data copy.csv", then "data copy 2.csv", … avoiding names already taken. */
-function copyName(name: string, taken: readonly string[]): string {
-  const dot = name.lastIndexOf(".");
-  const [base, ext] = dot > 0 ? [name.slice(0, dot), name.slice(dot)] : [name, ""];
-  for (let n = 1; ; n++) {
-    const candidate = `${base} copy${n === 1 ? "" : ` ${n}`}${ext}`;
-    if (!taken.includes(candidate)) return candidate;
-  }
-}
-
-function errorText(e: unknown): string {
-  if (e instanceof ApiRequestError) return e.error.code === "forbidden" ? "you don't have permission to do that." : e.message;
-  return e instanceof Error ? e.message : String(e);
-}

@@ -1,3 +1,4 @@
+import { FILE_TOOL_IDS, fileTool, type FileToolContext } from "../files/tools.ts";
 import type { PlatformTool } from "@arp/agent-runtime";
 import type pg from "pg";
 import { MOCK_TOOL_ID, MOCK_TOOL_VERSION, mockLookupTool } from "../agent-worker/mock-tool.ts";
@@ -10,6 +11,7 @@ import { MOCK_TOOL_ID, MOCK_TOOL_VERSION, mockLookupTool } from "../agent-worker
 export interface BuiltinToolOptions {
   /** Development knob for the mock tool (cancellation tests). */
   mockDelayMs?: number;
+  fileContext?: FileToolContext;
 }
 
 interface BuiltinSpec {
@@ -21,6 +23,7 @@ interface BuiltinSpec {
 }
 
 const BUILTINS: BuiltinSpec[] = [
+  ...FILE_TOOL_IDS.map(toolId => ({ toolId, version: "1.0.0", requiredPermission: toolId === "write_file" ? "file.write" : "workbench.read", timeoutMs: 30_000, build: (o: BuiltinToolOptions) => fileTool(toolId, o.fileContext) })),
   {
     toolId: MOCK_TOOL_ID,
     version: MOCK_TOOL_VERSION,

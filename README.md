@@ -10,7 +10,7 @@ A multi-workbench agentic research platform built on the Pi agent runtime.
 
 ## Current phase
 
-**Phase 3: Unified file storage** (starting with ticket 15; Phase 2 exited on 2026-11-14). Identity, workbenches, chat, model configuration and the Library API run on the real API (`apps/api`, PostgreSQL/Redis). File workflows still use the stateful mock API. **Synthetic data only.**
+**Phase 3: Unified file storage** (starting with ticket 15; Phase 2 exited on 2026-11-14). Identity, workbenches, chat, model configuration, the Library and file workflows run on the real API (`apps/api`, PostgreSQL/Redis). File versions are durably staged in PostgreSQL and checksum-verified on read. S3 placement, isolated previews, grants and lineage follow in later tickets. **Synthetic data only.**
 
 ## Development
 
@@ -30,8 +30,9 @@ npm run dev:web       # web app on :3000 (proxies /api to the mock)
 
 The web app proxies `/api`. Routes the real API implements (`REAL_API_ROUTES` in `apps/web/next.config.ts`) go to
 `PLATFORM_API_URL` when it's set; the rest go to the mock at `MOCK_API_URL`. Both backends seed the same users and
-workbenches with the same IDs (`DEV_SEED` in `@arp/shared-types`), so seeded workbenches show their mock files and chats.
-A workbench created on the real API has no files or chats in the mock yet.
+workbenches with the same IDs (`DEV_SEED` in `@arp/shared-types`). Real workbenches start with an empty file tree;
+mock fixture files are separate. File metadata, bytes and preview-token requests always go to the same backend.
+Content-origin previews for real files arrive in ticket 17; attachment downloads already use safe byte-serving headers.
 
 **With Docker:** `docker compose up --build` starts PostgreSQL, Redis, a one-shot migrate-and-seed job and the API on
 `:8080`. Then run the mock on another port and point the web app at both:
@@ -82,6 +83,19 @@ without a snapshot can't start runs (`config_invalid`).
   `google-generative-ai` with `secret_ref: "env:MODEL_SECRET_GOOGLE"`. An opt-in test drives Gemma 4 through the whole path:
   `ARP_LIVE_GOOGLE=1 GOOGLE_API_KEY=… npm test -w @arp/api -- live-google`. Provider requests that fail before any
   output (Gemma 4 returns HTTP 500 on roughly 40% of first attempts) are retried up to 3 times; agent runs never are.
+
+### File storage (ticket 15)
+
+Owners and editors can upload, edit, rename, move, copy, delete and restore file versions. Viewers can read and
+download. Versions and staged bytes commit atomically in PostgreSQL; a successful response means the bytes are durable.
+Reads verify SHA-256. File IDs survive rename/move, and soft deletion retains historical versions for members.
+Concurrent writes allocate consecutive versions under a file row lock; stale UI saves return `version_conflict`.
+
+The Library publishes `list_files`, `read_file`, `write_file` and `search_files` (1.0.0). Enable them explicitly in a saved
+snapshot. Each invocation rechecks permissions and stays inside its run's workbench, including when the caller belongs
+to other workbenches. Tool inputs and outputs use logical paths and IDs. UTF-8 `write_file` is limited to 1 MiB;
+uploads and UI saves to 50 MiB. Until ticket 16 adds S3 placement, all accepted bytes use PostgreSQL staging.
+Resource grants (ticket 25) are not implemented on the real backend yet; its shared listing is empty.
 
 ### Library API (tickets 30–31)
 

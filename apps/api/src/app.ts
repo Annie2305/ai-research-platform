@@ -7,6 +7,8 @@ import type pg from "pg";
 import type { User } from "@arp/shared-types";
 import type { AgentRunJob } from "./agent/redis.ts";
 import { AgentConfigs, etagOf, type SnapshotInput } from "./agent-config/agent-config.ts";
+import { Files } from "./files/files.ts";
+import { registerFileRoutes } from "./files/routes.ts";
 import { Library } from "./library/library.ts";
 import { registerLibraryRoutes } from "./library/routes.ts";
 import { loadLibraryCaps, type LibraryCaps } from "./library/caps.ts";
@@ -104,6 +106,7 @@ export function buildApp({ pool, redis, agentQueue, authenticate, modelPolicy, l
       v1.addHook("onRequest", async (req) => {
         req.principal = await authenticate(req.headers);
       });
+      registerFileRoutes(v1, new Files(pool));
       registerRoutes(v1, new Workbenches(pool));
       registerChatRoutes(v1, new Chat(pool, agentQueue, redis, modelPolicy, libraryCaps), redis);
       registerCatalogRoutes(v1, new Catalog(pool, modelPolicy));

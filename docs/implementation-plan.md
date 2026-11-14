@@ -120,6 +120,8 @@ Exit: AC-02, AC-03, AC-18, the mock-tool parts of AC-16, and the skill, prompt a
 4. Lineage edges and queries (without redaction yet).
 5. Content-origin listener, safe byte-serving headers, preview and download tokens (`access_tokens`).
 
+Ticket 15 delivers the PostgreSQL storage tracer, real file routes and four file tools; evidence is in [ticket 15](../.scratch/mvp/issues/15-unified-file-storage-tracer.md). S3 placement, isolated content tokens and lineage follow in tickets 16–18.
+
 Exit: AC-04 to AC-08 and the file parts of AC-10.
 
 ## Phase 4 — Simulator and job execution

@@ -3,9 +3,9 @@ import base from "./playwright.config";
 
 /**
  * E2E against the real backend (tickets 09 and 10): identity, workbenches and chat come from apps/api on PostgreSQL
- * and Redis, with the agent-worker running the scripted development model; files still come from the mock (see
- * apps/web/next.config.ts). Runs the switcher tests (shell.spec.ts) and the real chat tests (chat-real.spec.ts) by
- * default; pass other spec files on the command line to try them.
+ * and Redis, with the agent-worker running the scripted development model. File workflows also use the real API
+ * (ticket 15); the mock remains available only for routes not implemented yet. The default suite includes storage,
+ * chat, Library, settings, switcher and workbench deletion. Pass other spec files on the command line to try them.
  *
  * Needs a running PostgreSQL and Redis. E2E_DATABASE_URL is a database this run may WIPE: the API resets, migrates and
  * seeds it on start (allowed only because DEPLOYMENT_ENV=ci). E2E_REDIS_URL is a Redis it may write to. Without Docker:
@@ -27,7 +27,7 @@ const [mock, web] = base.webServer as WebServer[];
 export default defineConfig({
   ...base,
   testIgnore: undefined,
-  testMatch: process.argv.some((a) => a.endsWith(".spec.ts")) ? undefined : ["shell.spec.ts", "chat-real.spec.ts", "settings.spec.ts", "library-real.spec.ts", "library-ui-real.spec.ts", "workbench-removal.spec.ts"],
+  testMatch: process.argv.some((a) => a.endsWith(".spec.ts")) ? undefined : ["shell.spec.ts", "chat-real.spec.ts", "settings.spec.ts", "library-real.spec.ts", "library-ui-real.spec.ts", "workbench-removal.spec.ts", "storage-real.spec.ts"],
   webServer: [
     {
       command: "npm run e2e:serve -w @arp/api",

@@ -5,8 +5,8 @@ import type { NextConfig } from "next";
  *
  * Backend selection (ticket 09): routes the real API implements go to PLATFORM_API_URL when it's set; every other
  * route still goes to the mock at MOCK_API_URL. Without PLATFORM_API_URL, everything goes to the mock (Phase 1).
- * The mock and the real dev seed share user and workbench IDs (`DEV_SEED`), so seeded workbenches show their mock
- * files and chats. Add a route to REAL_API_ROUTES when the real API implements it.
+ * The dev seeds share user/workbench IDs (`DEV_SEED`), but their files are independent. File metadata, bytes and
+ * preview requests stay on one backend. Add a route to REAL_API_ROUTES when the real API implements it.
  */
 const MOCK_API_URL = process.env.MOCK_API_URL ?? "http://localhost:8080";
 const PLATFORM_API_URL = process.env.PLATFORM_API_URL;
@@ -17,6 +17,16 @@ const CONTENT_ORIGIN = process.env.NEXT_PUBLIC_CONTENT_ORIGIN ?? "http://localho
  * Ticket 11 adds cancellation to the real API chat routes.
  */
 const REAL_API_ROUTES = [
+  "/api/v1/workbenches/:workbenchId/files",
+  "/api/v1/workbenches/:workbenchId/shared",
+  "/api/v1/workbenches/:workbenchId/search",
+  "/api/v1/folders", "/api/v1/folders/:folderId",
+  "/api/v1/files/:fileId", "/api/v1/files/:fileId/content",
+  "/api/v1/files/:fileId/copy", "/api/v1/files/:fileId/versions",
+  "/api/v1/files/:fileId/versions/:versionId/content",
+  "/api/v1/files/:fileId/versions/:versionId/restore",
+  // Preview tokens are deliberately routed to the real backend as well: never mix real versions with mock bytes.
+  "/api/v1/files/:fileId/versions/:versionId/preview-token",
   "/api/v1/catalog/models", "/api/v1/catalog/tools", "/api/v1/catalog/skills",
   "/api/v1/workbenches/:workbenchId/agent-config",
   "/api/v1/workbenches/:workbenchId/agent-config/versions",
