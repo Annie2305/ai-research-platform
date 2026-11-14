@@ -4,7 +4,7 @@
 
 ## Where things stand
 
-- **Branch** `feat/phase-2-backend` in `~/Desktop/ai-research-platform`, no remote. The Claude worktree's branch `Annie2305/claude` reaches it through `git merge --ff-only`.
+- **Branch** `feat/phase-3-storage` (from `main` after PR #1 merged Phase 2) in `~/Desktop/ai-research-platform`, pushed to `origin`. One branch per phase, merged to `main` by PR at the phase exit; don't squash, because tickets cite commit hashes. The Claude worktree's branch `Annie2305/claude` mirrors it through `git merge --ff-only` both ways.
 - **Done:** every ticket with `Status: done` (01–14, 30–33, 37, 40–42, 45). Phases 1 and 2 have exited; evidence is in `docs/implementation-plan.md`.
 - **Next:** ticket **15** (Phase 3, unified file storage). Ticket 44 has no blockers and fits before or after it. UI/UX follow-ups HC-02–08 are filed in `.scratch/ui-healthcheck/tickets.md`: six ready-for-agent; HC-06 recovery needs-triage. Suggested UI order starts with HC-03/04 draft protection.
 - **Last verification** (ticket 14): typecheck/lint pass; 212 unit tests pass, 1 live-provider skip; mock E2E 82/82; real E2E 29/29; web build and `npm audit --omit=dev` clean. Evidence: ticket 14's comments.
