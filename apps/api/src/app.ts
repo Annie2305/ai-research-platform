@@ -152,6 +152,10 @@ function registerRoutes(v1: FastifyInstance, workbenches: Workbenches) {
   );
 
   v1.get<{ Params: { workbenchId: string } }>("/workbenches/:workbenchId", async (req) => workbenches.get(me(req).id, req.params.workbenchId));
+  v1.delete<{ Params: { workbenchId: string } }>("/workbenches/:workbenchId", async (req, reply) => {
+    await workbenches.remove(me(req).id, req.params.workbenchId);
+    return reply.status(204).send();
+  });
 
   v1.patch<{ Params: { workbenchId: string }; Body: { name?: string; settings?: Record<string, unknown> } }>(
     "/workbenches/:workbenchId",

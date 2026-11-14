@@ -64,7 +64,8 @@ export interface paths {
         get: operations["getWorkbench"];
         put?: never;
         post?: never;
-        delete?: never;
+        /** @description Owner only. Soft delete hides the workbench from all members and subsequent resource access while retaining records and lineage. Queued or running agent runs block removal. No restore or permanent purge is exposed. */
+        delete: operations["deleteWorkbench"];
         options?: never;
         head?: never;
         /** @description Rename or update settings. Owner only. The ID never changes (PR-1.2). */
@@ -1860,6 +1861,29 @@ export interface operations {
                 };
             };
             404: components["responses"]["Error"];
+        };
+    };
+    deleteWorkbench: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                workbenchId: components["parameters"]["WorkbenchId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Workbench removed */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            403: components["responses"]["Error"];
+            404: components["responses"]["Error"];
+            409: components["responses"]["Error"];
         };
     };
     updateWorkbench: {

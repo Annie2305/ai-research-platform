@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { DEV_SEED } from "@arp/shared-types";
 import { seedDev } from "../src/db/dev-seed.ts";
+import { ensureDevelopmentConfig } from "../src/catalog/dev-catalog.ts";
 import { call, startServer, unique, type TestServer } from "./helpers.ts";
 
 /** HTTP seam (ADR-006 seam 1): identity, workbenches and membership authorisation against real PostgreSQL. */
@@ -52,6 +53,59 @@ describe("identity (dev auth)", () => {
 });
 
 describe("workbenches (AC-01, PR-1.1, PR-1.2)", () => {
+  it("only owners can remove a workbench; deletion preserves records and conceals subsequent access", async () => {
+    const owner = unique("delete-owner");
+    const wb = await createWorkbench(owner);
+    for (const role of ["editor", "viewer"] as const) {
+      const member = unique(role);
+      await addMember(wb.id, member, role);
+      expect((await req("DELETE", `/api/v1/workbenches/${wb.id}`, { as: member })).status).toBe(403);
+    }
+    expect((await req("DELETE", `/api/v1/workbenches/${wb.id}`, { as: unique("stranger") })).status).toBe(404);
+    expect((await req("DELETE", "/api/v1/workbenches/not-a-uuid", { as: owner })).status).toBe(404);
+    expect((await req("DELETE", `/api/v1/workbenches/${wb.id}`, { as: owner })).status).toBe(204);
+    expect((await req("GET", `/api/v1/workbenches/${wb.id}`, { as: owner })).status).toBe(404);
+    expect((await req("PATCH", `/api/v1/workbenches/${wb.id}`, { as: owner, body: { name: "Cannot resurrect" } })).status).toBe(404);
+    expect((await req("DELETE", `/api/v1/workbenches/${wb.id}`, { as: owner })).status).toBe(404);
+    expect((await req("GET", "/api/v1/workbenches", { as: owner })).json.items).toEqual([]);
+    expect((await req("POST", "/api/v1/sessions", { as: owner, body: { workbench_id: wb.id } })).status).toBe(404);
+    expect((await s.pool.query("SELECT deleted_at FROM workbenches WHERE id=$1", [wb.id])).rows[0].deleted_at).toBeInstanceOf(Date);
+    expect((await s.pool.query("SELECT 1 FROM workbench_members WHERE workbench_id=$1", [wb.id])).rowCount).toBe(3);
+  });
+
+  it("refuses deletion during a queued run, then hides retained chat/configuration history after removal", async () => {
+    const owner = unique("busy-owner");
+    const wb = await createWorkbench(owner);
+    const user = await req("GET", "/api/v1/me", { as: owner });
+    await ensureDevelopmentConfig(s.pool, wb.id, user.json.id);
+    const session = await req("POST", "/api/v1/sessions", { as: owner, body: { workbench_id: wb.id } });
+    const run = await req("POST", `/api/v1/sessions/${session.json.id}/messages`, { as: owner, body: { text: "Synthetic queued run" } });
+    expect(run.status).toBe(202);
+    const deletion = await req("DELETE", `/api/v1/workbenches/${wb.id}`, { as: owner });
+    expect(deletion.status).toBe(409);
+    expect(deletion.json.code).toBe("run_active");
+    await s.pool.query("UPDATE agent_runs SET status='running', started_at=now() WHERE id=$1", [run.json.id]);
+    expect((await req("DELETE", `/api/v1/workbenches/${wb.id}`, { as: owner })).status).toBe(409);
+    await s.pool.query("UPDATE agent_runs SET status='cancelled', ended_at=now() WHERE id=$1", [run.json.id]);
+    expect((await req("DELETE", `/api/v1/workbenches/${wb.id}`, { as: owner })).status).toBe(204);
+    expect((await req("GET", `/api/v1/sessions/${session.json.id}`, { as: owner })).status).toBe(404);
+    expect((await req("GET", `/api/v1/workbenches/${wb.id}/agent-config`, { as: owner })).status).toBe(404);
+    expect((await req("POST", `/api/v1/sessions/${session.json.id}/messages`, { as: owner, body: { text: "After deletion" } })).status).toBe(404);
+    expect((await s.pool.query("SELECT 1 FROM agent_runs WHERE id=$1", [run.json.id])).rowCount).toBe(1);
+  });
+
+  it("serializes deletion against message admission so a deleted workbench cannot acquire a new run", async () => {
+    const owner = unique("delete-race");
+    const wb = await createWorkbench(owner);
+    const user = await req("GET", "/api/v1/me", { as: owner });
+    await ensureDevelopmentConfig(s.pool, wb.id, user.json.id);
+    const session = await req("POST", "/api/v1/sessions", { as: owner, body: { workbench_id: wb.id } });
+    const [deletion, admission] = await Promise.all([
+      req("DELETE", `/api/v1/workbenches/${wb.id}`, { as: owner }),
+      req("POST", `/api/v1/sessions/${session.json.id}/messages`, { as: owner, body: { text: "Concurrent admission" } }),
+    ]);
+    expect([[204, 404], [409, 202]]).toContainEqual([deletion.status, admission.status]);
+  });
   it("creates a workbench with the caller as owner", async () => {
     const owner = unique("owner");
     const res = await req("POST", "/api/v1/workbenches", { as: owner, body: { name: "  Underfill study  " } });

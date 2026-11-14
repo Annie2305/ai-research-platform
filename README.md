@@ -113,6 +113,26 @@ Settings contains model, instructions and response preferences; item enablement 
 Library** action opens that view after settings changes have been saved. Library includes search and section shortcuts.
 The Library uses the real API; its browser fault/permission tests use route fixtures in the mock suite.
 
+### Removing a workbench
+
+An owner can choose **Delete current workbench…** in the workbench switcher and confirm its exact name.
+Editors and viewers cannot delete it. Queued or running agent runs must finish or be cancelled first.
+Removal is a soft delete: the workbench leaves listings and normal access checks reject it, while database
+records and lineage are retained. There is no workbench restore or permanent-purge action. If no accessible
+workbench remains, the home screen offers **Create workbench**. Apply migration `0007` before updating the API.
+The real metadata/chat backend and the development mock file service remain separate stores; deletion is not
+synchronized between them. The mixed preview is not the production storage implementation.
+
+### Fonts on Linux
+
+Typography uses local system sans/monospace stacks, with explicit Linux CJK (Noto Sans CJK TC, Noto Sans TC,
+WenQuanYi) and monospace (DejaVu, Liberation, Noto) fallbacks. No external font service or build-time font
+download is required. Fonts render on the **browser's machine**, so deploying the server on Linux does not
+change a Mac/Windows user's installed fonts. Managed Linux browser images should include CJK-capable fonts;
+otherwise Chinese glyph coverage depends on the available generic fallback. Validate English/繁體中文 labels,
+scientific symbols, CSV cells, code and 200% zoom on the actual client image. Identical cross-OS letterforms
+would require a separate decision to ship licensed font assets; the current stack does not bundle them.
+
 Domain Bundles use the same authoring/version/history routes with `kind: "bundle"`, `domain`, `name`, `description`,
 `version` and `manifest: { skills: [], tools: [], prompts: [], parameters?, limits? }`. Every reference must be
 approved and visible to the bundle scope; platform bundles cannot reference local or restricted platform items.

@@ -1,7 +1,7 @@
 import type { Role, Workbench, WorkbenchPage } from "@arp/shared-types";
 import type pg from "pg";
 import { inTransaction } from "../db/pool.ts";
-import { notFound, validationFailed } from "../errors.ts";
+import { ApiProblem, notFound, validationFailed } from "../errors.ts";
 import { isUuid, uuidv7 } from "../ids.ts";
 import { authorize } from "./authorization.ts";
 
@@ -51,7 +51,7 @@ export class Workbenches {
     const after = opts.cursor ? decodeCursor(opts.cursor) : null;
     const { rows } = await this.pool.query<Row>(
       `SELECT ${COLUMNS} FROM workbench_members m JOIN workbenches w ON w.id = m.workbench_id
-       WHERE m.user_id = $1 AND ($2::uuid IS NULL OR w.id > $2::uuid)
+       WHERE m.user_id = $1 AND w.deleted_at IS NULL AND ($2::uuid IS NULL OR w.id > $2::uuid)
        ORDER BY w.id LIMIT $3`,
       [userId, after, opts.limit + 1],
     );
@@ -75,6 +75,18 @@ export class Workbenches {
     return this.read(this.pool, userId, workbenchId);
   }
 
+  async remove(userId: string, workbenchId: string): Promise<void> {
+    if (!isUuid(workbenchId)) throw notFound();
+    await inTransaction(this.pool, async tx => {
+      // The same row serializes message admission, so no run can be admitted between this check and deletion.
+      await tx.query("SELECT id FROM workbenches WHERE id=$1 FOR UPDATE", [workbenchId]);
+      await authorize(tx, userId, workbenchId, "workbench.delete");
+      const active = await tx.query("SELECT 1 FROM agent_runs WHERE workbench_id=$1 AND status IN ('queued','running') LIMIT 1", [workbenchId]);
+      if (active.rowCount) throw new ApiProblem(409, "run_active", "Wait for active agent runs to finish or cancel them before deleting this workbench");
+      await tx.query("UPDATE workbenches SET deleted_at=now(), updated_at=now() WHERE id=$1", [workbenchId]);
+    });
+  }
+
   /** Rename or replace settings. Owner only. The ID never changes (PR-1.2). */
   async update(userId: string, workbenchId: string, patch: { name?: string | undefined; settings?: Record<string, unknown> | undefined }): Promise<Workbench> {
     const name = patch.name === undefined ? null : displayName(patch.name);
@@ -91,7 +103,7 @@ export class Workbenches {
 
   private async read(db: Pick<pg.Pool, "query"> | Pick<pg.PoolClient, "query">, userId: string, workbenchId: string): Promise<Workbench> {
     const { rows } = await db.query<Row>(
-      `SELECT ${COLUMNS} FROM workbenches w JOIN workbench_members m ON m.workbench_id = w.id AND m.user_id = $2 WHERE w.id = $1`,
+      `SELECT ${COLUMNS} FROM workbenches w JOIN workbench_members m ON m.workbench_id = w.id AND m.user_id = $2 WHERE w.id = $1 AND w.deleted_at IS NULL`,
       [workbenchId, userId],
     );
     if (!rows[0]) throw notFound(); // membership removed since `authorize` ran

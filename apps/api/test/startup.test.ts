@@ -104,6 +104,7 @@ describe("migrations (AR-9.1)", () => {
         { version: "0004", name: "0004_library.sql" },
         { version: "0005", name: "0005_domain_bundles.sql" },
         { version: "0006", name: "0006_preset_tools.sql" },
+        { version: "0007", name: "0007_workbench_soft_delete.sql" },
       ]);
     } finally {
       await pool.end();
@@ -120,7 +121,7 @@ describe("migrations (AR-9.1)", () => {
       );
       const cols = (t: string) => rows.filter((r) => r.table_name === t).map((r) => r.column_name);
       expect(cols("users")).toEqual(["id", "identity_provider_id", "display_name", "status", "is_platform_admin", "created_at"]);
-      expect(cols("workbenches")).toEqual(["id", "name", "created_by", "current_agent_config_version_id", "settings", "created_at", "updated_at"]);
+      expect(cols("workbenches")).toEqual(["id", "name", "created_by", "current_agent_config_version_id", "settings", "created_at", "updated_at", "deleted_at"]);
       expect(cols("workbench_members")).toEqual(["workbench_id", "user_id", "role", "added_by", "created_at"]);
       for (const r of rows.filter((x) => x.column_name.endsWith("_at"))) expect(r.data_type).toBe("timestamp with time zone");
     } finally {

@@ -27,7 +27,7 @@ const [mock, web] = base.webServer as WebServer[];
 export default defineConfig({
   ...base,
   testIgnore: undefined,
-  testMatch: process.argv.some((a) => a.endsWith(".spec.ts")) ? undefined : ["shell.spec.ts", "chat-real.spec.ts", "settings.spec.ts", "library-real.spec.ts", "library-ui-real.spec.ts"],
+  testMatch: process.argv.some((a) => a.endsWith(".spec.ts")) ? undefined : ["shell.spec.ts", "chat-real.spec.ts", "settings.spec.ts", "library-real.spec.ts", "library-ui-real.spec.ts", "workbench-removal.spec.ts"],
   webServer: [
     {
       command: "npm run e2e:serve -w @arp/api",

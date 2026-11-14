@@ -105,6 +105,13 @@ export default function WorkbenchPage() {
               await api.renameWorkbench(current.id, name);
               await load();
             }}
+            onDelete={async () => {
+              if (!await confirmNavigation()) return false;
+              await api.deleteWorkbench(current.id);
+              safeStorage.setItem(storageKeys.lastWorkbench(me.id ?? ""), "");
+              router.replace("/");
+              return true;
+            }}
           />
           <Dialog open={!!confirmLeave} onOpenChange={(open) => !open && finishConfirmation(false)}>
             <DialogContent>

@@ -1,15 +1,16 @@
 # Handoff: current state
 
-**Snapshot** of the project with ticket 33 and its requested UX follow-up complete (2026-11-14). Read it before starting a ticket. When you finish one, **rewrite** the sections below in place so they stay true. Keep the file under 80 lines. Evidence (commands, pass counts) goes in the ticket's `## Comments`, not here. Past notes: `handoff-archive/`.
+**Snapshot** of the project through ticket 45, the owner's workbench removal/font request and platform UX review (2026-11-14). Read it before starting a ticket. When you finish one, **rewrite** the sections below in place so they stay true. Keep the file under 80 lines. Evidence (commands, pass counts) goes in the ticket's `## Comments`, not here. Past notes: `handoff-archive/`.
 
 ## Where things stand
 
 - **Branch** `feat/phase-2-backend` in `~/Desktop/ai-research-platform`, no remote. The Claude worktree's branch `Annie2305/claude` reaches it through `git merge --ff-only`.
-- **Done:** every ticket with `Status: done` (01–13, 30–33, 37, 40–42). Phase 1 has exited. Phase 2 still needs its exit, 14.
+- **Done:** every ticket with `Status: done` (01–13, 30–33, 37, 40–42, 45). Phase 1 has exited. Phase 2 still needs its exit, 14.
 - **Next:** ticket **14**. Ticket 44 has no blockers and fits before or after it.
-- **Last verification** (ticket 33 UX follow-up): typecheck/lint pass; 197 unit tests pass with 1 live-provider skip after the known bundle-race targeted rerun; mock E2E 76/76. Previous ticket 33 real E2E: 24/24; not repeated for this frontend-only follow-up. Exact commands/counts are in ticket 33 Comments.
+- **Last verification** (ticket 45): generate/typecheck/lint pass; all 201 unit tests pass after the known bundle-race targeted rerun, 1 live-provider skip; mock E2E 81/81; real E2E 29/29. Exact commands/counts are in ticket 45 Comments.
 
 - **Library:** searchable header dialog browses bundles/skills/tools/prompts, scope/versions and enabled state. Owners preview bundle changes, customise drafts and save with If-Match; provenance shows customisation and explicit updates. Owners/editors create/version/fork skills, prompts and presets; viewers read only. Chat inserts saved templates with variables. Bundle authoring/withdrawal remains API-only. Settings owns model/instructions/parameters, preserves item references and links to Library; item switches live only in Library. Stable modal frames, opacity-only transitions and reduced-motion support replace zoom/blur. Review: `33-design-review.md`. Schema 1 stays readable; saves use schema 2. D-09 enforced. Contract 0.4.5; migration 0006. Phase 2 handlers: mock_lookup plus preset dispatcher. Underfill is 34.
+- **Workbench removal:** owner-only typed-name confirmation; soft delete retains records and conceals access, blocks active runs and races safely with admission. Empty home offers creation. Contract 0.4.6; migration 0007. Font stacks include Linux CJK/monospace fallbacks; fonts are client-side, not bundled. UX findings/skill mapping: `.scratch/ui-healthcheck/report.md`; fullscreen focus and draft preservation are the highest-priority open findings.
 
 ## Working a ticket
 
@@ -49,7 +50,7 @@ It may be running. It doesn't survive a reboot.
 - **Worker:** needs `AGENT_PROVIDER_ATTRIBUTION=none` and `MODEL_SECRET_GOOGLE`, read from the gitignored `api-key.rtf` with `textutil -convert txt -stdout`. Never print the key. CoWoS-AP6 uses Gemma 4; the other workbenches use the scripted model.
 - **Stop:** kill the `next dev`, `tsx` and mock processes, then `npm run db:local -w @arp/api -- stop` and `npm run redis:local -w @arp/api -- stop`.
 
-- **Preview after ticket 33:** migrations 0004–0006 have not been applied to `arp` by these sessions. Run migrations before restarting the preview API/worker. Give API and worker the same `LIBRARY_*` values (defaults in README); ticket 33 tests used `arp_e2e_ticket33` and Redis db 12. The Library needs the real API; mock-suite Library tests use browser route fixtures.
+- **Preview after ticket 45:** migrations 0004–0007 have not been applied to `arp` by these sessions. Migrate before restarting the preview API/worker; use matching `LIBRARY_*` defaults. Ticket 45 tests use `arp_e2e_ticket45` and Redis db 13. Library needs the real API. The mixed preview's real metadata and mock file stores do not synchronize deletion; production file storage is later work.
 
 ## Known limits carried forward
 

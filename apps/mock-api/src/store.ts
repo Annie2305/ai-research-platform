@@ -21,7 +21,7 @@ export function validateName(name: string): string {
 }
 
 interface StoredUser { id: string; display_name: string; is_platform_admin: boolean }
-interface StoredWorkbench { id: string; name: string; settings: Record<string, unknown>; created_at: string }
+interface StoredWorkbench { id: string; name: string; settings: Record<string, unknown>; created_at: string; deleted?: boolean }
 interface StoredFolder { id: string; workbench_id: string; parent_id: string | null; name: string; deleted: boolean }
 interface StoredFile { id: string; workbench_id: string; folder_id: string; name: string; latest_version: number; deleted: boolean }
 interface StoredVersion {
@@ -128,6 +128,7 @@ export class Store {
 
   // ---------------------------------------------------------------- authorisation
   roleOf(userId: string, workbenchId: string): Role | undefined {
+    if (this.workbenches.get(workbenchId)?.deleted) return undefined;
     return this.members.get(workbenchId)?.get(userId);
   }
 
@@ -166,6 +167,12 @@ export class Store {
     if (!trimmed || trimmed.length > 120) throw new ValidationFailed("name must be 1..120 characters");
     this.workbenches.get(id)!.name = trimmed;
     return this.toWorkbench(userId, id);
+  }
+
+  deleteWorkbench(userId: string, id: string): void {
+    this.requireRole(userId, id, ["owner"]);
+    if (this.chat.hasActiveWorkbenchRun(id)) throw new Conflict("run_active", "Wait for active agent runs to finish or cancel them before deleting this workbench");
+    this.workbenches.get(id)!.deleted = true;
   }
 
   addMember(workbenchId: string, userId: string, role: Role): void {
@@ -383,7 +390,7 @@ export class Store {
   private folderGranted(userId: string, folderId: string): boolean {
     const granted = new Set(this.grantsFor(userId).filter((g) => g.resource_type === "folder").map((g) => g.resource_id));
     for (let f = this.folders.get(folderId); f; f = f.parent_id ? this.folders.get(f.parent_id) : undefined) {
-      if (f.deleted) return false;
+      if (f.deleted || this.workbenches.get(f.workbench_id)?.deleted) return false;
       if (granted.has(f.id)) return true;
     }
     return false;
@@ -391,6 +398,7 @@ export class Store {
 
   /** "member" for workbench members, "grant" for read-only access through a grant; otherwise not_found. */
   private fileReadAccess(userId: string, f: StoredFile): "member" | "grant" {
+    if (this.workbenches.get(f.workbench_id)?.deleted) throw new NotFound();
     if (this.roleOf(userId, f.workbench_id)) return "member";
     const direct = this.grantsFor(userId).some((g) => g.resource_type === "file" && g.resource_id === f.id);
     if (direct || this.folderGranted(userId, f.folder_id)) return "grant";
@@ -415,12 +423,12 @@ export class Store {
     const folders = grants
       .filter((g) => g.resource_type === "folder")
       .map((g) => this.folders.get(g.resource_id))
-      .filter((f): f is StoredFolder => !!f && !f.deleted)
+      .filter((f): f is StoredFolder => !!f && !f.deleted && !this.workbenches.get(f.workbench_id)?.deleted)
       .map((f) => this.toFolder(f));
     const files = grants
       .filter((g) => g.resource_type === "file")
       .map((g) => this.files.get(g.resource_id))
-      .filter((f): f is StoredFile => !!f && !f.deleted)
+      .filter((f): f is StoredFile => !!f && !f.deleted && !this.workbenches.get(f.workbench_id)?.deleted)
       .map((f) => this.toFile(f, true));
     return { folders, files, next_cursor: null };
   }

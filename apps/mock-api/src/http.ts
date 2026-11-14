@@ -228,6 +228,10 @@ export function createApiServer(store: Store, config: MockConfig): Server {
     if (typeof body.name !== "string") throw new ValidationFailed("name is required");
     sendJson(res, 200, store.renameWorkbench(userId, params.workbenchId!, body.name));
   });
+  r.on("DELETE", "/api/v1/workbenches/{workbenchId}", ({ res, params, userId }) => {
+    store.deleteWorkbench(userId, params.workbenchId!);
+    res.writeHead(204).end();
+  });
 
   r.on("GET", "/api/v1/workbenches/{workbenchId}/files", ({ res, params, url, userId }) =>
     sendJson(res, 200, store.listFolder(userId, params.workbenchId!, url.searchParams.get("folder_id") ?? undefined)),

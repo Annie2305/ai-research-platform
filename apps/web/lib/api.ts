@@ -49,6 +49,7 @@ export const api = {
   listWorkbenches: () => request<WorkbenchPage>("/api/v1/workbenches"),
   getWorkbench: (id: string) => request<Workbench>(`/api/v1/workbenches/${encodeURIComponent(id)}`),
   createWorkbench: (name: string) => request<Workbench>("/api/v1/workbenches", { method: "POST", body: JSON.stringify({ name }) }),
+  deleteWorkbench: (id: string) => request<void>(`/api/v1/workbenches/${encodeURIComponent(id)}`, { method: "DELETE" }),
   renameWorkbench: (id: string, name: string) =>
     request<Workbench>(`/api/v1/workbenches/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify({ name }) }),
 

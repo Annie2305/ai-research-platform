@@ -64,6 +64,9 @@ interface Deps {
 }
 
 export class ChatService {
+  hasActiveWorkbenchRun(workbenchId: string): boolean {
+    return [...this.sessions.values()].some(session => session.workbench_id === workbenchId && !!session.active_run_id);
+  }
   private sessions = new Map<string, StoredSession>();
   private runs = new Map<string, StoredRun>();
   private transcripts = new Map<string, TranscriptEntry[]>();

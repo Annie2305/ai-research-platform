@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: AI Research Platform API
-  version: 0.4.5
+  version: 0.4.6
   summary: Public REST and SSE API of the AI Research Platform (v1 routes).
   description: |
     Phase 0 contract for spec v0.4. The frontend (Phase 1 mocks included) and all integration tests use only this API.
@@ -80,6 +80,15 @@ paths:
 
   /api/v1/workbenches/{workbenchId}:
     parameters: [ { $ref: "#/components/parameters/WorkbenchId" } ]
+    delete:
+      tags: [workbenches]
+      operationId: deleteWorkbench
+      description: Owner only. Soft delete hides the workbench from all members and subsequent resource access while retaining records and lineage. Queued or running agent runs block removal. No restore or permanent purge is exposed.
+      responses:
+        "204": { description: Workbench removed }
+        "403": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+        "409": { $ref: "#/components/responses/Error" }
     get:
       tags: [workbenches]
       operationId: getWorkbench

@@ -234,6 +234,7 @@ export class Chat {
     if (!text.trim()) throw validationFailed("text must not be blank", { field: "text" });
     const run = await inTransaction(this.pool, async (tx) => {
       const s = await this.ownSession(tx, userId, sessionId, true);
+      await tx.query("SELECT id FROM workbenches WHERE id=$1 FOR UPDATE", [s.workbench_id]);
       await authorize(tx, userId, s.workbench_id, "agent.run");
       const active = await tx.query("SELECT 1 FROM agent_runs WHERE session_id = $1 AND status IN ('queued', 'running')", [sessionId]);
       if (active.rowCount) throw new ApiProblem(409, "run_active", "A run is already active in this session; wait for it or cancel it");
