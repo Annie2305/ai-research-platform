@@ -2,13 +2,13 @@ import { expect, test, type Page, type Request } from "@playwright/test";
 import { clearPreferencesEachTest, openWorkbench } from "./helpers";
 
 /**
- * Ticket 05: Mock AI Chat (PR-3.1 to PR-3.8). The mock runs a scripted agent; `/drop` and `/expire` in a message
+ * Ticket 05: Mock Chat (PR-3.1 to PR-3.8). The mock runs a scripted agent; `/drop` and `/expire` in a message
  * make it drop the stream mid-run (and expire the cursors), to exercise resume.
  */
 
 clearPreferencesEachTest();
 
-const threads = (page: Page) => page.getByRole("region", { name: "Chat threads" });
+const threads = (page: Page) => page.getByRole("region", { name: "Threads" });
 const chat = (page: Page) => page.getByTestId("panel-chat");
 const conversation = (page: Page) => chat(page).getByRole("log", { name: "Conversation" });
 const composer = (page: Page) => chat(page).getByRole("textbox", { name: "Message", exact: true });

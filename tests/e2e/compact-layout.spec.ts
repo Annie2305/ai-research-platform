@@ -15,7 +15,7 @@ const panes = (page: Page) => page.getByRole("tablist", { name: "Workspace panes
 const paneTab = (page: Page, name: "Files" | "Results" | "Chat") => panes(page).getByRole("tab", { name, exact: true });
 const viewer = (page: Page) => page.getByTestId("panel-viewer");
 const activeFile = (page: Page) => viewer(page).getByRole("tabpanel").and(page.locator(":not([hidden])"));
-const threads = (page: Page) => page.getByRole("region", { name: "Chat threads", exact: true });
+const threads = (page: Page) => page.getByRole("region", { name: "Threads", exact: true });
 const composer = (page: Page) => page.getByTestId("panel-chat").getByRole("textbox", { name: "Message", exact: true });
 
 async function horizontalOverflow(page: Page) {
@@ -33,8 +33,8 @@ for (const size of [COMPACT, { width: 720, height: 450 }]) {
     await seedFile(page, `/${unique("compact")}.txt`, "compact");
     expect(await horizontalOverflow(page)).toEqual({ overflow: 0, offscreen: [] });
     await expect(page.getByRole("button", { name: /^Workbench: / })).toBeVisible();
-    await expect(page.getByRole("separator", { name: /^Resize (File Explorer|AI Chat|Chat threads)$/ })).toHaveCount(0);
-    await expect(page.getByRole("button", { name: "Hide AI Chat" })).toHaveCount(0);
+    await expect(page.getByRole("separator", { name: /^Resize (File Explorer|Chat|Threads)$/ })).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Hide Chat" })).toHaveCount(0);
 
     // Settings and Library move into the overflow menu; closing a dialog returns focus to the menu button.
     await page.getByRole("button", { name: "More actions", exact: true }).click();
@@ -58,7 +58,7 @@ test("pane tabs expose the active pane, support arrow keys and hide inactive pan
   await expect(paneTab(page, "Files")).toHaveAttribute("aria-selected", "true");
   await expect(page.getByRole("tabpanel", { name: "Files", exact: true })).toBeVisible();
   await expect(page.getByRole("region", { name: "Result Viewer", exact: true })).toHaveCount(0);
-  await expect(page.getByRole("region", { name: "AI Chat", exact: true })).toHaveCount(0);
+  await expect(page.getByRole("region", { name: "Chat", exact: true })).toHaveCount(0);
 
   await paneTab(page, "Files").focus();
   await page.keyboard.press("ArrowRight");
@@ -107,7 +107,7 @@ test("opening a file shows Results, and pane switches and breakpoint crossings k
 
   await page.setViewportSize(DESKTOP);
   await expect(panes(page)).toHaveCount(0);
-  await expect(page.getByRole("separator", { name: "Resize AI Chat" })).toBeVisible();
+  await expect(page.getByRole("separator", { name: "Resize Chat" })).toBeVisible();
   await expect(editor).toHaveValue("unsaved compact edit");
   await expect(composer(page)).toHaveValue("unsent compact question");
   await expect(item(page, name)).toHaveAttribute("aria-selected", "true");
@@ -131,7 +131,7 @@ test("desktop panes keep practical minimum widths while resizing", async ({ page
   for (let i = 0; i < 40; i++) await page.keyboard.press("ArrowRight");
   const viewerWidth = (await viewer(page).boundingBox())!.width;
   expect(viewerWidth).toBeGreaterThanOrEqual(319);
-  await page.getByRole("separator", { name: "Resize AI Chat" }).focus();
+  await page.getByRole("separator", { name: "Resize Chat" }).focus();
   for (let i = 0; i < 40; i++) await page.keyboard.press("ArrowLeft");
   expect((await viewer(page).boundingBox())!.width).toBeGreaterThanOrEqual(319);
   const explorerWidth = (await page.getByTestId("panel-explorer").boundingBox())!.width;

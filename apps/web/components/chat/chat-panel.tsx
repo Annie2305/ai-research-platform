@@ -11,7 +11,7 @@ import { cn } from "@/lib/utils";
 import { PromptPicker } from "./prompt-picker";
 
 /**
- * AI Chat (PR-3.1 to PR-3.8), against the mock or the real API (ticket 10): the persisted transcript, a live run streamed over SSE
+ * Chat (PR-3.1 to PR-3.8), against the mock or the real API (ticket 10): the persisted transcript, a live run streamed over SSE
  * (resuming from the last event cursor after a dropped connection), cancel, and the `run_active` and
  * `context_exceeded` errors. Viewers get no composer (PR-1.4).
  *
@@ -25,7 +25,7 @@ interface Props {
   onCreate: () => void;
   /** Something about the session changed (title, active run): the thread list refreshes. */
   onSessionChanged: () => void;
-  /** Bumped when the session changed elsewhere (renamed in Chat threads): the header refreshes. */
+  /** Bumped when the session changed elsewhere (renamed in Threads): the header refreshes. */
   refreshSignal?: number;
 }
 
@@ -188,7 +188,7 @@ export function ChatPanel({ workbenchId, sessionId, canWrite, onCreate, onSessio
     return stopStream;
   }, [workbenchId, sessionId, refresh, follow, isCurrent]);
 
-  // Pick up a new title after a rename in Chat threads.
+  // Pick up a new title after a rename in Threads.
   useEffect(() => {
     if (sessionId && refreshSignal) void api.getSession(sessionId).then((s) => { if (isCurrent()) setSession(s); }, () => undefined);
   }, [refreshSignal, sessionId, isCurrent]);
@@ -253,7 +253,7 @@ export function ChatPanel({ workbenchId, sessionId, canWrite, onCreate, onSessio
         <p className="font-medium text-foreground">No chat open</p>
         {canWrite ? (
           <>
-            <p className="max-w-72 text-pretty">Ask the agent about this workbench&apos;s files. Earlier chats are listed under Chat threads.</p>
+            <p className="max-w-72 text-pretty">Ask the agent about this workbench&apos;s files. Earlier chats are listed under Threads.</p>
             <Button size="sm" onClick={onCreate}>
               <Plus aria-hidden /> New chat
             </Button>
@@ -267,7 +267,7 @@ export function ChatPanel({ workbenchId, sessionId, canWrite, onCreate, onSessio
   if (loadError) {
     return (
       <p role="alert" className="p-4 text-sm text-destructive">
-        Couldn&apos;t open this chat: {loadError}. Choose it again from Chat threads.
+        Couldn&apos;t open this chat: {loadError}. Choose it again from Threads.
       </p>
     );
   }

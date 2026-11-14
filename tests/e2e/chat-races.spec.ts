@@ -5,7 +5,7 @@ clearPreferencesEachTest();
 
 const chat = (page: Page) => page.getByTestId("panel-chat");
 const composer = (page: Page) => chat(page).getByRole("textbox", { name: "Message", exact: true });
-const thread = (page: Page, title: string) => page.getByRole("region", { name: "Chat threads", exact: true })
+const thread = (page: Page, title: string) => page.getByRole("region", { name: "Threads", exact: true })
   .getByRole("button").filter({ has: page.getByText(title, { exact: true }) });
 
 async function twoChats(page: Page) {

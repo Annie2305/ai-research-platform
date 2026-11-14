@@ -1,5 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
-import { clearPreferencesEachTest, openFile, openWorkbench, unique, apiUpload } from "./helpers";
+import { clearPreferencesEachTest, openFile, openWorkbench, unique, apiUpload, contentOrigin as CONTENT_ORIGIN, escapeRegExp } from "./helpers";
 
 /**
  * Ticket 04: isolated previews and PDF (PR-4.1, PR-4.3, ADR-010, ADR-017, AC-05).
@@ -10,7 +10,6 @@ import { clearPreferencesEachTest, openFile, openWorkbench, unique, apiUpload } 
 clearPreferencesEachTest();
 
 const XSS_MARKER = "ARP_XSS_EXECUTED";
-const CONTENT_ORIGIN = "http://localhost:18081";
 const activePanel = (page: Page) => page.getByTestId("panel-viewer").getByRole("tabpanel").and(page.locator(":not([hidden])"));
 
 /** Records every signal a successful attack would leave. */
@@ -52,7 +51,7 @@ for (const fixture of ["/reports/hostile.html", "/figures/hostile.svg"]) {
 
     const frameEl = activePanel(page).getByTestId("isolated-preview");
     await expect(frameEl).toHaveAttribute("sandbox", "");
-    await expect(frameEl).toHaveAttribute("src", new RegExp(`^${CONTENT_ORIGIN}/p/`));
+    await expect(frameEl).toHaveAttribute("src", new RegExp(`^${escapeRegExp(CONTENT_ORIGIN)}/p/`));
     const frame = page.frameLocator('[data-testid="isolated-preview"]');
     await expect(frame.locator(fixture.endsWith(".svg") ? "svg" : "body")).toBeVisible();
 
@@ -86,7 +85,7 @@ test("previews a real PNG as an image from the content origin", async ({ page })
   await openWorkbench(page, "CoWoS-AP6");
   await openFile(page, "/figures/chart.png");
   const img = activePanel(page).getByTestId("image-preview");
-  await expect(img).toHaveAttribute("src", new RegExp(`^${CONTENT_ORIGIN}/p/`));
+  await expect(img).toHaveAttribute("src", new RegExp(`^${escapeRegExp(CONTENT_ORIGIN)}/p/`));
   await expect.poll(() => img.evaluate((el: HTMLImageElement) => el.naturalWidth)).toBe(64);
 });
 

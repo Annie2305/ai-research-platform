@@ -10,7 +10,7 @@ import { createPool } from "../../apps/api/src/db/pool";
 
 clearPreferencesEachTest();
 
-const threads = (page: Page) => page.getByRole("region", { name: "Chat threads" });
+const threads = (page: Page) => page.getByRole("region", { name: "Threads" });
 const chat = (page: Page) => page.getByTestId("panel-chat");
 const conversation = (page: Page) => chat(page).getByRole("log", { name: "Conversation" });
 const composer = (page: Page) => chat(page).getByRole("textbox", { name: "Message", exact: true });

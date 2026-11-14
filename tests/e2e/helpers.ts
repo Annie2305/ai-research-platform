@@ -2,6 +2,9 @@ import { expect, test, type Page } from "@playwright/test";
 
 /** Shared E2E helpers. The mock store is shared across tests, so every write uses a unique name. */
 
+/** Separate content listener; overridable for concurrent test runs on dedicated ports. */
+export const contentOrigin = process.env.E2E_CONTENT_ORIGIN ?? "http://localhost:18081";
+
 export const unique = (prefix: string) => `${prefix}-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
 
 export const tree = (page: Page) => page.getByRole("tree", { name: "Workbench files" });

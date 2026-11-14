@@ -206,17 +206,17 @@ test.describe("moving items (ticket 02, PR-5.3)", () => {
 test.describe("chat threads area", () => {
   test("sits under the file tree in the left column and collapses to its header", async ({ page }) => {
     await openWorkbench(page, "CoWoS-AP6");
-    const threads = page.getByRole("region", { name: "Chat threads" });
+    const threads = page.getByRole("region", { name: "Threads" });
     await expect(threads.getByRole("button", { name: /^Viscosity trend check/ })).toBeVisible();
     const treeBox = (await tree(page).boundingBox())!;
     const threadsBox = (await threads.boundingBox())!;
     expect(threadsBox.y).toBeGreaterThan(treeBox.y);
     expect(Math.abs(threadsBox.x - treeBox.x)).toBeLessThan(20);
 
-    await page.getByRole("button", { name: "Collapse Chat threads" }).click();
+    await page.getByRole("button", { name: "Collapse Threads" }).click();
     await expect(threads.getByRole("button", { name: /^Viscosity trend check/ })).toHaveCount(0);
     await expect.poll(async () => (await threads.boundingBox())!.height).toBeLessThan(40);
-    await page.getByRole("button", { name: "Expand Chat threads" }).click();
+    await page.getByRole("button", { name: "Expand Threads" }).click();
     await expect(threads.getByRole("button", { name: /^Viscosity trend check/ })).toBeVisible();
   });
 });

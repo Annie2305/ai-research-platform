@@ -44,7 +44,7 @@ test("compact workspace geometry", async ({ page }, info) => {
 test("configuration draft dismissal", async ({ page }, info) => {
   await openWorkbench(page, "CoWoS-AP6");
   await page.getByRole("button", { name: "Settings", exact: true }).click();
-  const field = page.getByLabel("Workbench prompt", { exact: true });
+  const field = page.getByLabel("Instructions", { exact: true });
   await expect(field).toBeVisible();
   await field.fill("Unpublished audit instructions");
   await page.keyboard.press("Escape");
@@ -57,7 +57,7 @@ test("configuration draft dismissal", async ({ page }, info) => {
 
 test("chat draft switching", async ({ page }, info) => {
   await openWorkbench(page, "CoWoS-AP6");
-  const threads = page.getByRole("region", { name: "Chat threads", exact: true });
+  const threads = page.getByRole("region", { name: "Threads", exact: true });
   const created = page.waitForResponse(response => response.request().method() === "POST" && response.url().endsWith("/api/v1/sessions"));
   await threads.getByRole("button", { name: "New chat", exact: true }).click();
   const first = await (await created).json();

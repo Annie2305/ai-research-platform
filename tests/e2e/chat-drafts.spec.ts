@@ -9,7 +9,7 @@ import { clearPreferencesEachTest, openWorkbench, unique, workbenchIdOf } from "
 
 clearPreferencesEachTest();
 
-const threads = (page: Page) => page.getByRole("region", { name: "Chat threads", exact: true });
+const threads = (page: Page) => page.getByRole("region", { name: "Threads", exact: true });
 const chat = (page: Page) => page.getByTestId("panel-chat");
 const composer = (page: Page) => chat(page).getByRole("textbox", { name: "Message", exact: true });
 const thread = (page: Page, title: string) => threads(page).getByRole("button").filter({ has: page.getByText(title, { exact: true }) });

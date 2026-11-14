@@ -13,7 +13,7 @@ import { useCompactLayout } from "@/lib/compact-layout";
 import { cn } from "@/lib/utils";
 
 /**
- * Three-column resizable layout (PR-6.1): File Explorer 20% · Result Viewer 45% · AI Chat 35%.
+ * Three-column resizable layout (PR-6.1): File Explorer 20% · Result Viewer 45% · Chat 35%.
  * All panels resize; Explorer and Chat collapse; the Result Viewer has a fullscreen mode.
  * The left column stacks the file tree over the chat thread list (resizable; the thread list collapses to its header).
  * Layout is remembered per user in this browser (PR-6.2).
@@ -200,12 +200,12 @@ export function AppShell({ userId, topBar, actions = [], explorer, threads, view
   );
 
   const threadsSection = (
-    <section aria-label="Chat threads" data-testid="panel-threads" className="flex h-full flex-col">
-      <PanelHeader title="Chat threads">
+    <section aria-label="Threads" data-testid="panel-threads" className="flex h-full flex-col">
+      <PanelHeader title="Threads">
         <Button
           variant="ghost"
           size="icon-sm"
-          aria-label={threadsCollapsed ? "Expand Chat threads" : "Collapse Chat threads"}
+          aria-label={threadsCollapsed ? "Expand Threads" : "Collapse Threads"}
           aria-expanded={!threadsCollapsed}
           onClick={() => (compact ? setThreadsCollapsed((c) => !c) : toggle(threadsRef))}
         >
@@ -265,7 +265,7 @@ export function AppShell({ userId, topBar, actions = [], explorer, threads, view
             <Button
               variant="ghost"
               size="icon"
-              aria-label={chatCollapsed ? "Show AI Chat" : "Hide AI Chat"}
+              aria-label={chatCollapsed ? "Show Chat" : "Hide Chat"}
               aria-pressed={!chatCollapsed}
               onClick={() => toggle(chatRef)}
             >
@@ -315,7 +315,7 @@ export function AppShell({ userId, topBar, actions = [], explorer, threads, view
               <div className="flex h-full flex-col">
                 <div className={cn("shrink-0 border-b", threadsCollapsed ? "" : "h-[35%]")}>{threadsSection}</div>
                 <div className="min-h-0 flex-1">
-                  <PanelFrame title="AI Chat" testId="panel-chat"><Slot node={slots?.chat} /></PanelFrame>
+                  <PanelFrame title="Chat" testId="panel-chat"><Slot node={slots?.chat} /></PanelFrame>
                 </div>
               </div>
             </div>
@@ -350,7 +350,7 @@ export function AppShell({ userId, topBar, actions = [], explorer, threads, view
                     <Slot node={slots?.explorer} />
                   </PanelFrame>
                 </Panel>
-                <Separator className="h-px bg-border transition-colors hover:bg-ring data-[separator=active]:bg-ring" aria-label="Resize Chat threads" />
+                <Separator className="h-px bg-border transition-colors hover:bg-ring data-[separator=active]:bg-ring" aria-label="Resize Threads" />
                 <Panel
                   id="threads"
                   panelRef={threadsRef}
@@ -369,7 +369,7 @@ export function AppShell({ userId, topBar, actions = [], explorer, threads, view
           <Panel id="viewer" defaultSize="45%" minSize={320}>
             <Slot node={slots?.viewer} />
           </Panel>
-          <Separator className="w-px bg-border transition-colors hover:bg-ring data-[separator=active]:bg-ring" aria-label="Resize AI Chat" />
+          <Separator className="w-px bg-border transition-colors hover:bg-ring data-[separator=active]:bg-ring" aria-label="Resize Chat" />
           <Panel
             id="chat"
             panelRef={chatRef}
@@ -379,7 +379,7 @@ export function AppShell({ userId, topBar, actions = [], explorer, threads, view
             collapsedSize="0%"
             onResize={(size) => setChatCollapsed(size.asPercentage === 0)}
           >
-            <PanelFrame title="AI Chat" testId="panel-chat" onCollapse={() => chatRef.current?.collapse()} collapseIcon="right">
+            <PanelFrame title="Chat" testId="panel-chat" onCollapse={() => chatRef.current?.collapse()} collapseIcon="right">
               <Slot node={slots?.chat} />
             </PanelFrame>
           </Panel>

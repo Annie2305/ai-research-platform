@@ -150,7 +150,7 @@ export default function WorkbenchPage() {
             </DialogContent>
           </Dialog>
           <span className="shrink-0 text-xs text-muted-foreground" data-testid="current-role">{current.my_role}</span>
-          <SettingsDialog key={current.id} workbenchId={current.id} owner={current.my_role === "owner"} open={configurationView === "settings"} onOpenChange={open => setConfigurationView(open ? "settings" : null)} onOpenLibrary={() => setConfigurationView("library")} onCloseAutoFocus={restoreConfigurationFocus} />
+          <SettingsDialog key={current.id} workbenchId={current.id} owner={current.my_role === "owner"} open={configurationView === "settings"} onOpenChange={open => setConfigurationView(open ? "settings" : null)} onCloseAutoFocus={restoreConfigurationFocus} />
           <LibraryDialog key={`library:${current.id}`} workbenchId={current.id} role={current.my_role} onSaved={bumpSessions} open={configurationView === "library"} onOpenChange={open => setConfigurationView(open ? "library" : null)} onCloseAutoFocus={restoreConfigurationFocus} />
         </>
       }

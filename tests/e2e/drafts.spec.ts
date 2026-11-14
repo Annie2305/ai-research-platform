@@ -28,7 +28,7 @@ async function switchWorkbench(page: Page, name: string) {
 async function openSettings(page: Page) {
   await page.getByRole("button", { name: "Settings", exact: true }).click();
   const dialog = page.getByRole("dialog", { name: "Settings", exact: true });
-  await expect(dialog.getByLabel("Workbench prompt", { exact: true })).toBeVisible();
+  await expect(dialog.getByLabel("Instructions", { exact: true })).toBeVisible();
   return dialog;
 }
 
@@ -55,77 +55,78 @@ async function openLibrary(page: Page) {
 test("a Settings draft survives every dismissal path and is discarded only on request", async ({ page }) => {
   await openWorkbench(page, "CoWoS-AP6");
   let dialog = await openSettings(page);
-  const saved = await dialog.getByLabel("Workbench prompt", { exact: true }).inputValue();
+  const saved = await dialog.getByLabel("Instructions", { exact: true }).inputValue();
   const text = unique("Unsaved instruction");
-  await dialog.getByLabel("Workbench prompt", { exact: true }).fill(text);
-  await expect(dialog.getByText(/· Unsaved draft/)).toBeVisible();
+  await dialog.getByLabel("Instructions", { exact: true }).fill(text);
+  await expect(dialog.getByText("Unsaved changes", { exact: true })).toBeVisible();
   for (const how of dismissals) {
     await dismiss(page, dialog, how);
     dialog = await openSettings(page);
-    await expect(dialog.getByLabel("Workbench prompt", { exact: true }), how).toHaveValue(text);
+    await expect(dialog.getByLabel("Instructions", { exact: true }), how).toHaveValue(text);
   }
-  await dialog.getByRole("button", { name: "Discard draft and reload", exact: true }).click();
-  await expect(dialog.getByLabel("Workbench prompt", { exact: true })).toHaveValue(saved);
-  await expect(dialog.getByText(/· Unsaved draft/)).toHaveCount(0);
-  await expect(dialog.getByRole("button", { name: "Discard draft and reload", exact: true })).toHaveCount(0);
+  await dialog.getByRole("button", { name: "Discard changes", exact: true }).click();
+  await expect(dialog.getByLabel("Instructions", { exact: true })).toHaveValue(saved);
+  await expect(dialog.getByText("Unsaved changes", { exact: true })).toHaveCount(0);
+  await expect(dialog.getByRole("button", { name: "Discard changes", exact: true })).toHaveCount(0);
   await dismiss(page, dialog, "Escape");
   dialog = await openSettings(page);
-  await expect(dialog.getByLabel("Workbench prompt", { exact: true })).toHaveValue(saved);
+  await expect(dialog.getByLabel("Instructions", { exact: true })).toHaveValue(saved);
 });
 
 test("a saved Settings draft becomes the saved configuration; a failed save keeps edits and feedback", async ({ page }) => {
   await openWorkbench(page, "CoWoS-AP6");
   let dialog = await openSettings(page);
-  await dialog.getByLabel("Maximum output tokens", { exact: true }).fill("999999999");
-  await dialog.getByRole("button", { name: "Save new version" }).click();
-  const alert = () => dialog.getByLabel("Maximum output tokens", { exact: true }).locator("..").getByRole("alert");
+  await dialog.getByText("Advanced response settings", { exact: true }).click();
+  await dialog.getByLabel("Response limit (tokens)", { exact: true }).fill("999999999");
+  await dialog.getByRole("button", { name: "Save changes" }).click();
+  const alert = () => dialog.getByLabel("Response limit (tokens)", { exact: true }).locator("..").getByRole("alert");
   await expect(alert()).toContainText("max_output_tokens");
   await dismiss(page, dialog, "Escape");
   dialog = await openSettings(page);
-  await expect(dialog.getByLabel("Maximum output tokens", { exact: true })).toHaveValue("999999999");
+  await expect(dialog.getByLabel("Response limit (tokens)", { exact: true })).toHaveValue("999999999");
   await expect(alert()).toContainText("max_output_tokens");
 
   const text = unique("Saved instruction");
-  await dialog.getByLabel("Maximum output tokens", { exact: true }).fill("");
-  await dialog.getByLabel("Workbench prompt", { exact: true }).fill(text);
-  await dialog.getByRole("button", { name: "Save new version" }).click();
-  await expect(dialog.getByText("Configuration saved.", { exact: true })).toBeVisible();
-  await expect(dialog.getByText(/· Unsaved draft/)).toHaveCount(0);
+  await dialog.getByLabel("Response limit (tokens)", { exact: true }).fill("");
+  await dialog.getByLabel("Instructions", { exact: true }).fill(text);
+  await dialog.getByRole("button", { name: "Save changes" }).click();
+  await expect(dialog.getByText("Settings saved.", { exact: true })).toBeVisible();
+  await expect(dialog.getByText("Unsaved changes", { exact: true })).toHaveCount(0);
   await dismiss(page, dialog, "Close button");
   dialog = await openSettings(page);
-  await expect(dialog.getByLabel("Workbench prompt", { exact: true })).toHaveValue(text);
-  await expect(dialog.getByText(/· Unsaved draft/)).toHaveCount(0);
-  await expect(dialog.getByRole("button", { name: "Manage in Library", exact: true })).toBeEnabled();
+  await expect(dialog.getByLabel("Instructions", { exact: true })).toHaveValue(text);
+  await expect(dialog.getByText("Unsaved changes", { exact: true })).toHaveCount(0);
+  await expect(dialog.getByRole("button", { name: "Save changes", exact: true })).toBeDisabled();
 });
 
 test("a Settings draft stays in its workbench and is not written to browser storage", async ({ page }) => {
   await openWorkbench(page, "CoWoS-AP6");
   let dialog = await openSettings(page);
   const text = unique("Workbench-only instruction");
-  await dialog.getByLabel("Workbench prompt", { exact: true }).fill(text);
+  await dialog.getByLabel("Instructions", { exact: true }).fill(text);
   await dismiss(page, dialog, "Escape");
   const stored = await page.evaluate(() => JSON.stringify({ ...localStorage }) + JSON.stringify({ ...sessionStorage }));
   expect(stored).not.toContain(text);
 
   await switchWorkbench(page, "Shared Methods");
   dialog = await openSettings(page);
-  await expect(dialog.getByLabel("Workbench prompt", { exact: true })).not.toHaveValue(text);
-  await expect(dialog.getByText(/· Unsaved draft/)).toHaveCount(0);
+  await expect(dialog.getByLabel("Instructions", { exact: true })).not.toHaveValue(text);
+  await expect(dialog.getByText("Unsaved changes", { exact: true })).toHaveCount(0);
   await dismiss(page, dialog, "Escape");
 
   await switchWorkbench(page, "CoWoS-AP6");
   dialog = await openSettings(page);
-  await expect(dialog.getByLabel("Workbench prompt", { exact: true })).toHaveValue(text);
+  await expect(dialog.getByLabel("Instructions", { exact: true })).toHaveValue(text);
   await page.reload();
   dialog = await openSettings(page);
-  await expect(dialog.getByLabel("Workbench prompt", { exact: true })).not.toHaveValue(text);
+  await expect(dialog.getByLabel("Instructions", { exact: true })).not.toHaveValue(text);
 });
 
 test("a Settings conflict keeps the draft and its version until the owner reloads", async ({ page }) => {
   await openWorkbench(page, "CoWoS-AP6");
   let dialog = await openSettings(page);
   const mine = unique("My instruction");
-  await dialog.getByLabel("Workbench prompt", { exact: true }).fill(mine);
+  await dialog.getByLabel("Instructions", { exact: true }).fill(mine);
   await dismiss(page, dialog, "outside click");
   // Someone else saves while the draft is closed: reopening must not rebase it onto their version.
   const id = workbenchIdOf(page);
@@ -134,15 +135,15 @@ test("a Settings conflict keeps the draft and its version until the owner reload
   const put = await page.request.put(`/api/v1/workbenches/${id}/agent-config`, { headers: { "if-match": `"${current.version}"` }, data: { model: current.snapshot.model, parameters: { workbench_prompt: theirs }, tools: [], skills: [] } });
   expect(put.status()).toBe(201);
   dialog = await openSettings(page);
-  await expect(dialog.getByLabel("Workbench prompt", { exact: true })).toHaveValue(mine);
-  await dialog.getByRole("button", { name: "Save new version" }).click();
+  await expect(dialog.getByLabel("Instructions", { exact: true })).toHaveValue(mine);
+  await dialog.getByRole("button", { name: "Save changes" }).click();
   await expect(dialog.getByRole("alert").first()).toBeVisible();
   await dismiss(page, dialog, "Escape");
   dialog = await openSettings(page);
-  await expect(dialog.getByLabel("Workbench prompt", { exact: true })).toHaveValue(mine);
-  await expect(dialog.getByRole("button", { name: "Save new version" })).toBeDisabled();
+  await expect(dialog.getByLabel("Instructions", { exact: true })).toHaveValue(mine);
+  await expect(dialog.getByRole("button", { name: "Save changes" })).toBeDisabled();
   await dialog.getByRole("button", { name: "Reload settings", exact: true }).click();
-  await expect(dialog.getByLabel("Workbench prompt", { exact: true })).toHaveValue(theirs);
+  await expect(dialog.getByLabel("Instructions", { exact: true })).toHaveValue(theirs);
 });
 
 test("a Library snapshot draft and pending bundle review survive every dismissal path", async ({ page }) => {

@@ -40,16 +40,16 @@ test.describe("three-column layout", () => {
     expect(await widthShare(page, chat(page))).toBeCloseTo(35, 0);
   });
 
-  test("collapses and restores the File Explorer and AI Chat", async ({ page }) => {
+  test("collapses and restores the File Explorer and Chat", async ({ page }) => {
     await openFirstWorkbench(page);
     await page.getByRole("button", { name: "Collapse File Explorer" }).click();
     await expect.poll(() => widthShare(page, explorer(page))).toBeLessThan(1);
     await page.getByRole("button", { name: "Show File Explorer" }).click();
     await expect.poll(() => widthShare(page, explorer(page))).toBeGreaterThan(10);
 
-    await page.getByRole("button", { name: "Hide AI Chat" }).click();
+    await page.getByRole("button", { name: "Hide Chat" }).click();
     await expect.poll(() => widthShare(page, chat(page))).toBeLessThan(1);
-    await page.getByRole("button", { name: "Show AI Chat" }).click();
+    await page.getByRole("button", { name: "Show Chat" }).click();
     await expect.poll(() => widthShare(page, chat(page))).toBeGreaterThan(15);
   });
 
@@ -63,12 +63,12 @@ test.describe("three-column layout", () => {
 
   test("remembers the layout in this browser after a reload (PR-6.2)", async ({ page }) => {
     await openFirstWorkbench(page);
-    await page.getByRole("button", { name: "Hide AI Chat" }).click();
+    await page.getByRole("button", { name: "Hide Chat" }).click();
     await expect.poll(() => widthShare(page, chat(page))).toBeLessThan(1);
     await page.reload();
     await expect(page.getByRole("button", { name: /^Workbench: / })).toBeVisible();
     await expect.poll(() => widthShare(page, chat(page))).toBeLessThan(1);
-    await expect(page.getByRole("button", { name: "Show AI Chat" })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Show Chat" })).toBeVisible();
   });
 
   test("shows the Result Viewer fullscreen and exits with Escape", async ({ page }) => {
@@ -85,9 +85,9 @@ test.describe("three-column layout", () => {
       await expect(page.getByRole("button", { name: "Exit fullscreen" })).toBeFocused();
     }
     await expect(page.getByRole("button", { name: /^Workbench: / })).toHaveCount(0);
-    await expect(page.getByRole("separator", { name: "Resize AI Chat" })).toHaveCount(0);
+    await expect(page.getByRole("separator", { name: "Resize Chat" })).toHaveCount(0);
     // Even programmatic focus cannot reach the inert background.
-    await page.getByRole("separator", { name: "Resize AI Chat", includeHidden: true }).evaluate(el => (el as HTMLElement).focus());
+    await page.getByRole("separator", { name: "Resize Chat", includeHidden: true }).evaluate(el => (el as HTMLElement).focus());
     await expect(page.getByRole("button", { name: "Exit fullscreen" })).toBeFocused();
     await page.keyboard.press("Escape");
     await expect.poll(() => widthShare(page, viewer(page))).toBeCloseTo(45, 0);
