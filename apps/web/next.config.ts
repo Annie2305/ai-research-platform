@@ -12,8 +12,23 @@ const MOCK_API_URL = process.env.MOCK_API_URL ?? "http://localhost:8080";
 const PLATFORM_API_URL = process.env.PLATFORM_API_URL;
 const CONTENT_ORIGIN = process.env.NEXT_PUBLIC_CONTENT_ORIGIN ?? "http://localhost:8081";
 
-/** Routes served by the real API (path-to-regexp; `:id` matches one segment only). */
-const REAL_API_ROUTES = ["/api/v1/me", "/api/v1/workbenches", "/api/v1/workbenches/:workbenchId"];
+/**
+ * Routes served by the real API (path-to-regexp; `:id` matches one segment only).
+ * Ticket 10 adds chat: sessions, transcripts, messages, runs and run events (SSE). Run cancel stays on the mock
+ * until ticket 11 implements it, so Cancel fails against the real API for now.
+ */
+const REAL_API_ROUTES = [
+  "/api/v1/me",
+  "/api/v1/workbenches",
+  "/api/v1/workbenches/:workbenchId",
+  "/api/v1/workbenches/:workbenchId/sessions",
+  "/api/v1/sessions",
+  "/api/v1/sessions/:sessionId",
+  "/api/v1/sessions/:sessionId/transcript",
+  "/api/v1/sessions/:sessionId/messages",
+  "/api/v1/agent-runs/:runId",
+  "/api/v1/agent-runs/:runId/events",
+];
 
 const nextConfig: NextConfig = {
   transpilePackages: ["@arp/shared-types"],

@@ -12,6 +12,8 @@ const CONTENT_ORIGIN = `http://localhost:${CONTENT_PORT}`;
 
 export default defineConfig({
   testDir: "tests/e2e",
+  // Real-backend-only specs run under playwright.real-backend.config.ts.
+  testIgnore: ["**/*-real.spec.ts"],
   fullyParallel: false, // tests share one in-memory mock store
   workers: 1,
   retries: process.env.CI ? 1 : 0,

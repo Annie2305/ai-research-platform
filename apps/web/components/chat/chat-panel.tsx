@@ -9,7 +9,7 @@ import { ApiRequestError, api } from "@/lib/api";
 import { cn } from "@/lib/utils";
 
 /**
- * AI Chat (PR-3.1 to PR-3.8) against the Phase 1 mock: the persisted transcript, a live run streamed over SSE
+ * AI Chat (PR-3.1 to PR-3.8), against the mock or the real API (ticket 10): the persisted transcript, a live run streamed over SSE
  * (resuming from the last event cursor after a dropped connection), cancel, and the `run_active` and
  * `context_exceeded` errors. Viewers get no composer (PR-1.4).
  */
@@ -66,7 +66,7 @@ export function ChatPanel({ sessionId, canWrite, onCreate, onSessionChanged, ref
       setLive((l) => (l ? { ...l, state: "resyncing" } : l));
       for (;;) {
         const run = await api.getRun(runId).catch(() => null);
-        if (!run || run.status !== "running") break;
+        if (!run || (run.status !== "running" && run.status !== "queued")) break;
         await new Promise((ok) => setTimeout(ok, 400));
       }
       setLive(null);
@@ -83,6 +83,8 @@ export function ChatPanel({ sessionId, canWrite, onCreate, onSessionChanged, ref
       setLive({ runId, segments: [], state: "streaming" });
       const es = new EventSource(api.runEventsUrl(runId));
       source.current = es;
+      // Delivery is at least once (ADR-008): drop an event whose ID was already applied.
+      const seen = new Set<string>();
       es.onopen = () => setLive((l) => (l && l.state === "reconnecting" ? { ...l, state: "streaming" } : l));
       es.onerror = () => {
         if (es.readyState === EventSource.CONNECTING) setLive((l) => (l ? { ...l, state: "reconnecting" } : l));
@@ -90,6 +92,11 @@ export function ChatPanel({ sessionId, canWrite, onCreate, onSessionChanged, ref
       };
       es.onmessage = (msg) => {
         const event = JSON.parse(msg.data) as RunEvent;
+        // `cursor_expired` carries no ID of its own (EventSource then repeats the previous one), so it's never a duplicate.
+        if (event.type !== "cursor_expired" && msg.lastEventId) {
+          if (seen.has(msg.lastEventId)) return;
+          seen.add(msg.lastEventId);
+        }
         const data = (event.data ?? {}) as Record<string, unknown>;
         switch (event.type) {
           case "text_delta":

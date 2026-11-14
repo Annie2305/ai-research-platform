@@ -94,8 +94,19 @@ export const api = {
   /** Soft delete: the transcript and runs stay for lineage; refused with `run_active` during a run. */
   deleteSession: (sessionId: string) => request<void>(`/api/v1/sessions/${encodeURIComponent(sessionId)}`, { method: "DELETE" }),
   getSession: (sessionId: string) => request<Session>(`/api/v1/sessions/${encodeURIComponent(sessionId)}`),
-  transcript: (sessionId: string) =>
-    request<{ items?: TranscriptEntry[]; next_cursor?: string | null }>(`/api/v1/sessions/${encodeURIComponent(sessionId)}/transcript`),
+  /** The whole persisted transcript, following `next_cursor` page by page (200 entries per request). */
+  transcript: async (sessionId: string) => {
+    const items: TranscriptEntry[] = [];
+    let cursor: string | null | undefined;
+    do {
+      const page: { items?: TranscriptEntry[]; next_cursor?: string | null } = await request(
+        `/api/v1/sessions/${encodeURIComponent(sessionId)}/transcript?limit=200` + (cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""),
+      );
+      items.push(...(page.items ?? []));
+      cursor = page.next_cursor;
+    } while (cursor);
+    return { items, next_cursor: null };
+  },
   /** Starts an agent run; `run_active` or `context_exceeded` when admission fails. */
   sendMessage: (sessionId: string, text: string) =>
     request<AgentRun>(`/api/v1/sessions/${encodeURIComponent(sessionId)}/messages`, { method: "POST", body: JSON.stringify({ text }) }),
