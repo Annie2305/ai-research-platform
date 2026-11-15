@@ -1,7 +1,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import type pg from "pg";
 import type { ServerResponse } from "node:http";
-import { CONTENT_ORIGIN_PREVIEW_TYPES, contentOriginHeaders } from "@arp/shared-types/file-serving";
+import { CONTENT_ORIGIN_PREVIEW_TYPES, contentOriginHeaders, hasSignatureOf } from "@arp/shared-types/file-serving";
 import { ApiProblem, notFound } from "../errors.ts";
 import type { Files } from "./files.ts";
 
@@ -15,15 +15,8 @@ export const TOKEN_TTL_SECONDS = 5 * 60; // [P] security-boundaries §7
 const hash = (token: string) => createHash("sha256").update(token).digest("hex");
 const TOKEN = /^[A-Za-z0-9_-]{43}$/;
 
-const PNG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
-const JPEG = Buffer.from([0xff, 0xd8, 0xff]);
 /** Images get their Content-Type only after a magic-byte check of the bytes being served (§5.2). */
-function previewable(mediaType: string, bytes: Buffer): boolean {
-  if (!CONTENT_ORIGIN_PREVIEW_TYPES.has(mediaType)) return false;
-  if (mediaType === "image/png") return bytes.subarray(0, 8).equals(PNG);
-  if (mediaType === "image/jpeg") return bytes.subarray(0, 3).equals(JPEG);
-  return true;
-}
+const previewable = (mediaType: string, bytes: Buffer) => CONTENT_ORIGIN_PREVIEW_TYPES.has(mediaType) && hasSignatureOf(mediaType, bytes);
 
 export interface ContentConfig {
   /** Public origin of the content listener, for preview URLs. */

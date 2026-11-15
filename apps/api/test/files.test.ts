@@ -1,6 +1,6 @@
-import { afterAll, beforeAll, expect, it } from "vitest";
+import { afterAll, beforeAll, expect, it, vi } from "vitest";
 import { createHash } from "node:crypto";
-import { Files } from "../src/files/files.ts";
+import { Files, SEARCH_LIMIT } from "../src/files/files.ts";
 import { resolveTool } from "../src/catalog/tool-registry.ts";
 import { call, startServer, unique, type TestServer } from "./helpers.ts";
 
@@ -156,4 +156,26 @@ it("runs the four bounded file tools without exposing storage details", async ()
   const aborted = new AbortController(); aborted.abort();
   const tool = await resolveTool(s.pool, { tool_id: "write_file", version: "1.0.0" }, { userId: w.userId, workbenchId: w.id });
   await expect(tool.execute({ path: "/cancelled.txt", content: "x" }, { toolCallId: "cancel", signal: aborted.signal })).rejects.toBeDefined();
+});
+
+it("bounds file search: the HTTP route returns at most 200 matches and the tool's limit reaches the query (audit #12)", async () => {
+  const w = await workbench();
+  const files = new Files(s.pool);
+  const names = Array.from({ length: SEARCH_LIMIT + 5 }, (_, i) => `/many/hit-${String(i).padStart(3, "0")}.txt`);
+  for (const path of names) await files.write(w.userId, w.id, path, Buffer.from("synthetic"));
+
+  const http = await req("GET", `/api/v1/workbenches/${w.id}/search?q=hit-`, { as: w.as });
+  expect(http.status).toBe(200);
+  expect(http.json.map((f: { path: string }) => f.path)).toEqual(names.slice(0, SEARCH_LIMIT));
+  expect((await files.search(w.userId, w.id, "hit-", 5)).map(f => f.path)).toEqual(names.slice(0, 5));
+  await expect(files.search(w.userId, w.id, "hit-", SEARCH_LIMIT + 1)).rejects.toMatchObject({ code: "validation_failed" });
+
+  const spy = vi.spyOn(Files.prototype, "search");
+  try {
+    const tool = await resolveTool(s.pool, { tool_id: "search_files", version: "1.0.0" }, { userId: w.userId, workbenchId: w.id });
+    const run = async (args: Record<string, unknown>) => JSON.parse((await tool.execute(args, { toolCallId: unique("call"), signal: undefined })).text);
+    expect((await run({ query: "hit-", limit: 3 })).matches.map((m: { path: string }) => m.path)).toEqual(names.slice(0, 3));
+    expect((await run({ query: "hit-" })).matches).toHaveLength(20);
+    expect(spy.mock.calls.map(c => c[3])).toEqual([3, 20]);
+  } finally { spy.mockRestore(); }
 });

@@ -1,7 +1,7 @@
 import { snapshotInputSchema } from "./agent-config/schema.ts";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import type { Queue } from "bullmq";
-import Fastify, { type FastifyError, type FastifyInstance, type FastifyServerOptions } from "fastify";
+import Fastify, { type FastifyError, type FastifyInstance, type FastifyRequest, type FastifyServerOptions } from "fastify";
 import type { Redis } from "ioredis";
 import type pg from "pg";
 import type { User } from "@arp/shared-types";
@@ -56,12 +56,41 @@ export const DEFAULT_CONTENT_CONFIG: ContentConfig = { contentOrigin: "http://lo
 const INBOUND_REQUEST_ID = /^[A-Za-z0-9._:-]{1,128}$/;
 
 /**
+ * Preview and download tokens are credentials in the path; request logs carry only their SHA-256 (security-boundaries §7).
+ * A matched route logs its own pattern with the hashed `token` param, so no URL encoding (`/%70/<token>`) slips through;
+ * an unmatched URL is decoded and then redacted by shape.
+ */
+const TOKEN_PATH = /^(\/+p\/+|\/+api\/+v1\/+downloads\/+)([^/?#]+)/i;
+const hashedToken = (token: string) => `sha256:${createHash("sha256").update(token).digest("hex")}`;
+export function loggedUrl(url: string, route?: { pattern?: string; token?: unknown }): string {
+  if (typeof route?.token === "string" && route.pattern?.includes(":token")) {
+    const query = url.indexOf("?");
+    return route.pattern.replace(":token", hashedToken(route.token)) + (query < 0 ? "" : url.slice(query));
+  }
+  let decoded: string;
+  try { decoded = decodeURI(url); } catch { return "[undecodable url]"; }
+  return decoded.replace(TOKEN_PATH, (_, prefix: string, token: string) => prefix + hashedToken(token));
+}
+
+/** Fastify's default request serializer, with the token path segment hashed. */
+function tokenSafeLogger(logger: AppDeps["logger"]): AppDeps["logger"] {
+  if (!logger) return logger;
+  const options = logger === true ? {} : logger;
+  const req = (r: FastifyRequest) => ({
+    method: r.method,
+    url: loggedUrl(r.url, { pattern: r.routeOptions?.url, token: (r.params as { token?: unknown } | undefined)?.token }),
+    host: r.host, remoteAddress: r.ip, remotePort: r.socket?.remotePort,
+  });
+  return { ...options, serializers: { ...options.serializers, req } };
+}
+
+/**
  * The app API listener (component-architecture §1). Conventions from the contract header:
  * every response carries `X-Request-Id`, errors use the `Error` envelope, and every `/api/v1` route is authenticated.
  */
 export function buildApp({ pool, redis, agentQueue, authenticate, modelPolicy, logger = false, libraryCaps = loadLibraryCaps(), storage, content = DEFAULT_CONTENT_CONFIG, lineageRedactionKey = DEV_LINEAGE_REDACTION_KEY }: AppDeps): FastifyInstance {
   const app = Fastify({
-    logger,
+    logger: tokenSafeLogger(logger),
     requestIdHeader: false,
     genReqId: (req) => {
       const inbound = req.headers["x-request-id"];
@@ -390,14 +419,8 @@ function registerAgentConfigRoutes(v1: FastifyInstance, configs: AgentConfigs) {
  * only `GET /p/{token}`. It has no session or cookie handling at all; the preview token is the only credential.
  */
 export function buildContentApp({ pool, storage, content = DEFAULT_CONTENT_CONFIG, logger = false }: Pick<AppDeps, "pool" | "storage" | "content" | "logger">): FastifyInstance {
-  const app = Fastify({ logger, requestIdHeader: false, genReqId: () => randomUUID() });
+  const app = Fastify({ logger: tokenSafeLogger(logger), requestIdHeader: false, genReqId: () => randomUUID() });
   const tokens = new ContentTokens(pool, new Files(pool, storage), content);
-  app.setErrorHandler((err: FastifyError | ApiProblem, req, reply) => {
-    if (!(err instanceof ApiProblem) || err.status >= 500) req.log.error({ err }, "content origin error");
-    const status = err instanceof ApiProblem && err.status < 500 ? 404 : 500; // never explain why a token failed
-    return reply.status(status).header("cache-control", "no-store").header("x-content-type-options", "nosniff")
-      .send(envelope(status === 404 ? "not_found" : "internal", status === 404 ? "Not found" : "Internal error", req.id));
-  });
   app.setNotFoundHandler((req, reply) => reply.status(404).send(envelope("not_found", "Not found", req.id)));
   app.get("/healthz", async () => ({ status: "ok" }));
   app.get<{ Params: { token: string } }>("/p/:token", async (req, reply) => {

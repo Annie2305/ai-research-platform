@@ -1,7 +1,6 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { LibraryCaps } from "../src/library/caps.ts";
 import { DEVELOPMENT_MODEL_POLICY } from "../src/agent-worker/worker.ts";
 import type { AddressInfo } from "node:net";
 import type { FastifyInstance } from "fastify";
@@ -10,11 +9,10 @@ import { inject } from "vitest";
 import type { Queue } from "bullmq";
 import type { Redis } from "ioredis";
 import { createAgentRunQueue, createRedis, type AgentRunJob } from "../src/agent/redis.ts";
-import { buildApp } from "../src/app.ts";
+import { buildApp, type AppDeps } from "../src/app.ts";
 import { createPool } from "../src/db/pool.ts";
 import { createDevAuthenticator } from "../src/identity/dev-auth.ts";
 import { DEFAULT_STORAGE_POLICY } from "../src/storage/config.ts";
-import type { Storage } from "../src/storage/storage.ts";
 import { configureStorage } from "../src/storage/default.ts";
 import { FilesystemObjectStore, S3ObjectStore, type ObjectStore } from "../src/storage/object-store.ts";
 
@@ -63,7 +61,7 @@ export interface TestServer {
 }
 
 /** The real app on a real port against the run's PostgreSQL database and Redis. No default dev user. */
-export async function startServer(options: { libraryCaps?: LibraryCaps; storage?: Storage } = {}): Promise<TestServer> {
+export async function startServer(options: Pick<AppDeps, "libraryCaps" | "storage" | "logger"> = {}): Promise<TestServer> {
   const pool = createPool(inject("databaseUrl"));
   const redis = createRedis(inject("redisUrl"), "test-api");
   const queueConnection = createRedis(inject("redisUrl"), "test-api-queue");

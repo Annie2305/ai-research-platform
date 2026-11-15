@@ -1,7 +1,7 @@
-import { ConfigError, DEV_AUTH_ENVIRONMENTS } from "../config.ts";
+import { ConfigError } from "../config.ts";
 import { createPool } from "../db/pool.ts";
-import { storageSetupFromEnv } from "../storage/default.ts";
-import { FAULT_POINTS, InjectedFault, Storage, type FaultHook, type FaultPoint } from "../storage/storage.ts";
+import { faultFromEnv, storageSetupFromEnv } from "../storage/default.ts";
+import { Storage } from "../storage/storage.ts";
 import { runStorageCycle, type Log } from "./cycle.ts";
 import { purgeExpiredTokens } from "../files/content.ts";
 
@@ -11,28 +11,13 @@ import { purgeExpiredTokens } from "../files/content.ts";
  */
 const log: Log = (level, msg, fields = {}) => console.log(JSON.stringify({ level, msg, ...fields }));
 
-/** `STORAGE_TEST_FAULT=<point>:<hang|crash>` (R-24 storage fault point). Refused outside local and ci. */
-function faultFromEnv(env: NodeJS.ProcessEnv): FaultHook | undefined {
-  const raw = env.STORAGE_TEST_FAULT?.trim();
-  if (!raw) return undefined;
-  if (!(DEV_AUTH_ENVIRONMENTS as readonly string[]).includes(env.DEPLOYMENT_ENV?.trim() ?? "")) throw new ConfigError("STORAGE_TEST_FAULT is a test hook and is allowed only when DEPLOYMENT_ENV is local or ci.");
-  const [point, mode] = raw.split(":");
-  if (!(FAULT_POINTS as readonly string[]).includes(point!) || !["hang", "crash"].includes(mode!)) throw new ConfigError(`STORAGE_TEST_FAULT must be <fault point>:<hang|crash> (got ${JSON.stringify(raw)}).`);
-  return async (p) => {
-    if (p !== point) return;
-    log("warn", "storage test fault reached", { point: p, mode });
-    if (mode === "crash") throw new InjectedFault(p as FaultPoint);
-    await new Promise(() => {}); // hang until killed
-  };
-}
-
 let config;
 try {
   const databaseUrl = process.env.DATABASE_URL?.trim();
   if (!databaseUrl) throw new ConfigError("DATABASE_URL is required.");
   const intervalMs = Number(process.env.STORAGE_PACK_INTERVAL_MS ?? 10_000);
   if (!Number.isSafeInteger(intervalMs) || intervalMs < 100) throw new ConfigError("STORAGE_PACK_INTERVAL_MS must be an integer ≥ 100.");
-  config = { databaseUrl, intervalMs, storage: storageSetupFromEnv(), faults: faultFromEnv(process.env) };
+  config = { databaseUrl, intervalMs, storage: storageSetupFromEnv(), faults: faultFromEnv(process.env, (msg, fields) => log("warn", msg, fields)) };
 } catch (e) {
   if (e instanceof ConfigError) {
     console.error(`job-worker: ${e.message}`);

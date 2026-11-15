@@ -51,6 +51,8 @@ const REAL_API_ROUTES = [
   "/api/v1/agent-runs/:runId",
   "/api/v1/agent-runs/:runId/events",
   "/api/v1/agent-runs/:runId/cancel",
+  "/api/v1/lineage/files/:versionId",
+  "/api/v1/lineage/agent-runs/:runId",
 ];
 
 const nextConfig: NextConfig = {

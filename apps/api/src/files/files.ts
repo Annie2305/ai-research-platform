@@ -15,6 +15,8 @@ interface FolderRow { id: string; workbench_id: string; parent_id: string | null
 interface VersionRow { id: string; file_id: string; workbench_id: string; version: number; size: number; media_type: string; sha256: string; created_at: Date; created_by_user: string; created_by_kind: "user" | "agent_run" | "restore" | "copy"; created_by_ref: string | null; storage_state: StorageState }
 interface Provenance { kind: VersionRow["created_by_kind"]; ref: string | null }
 export const MAX_FILE_BYTES = 50 * 1024 * 1024;
+/** Most rows one file search returns (contract `searchFiles`; audit #12). */
+export const SEARCH_LIMIT = 200;
 const conflict = () => new ApiProblem(409, "conflict", "An item with that name already exists");
 const versionConflict = () => new ApiProblem(409, "version_conflict", "This file changed. Reload the latest version before saving.");
 
@@ -170,10 +172,12 @@ export class Files {
     // Resource grants are introduced in ticket 25. No cross-workbench access is implied by membership.
     return { folders: [], files: [], next_cursor: null };
   }
-  async search(user: string, wb: string, query: string): Promise<File[]> {
+  /** Name and path matches, ordered by path; at most `limit` (≤ SEARCH_LIMIT) rows leave the database. */
+  async search(user: string, wb: string, query: string, limit = SEARCH_LIMIT): Promise<File[]> {
     await authorize(this.pool, user, wb, "workbench.read");
     if (!query.length || query.length > 200) throw validationFailed("Query must be 1–200 characters");
-    const rows = await this.pool.query<FileRow>(`${FILE_SELECT} WHERE f.workbench_id=$1 AND f.deleted_at IS NULL AND strpos(lower(rtrim(p.path,'/') || '/' || f.name),lower($2)) > 0 ORDER BY path,f.id`, [wb, query]);
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > SEARCH_LIMIT) throw validationFailed(`Search limit must be 1–${SEARCH_LIMIT}`);
+    const rows = await this.pool.query<FileRow>(`${FILE_SELECT} WHERE f.workbench_id=$1 AND f.deleted_at IS NULL AND strpos(lower(rtrim(p.path,'/') || '/' || f.name),lower($2)) > 0 ORDER BY path,f.id LIMIT $3`, [wb, query, limit]);
     return rows.rows.map(toFile);
   }
   async versions(user: string, id: string, historical = false): Promise<FileVersion[]> {

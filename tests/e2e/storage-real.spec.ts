@@ -135,3 +135,19 @@ test("files stay readable, previewable and downloadable after the job-worker pac
     await pool.end();
   }
 });
+
+test("the web proxy routes file-version and agent-run lineage to the real API (audit #9)", async ({ page }) => {
+  await openWorkbench(page, "CoWoS-AP6");
+  const v = await apiUpload(page, `/${unique("lineage")}.txt`, "synthetic lineage check");
+  const file = await page.request.get(`/api/v1/lineage/files/${v.id}?depth=1`);
+  expect(file.status()).toBe(200);
+  expect(await file.json()).toMatchObject({ root: expect.any(String), nodes: expect.any(Array), edges: expect.any(Array) });
+
+  const session = await page.request.post("/api/v1/sessions", { data: { workbench_id: workbenchIdOf(page) } });
+  expect(session.status()).toBe(201);
+  const run = await page.request.post(`/api/v1/sessions/${(await session.json()).id}/messages`, { data: { text: "Synthetic lineage probe" } });
+  expect(run.status()).toBe(202);
+  const graph = await page.request.get(`/api/v1/lineage/agent-runs/${(await run.json()).id}?depth=1`);
+  expect(graph.status()).toBe(200);
+  expect(await graph.json()).toMatchObject({ root: expect.any(String), nodes: expect.any(Array), edges: expect.any(Array) });
+});

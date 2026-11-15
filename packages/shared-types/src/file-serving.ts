@@ -30,17 +30,24 @@ const EXTENSION_MEDIA_TYPES: Record<string, string> = {
   pdf: "application/pdf",
 };
 
+/** Magic bytes of the media types that must prove themselves before they are served as such (security-boundaries §5.2, §5.4). */
+const SIGNATURES: Record<string, Buffer> = {
+  "image/png": Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+  "image/jpeg": Buffer.from([0xff, 0xd8, 0xff]),
+  "application/pdf": Buffer.from("%PDF-", "latin1"),
+};
+
+/** False only when `mediaType` has a known signature (PNG, JPEG, PDF) and `bytes` don't start with it. */
+export function hasSignatureOf(mediaType: string, bytes: Buffer): boolean {
+  const signature = SIGNATURES[mediaType];
+  return !signature || bytes.subarray(0, signature.length).equals(signature);
+}
+
 /** Server-assigned media type: extension plus magic-byte check, never the client's claim (security-boundaries §5.4). */
 export function sniffMediaType(name: string, bytes: Buffer): string {
   const ext = name.toLowerCase().split(".").pop() ?? "";
   const claimed = EXTENSION_MEDIA_TYPES[ext] ?? "application/octet-stream";
-  const isPng = bytes.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
-  const isJpeg = bytes.subarray(0, 3).equals(Buffer.from([0xff, 0xd8, 0xff]));
-  const isPdf = bytes.subarray(0, 5).toString("latin1") === "%PDF-";
-  if (claimed === "image/png" && !isPng) return "application/octet-stream";
-  if (claimed === "image/jpeg" && !isJpeg) return "application/octet-stream";
-  if (claimed === "application/pdf" && !isPdf) return "application/octet-stream";
-  return claimed;
+  return hasSignatureOf(claimed, bytes) ? claimed : "application/octet-stream";
 }
 
 /**

@@ -156,8 +156,10 @@ as standalone objects before their metadata commits. Every read verifies SHA-256
 | `STORAGE_PACK_INTERVAL_MS` | 10000 | job-worker pass interval |
 
 Set the **same storage values for the API, agent-worker and job-worker**. Every job-worker pass logs a JSON
-`storage metrics` line (backlog versions/bytes, oldest staged age, staging utilisation, orphans); alerts
-(`staging_capacity_high` at 80 %, `retention_sla_breached`, `orphaned_objects`) are logged at `warn`. Development
+`storage metrics` line (backlog versions/bytes, oldest staged age, staging utilisation, orphans, damaged staged
+versions); alerts (`staging_capacity_high` at 80 %, `retention_sla_breached`, `orphaned_objects`,
+`staged_bytes_damaged`) are logged at `warn`. Only workbenches whose staged backlog can fill a pack are tried, and
+each pass re-verifies 32 staged versions (rolling), so damaged staged bytes are found even when no pack is due. Development
 defaults are documented here because the spec leaves them open; production values need storage-policy approval.
 
 **Tests.** `TEST_S3_ENDPOINT=http://127.0.0.1:58333 AWS_ACCESS_KEY_ID=… AWS_SECRET_ACCESS_KEY=… npm test -w @arp/api`

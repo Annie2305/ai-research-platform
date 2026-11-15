@@ -2789,7 +2789,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Name and path matches */
+            /** @description Name and path matches, ordered by path; at most 200. */
             200: {
                 headers: {
                     [name: string]: unknown;

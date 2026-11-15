@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: AI Research Platform API
-  version: 0.4.9
+  version: 0.4.10
   summary: Public REST and SSE API of the AI Research Platform (v1 routes).
   description: |
     Phase 0 contract for spec v0.4. The frontend (Phase 1 mocks included) and all integration tests use only this API.
@@ -455,7 +455,7 @@ paths:
         - { name: q, in: query, required: true, schema: { type: string, minLength: 1, maxLength: 200 } }
         - { name: include_shared, in: query, schema: { type: boolean, default: false } }
       responses:
-        "200": { description: Name and path matches, content: { application/json: { schema: { type: array, items: { $ref: "#/components/schemas/File" } } } } }
+        "200": { description: "Name and path matches, ordered by path; at most 200.", content: { application/json: { schema: { type: array, maxItems: 200, items: { $ref: "#/components/schemas/File" } } } } }
 
   /api/v1/folders:
     post:

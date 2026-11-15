@@ -57,7 +57,9 @@ export interface StorageMetrics {
   workbenches_over_retention_sla: number;
   uploading_objects: number;
   orphaned_objects: number;
-  alerts: ("staging_capacity_high" | "retention_sla_breached" | "orphaned_objects")[];
+  /** Still-staged versions whose staged bytes this process found damaged while packing; they are never packed. */
+  damaged_staged_versions: number;
+  alerts: ("staging_capacity_high" | "retention_sla_breached" | "orphaned_objects" | "staged_bytes_damaged")[];
 }
 
 export interface StorageOptions {
@@ -67,6 +69,8 @@ export interface StorageOptions {
 }
 
 const PACK_LOCK_CLASS = 16016;
+/** Staged versions `scrubStaged` re-verifies per pass (each < the standalone threshold, so ≤ ~9 MiB hashed). */
+const SCRUB_PAGE = 32;
 const STAGING_CAPACITY_LOCK = [16017, 0] as const;
 const CANDIDATE_PAGE = 5000;
 const MAX_PACK_ENTRIES = 100_000;
@@ -82,6 +86,18 @@ export class Storage {
     readonly policy: StoragePolicy,
     private readonly options: StorageOptions = {},
   ) {}
+
+  /**
+   * Staged versions whose bytes failed verification (in `pack` or `scrubStaged`). In memory, so a restarted process
+   * finds them again through the rolling scrub. Each is logged once per process; `metrics` counts it and raises
+   * `staged_bytes_damaged` while it stays staged.
+   */
+  private readonly damagedStaged = new Set<string>();
+  private scrubAfter: string | undefined;
+  private noteDamaged(versionId: string) {
+    if (!this.damagedStaged.has(versionId)) this.log("storage: staged bytes failed verification; they will not be packed", { file_version_id: versionId });
+    this.damagedStaged.add(versionId);
+  }
 
   private now() { return this.options.now?.() ?? new Date(); }
   private log(msg: string, fields: Record<string, unknown> = {}) { this.options.log?.(msg, fields); }
@@ -182,10 +198,26 @@ export class Storage {
 
   // ── Packing ───────────────────────────────────────────────────────────────────────────────────────────────
 
-  /** Workbenches with staged versions, oldest backlog first. */
+  /** Workbenches whose staged backlog can fill a pack (≥ the standalone threshold), oldest backlog first. */
   async workbenchesWithBacklog(): Promise<string[]> {
     return (await this.pool.query<{ workbench_id: string }>(
-      "SELECT workbench_id FROM file_versions WHERE storage_state='staged' GROUP BY workbench_id ORDER BY min(created_at)")).rows.map(r => r.workbench_id);
+      "SELECT workbench_id FROM file_versions WHERE storage_state='staged' GROUP BY workbench_id HAVING sum(size) >= $1 ORDER BY min(created_at)",
+      [standaloneThreshold(this.policy)])).rows.map(r => r.workbench_id);
+  }
+
+  /**
+   * Re-verifies the next page of staged bytes (size and SHA-256, in PostgreSQL), wrapping around at the end, so damage
+   * is found even in a backlog too small to pack and after a restart. Returns how many versions it checked.
+   */
+  async scrubStaged(pageSize = SCRUB_PAGE): Promise<number> {
+    const rows = (await this.pool.query<{ id: string; ok: boolean }>(
+      `SELECT b.file_version_id AS id, (b.size = v.size AND encode(sha256(b.bytes),'hex') = v.sha256) AS ok
+       FROM staged_blobs b JOIN file_versions v ON v.id=b.file_version_id AND v.workbench_id=b.workbench_id
+       WHERE v.storage_state='staged' AND ($1::uuid IS NULL OR b.file_version_id > $1) ORDER BY b.file_version_id LIMIT $2`,
+      [this.scrubAfter ?? null, pageSize])).rows;
+    for (const r of rows) if (!r.ok) this.noteDamaged(r.id);
+    this.scrubAfter = rows.length < pageSize ? undefined : rows[rows.length - 1]!.id;
+    return rows.length;
   }
 
   /** `runPackJobNow(workbenchId)` (R-24): one pack for one workbench, if its backlog reaches the minimum. */
@@ -239,7 +271,7 @@ export class Storage {
       const bytes = blobs.get(c.id);
       if (!bytes || bytes.length !== c.size || sha256(bytes) !== c.sha256) {
         // Never propagate bad bytes into S3; the read path reports this version as corrupt.
-        this.log("storage: staged bytes failed verification; left out of the pack", { file_version_id: c.id });
+        this.noteDamaged(c.id);
         continue;
       }
       entries.push({ id: c.id, offset, length: bytes.length, sha256: c.sha256 });
@@ -366,6 +398,11 @@ export class Storage {
       "SELECT COALESCE(sum(s),0) AS total, COALESCE(max(s),0) AS largest FROM (SELECT sum(size) AS s FROM staged_blobs GROUP BY workbench_id) t")).rows[0]!;
     const objects = (await this.pool.query<{ uploading: string; orphaned: string }>(
       "SELECT count(*) FILTER (WHERE status='uploading') AS uploading, count(*) FILTER (WHERE status='orphaned') AS orphaned FROM storage_objects WHERE status IN ('uploading','orphaned')")).rows[0]!;
+    if (this.damagedStaged.size) {
+      const still = new Set((await this.pool.query<{ id: string }>(
+        "SELECT id FROM file_versions WHERE id = ANY($1::uuid[]) AND storage_state='staged'", [[...this.damagedStaged]])).rows.map(r => r.id));
+      for (const id of this.damagedStaged) if (!still.has(id)) this.damagedStaged.delete(id);
+    }
     const total = Number(staging.total), largest = Number(staging.largest);
     const oldestAge = backlog.oldest ? Math.max(0, Math.floor((now.getTime() - backlog.oldest.getTime()) / 1000)) : 0;
     const m: StorageMetrics = {
@@ -381,11 +418,13 @@ export class Storage {
       workbenches_over_retention_sla: Number(backlog.over_sla),
       uploading_objects: Number(objects.uploading),
       orphaned_objects: Number(objects.orphaned),
+      damaged_staged_versions: this.damagedStaged.size,
       alerts: [],
     };
     if (m.staging_utilisation >= CAPACITY_ALERT_RATIO || largest / p.stagingWorkbenchMaxBytes >= CAPACITY_ALERT_RATIO) m.alerts.push("staging_capacity_high");
     if (m.workbenches_over_retention_sla > 0) m.alerts.push("retention_sla_breached");
     if (m.orphaned_objects > 0) m.alerts.push("orphaned_objects");
+    if (m.damaged_staged_versions > 0) m.alerts.push("staged_bytes_damaged");
     return m;
   }
 }

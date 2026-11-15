@@ -285,6 +285,63 @@ describe("staging capacity and backlog monitoring (AR-8.7–8.9)", () => {
     } finally { await full.close(); }
   });
 
+  it("offers the job-worker only workbenches whose staged backlog can fill a pack (audit #5)", async () => {
+    const small = await workbench(), full = await workbench();
+    const storage = new Storage(s.pool, store, DEFAULT_STORAGE_POLICY);
+    const files = new Files(s.pool, storage);
+    await files.write(small.userId, small.id, "/tiny.csv", csvOf(10 * 1024, "tiny"));
+    const target = standaloneThreshold(DEFAULT_STORAGE_POLICY);
+    for (let i = 0; i * 32 * 1024 < target; i++) await files.write(full.userId, full.id, `/b-${i}.csv`, csvOf(32 * 1024, `b${i}`));
+    const offered = await storage.workbenchesWithBacklog();
+    expect(offered).toContain(full.id);
+    expect(offered).not.toContain(small.id);
+  });
+
+  it("counts a damaged staged blob in the metrics with one alert, and logs it once instead of every pass (audit #15)", async () => {
+    const w = await workbench();
+    const lines: { msg: string; fields?: Record<string, unknown> }[] = [];
+    const storage = new Storage(s.pool, store, DEFAULT_STORAGE_POLICY, { log: (msg, fields) => lines.push({ msg, fields }) });
+    const files = new Files(s.pool, storage);
+    const target = standaloneThreshold(DEFAULT_STORAGE_POLICY);
+    const ids: string[] = [];
+    // Just over the target, so leaving the damaged one out drops the pack below it on every pass.
+    for (let i = 0; (i - 1) * 10 * 1024 < target; i++) ids.push((await files.write(w.userId, w.id, `/d-${i}.csv`, csvOf(10 * 1024, `d${i}`))).id!);
+    const damaged = ids[0]!;
+    const original = (await s.pool.query<{ bytes: Buffer }>("SELECT bytes FROM staged_blobs WHERE file_version_id=$1", [damaged])).rows[0]!.bytes;
+    const broken = Buffer.from(original);
+    broken[0]! ^= 0xff;
+    await s.pool.query("UPDATE staged_blobs SET bytes=$2 WHERE file_version_id=$1", [damaged, broken]); // simulated disk damage
+
+    for (let pass = 0; pass < 3; pass++) expect((await storage.runPackJobNow(w.id)).status).toBe("below_minimum");
+    expect(lines.filter(l => l.msg.includes("failed verification"))).toEqual([
+      { msg: "storage: staged bytes failed verification; they will not be packed", fields: { file_version_id: damaged } },
+    ]);
+    const m = await storage.metrics();
+    expect(m.damaged_staged_versions).toBe(1);
+    expect(m.alerts.filter(a => a === "staged_bytes_damaged")).toHaveLength(1);
+
+    // Once the version is no longer staged, it stops counting.
+    await s.pool.query("UPDATE staged_blobs SET bytes=$2 WHERE file_version_id=$1", [damaged, original]);
+    expect((await storage.runPackJobNow(w.id)).status).toBe("packed");
+    const after = await storage.metrics();
+    expect(after.damaged_staged_versions).toBe(0);
+    expect(after.alerts).not.toContain("staged_bytes_damaged");
+  });
+
+  it("finds damaged staged bytes again after a restart, even when the backlog is too small to pack (Codex review of #15)", async () => {
+    const w = await workbench();
+    const v = await new Files(s.pool, new Storage(s.pool, store, DEFAULT_STORAGE_POLICY)).write(w.userId, w.id, "/lonely.csv", csvOf(4 * 1024, "lonely"));
+    await s.pool.query("UPDATE staged_blobs SET bytes = overlay(bytes placing '\\x00'::bytea from 1) WHERE file_version_id=$1", [v.id]); // simulated disk damage
+    const flagged: unknown[] = [];
+    const restarted = new Storage(s.pool, store, DEFAULT_STORAGE_POLICY, { log: (msg, fields) => { if (msg.includes("failed verification")) flagged.push(fields?.file_version_id); } });
+    expect(await restarted.workbenchesWithBacklog()).not.toContain(w.id); // no pack will ever look at it
+    for (let sweep = 0; sweep < 2; sweep++) while ((await restarted.scrubStaged(500)) === 500); // two full sweeps
+    expect(flagged.filter(id => id === v.id)).toHaveLength(1); // logged once per process, not once per sweep
+    const m = await restarted.metrics(); // the shared test database may hold other tests' damaged blobs
+    expect(m.damaged_staged_versions).toBeGreaterThanOrEqual(1);
+    expect(m.alerts).toContain("staged_bytes_damaged");
+  });
+
   it("reports backlog size and age, and raises capacity and retention SLA alerts", async () => {
     const w = await workbench();
     const files = new Files(s.pool, new Storage(s.pool, store, DEFAULT_STORAGE_POLICY));

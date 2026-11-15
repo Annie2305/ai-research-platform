@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, expect, it } from "vitest";
+import { createHash } from "node:crypto";
 import type { AddressInfo } from "node:net";
 import type { FastifyInstance } from "fastify";
 import { buildContentApp } from "../src/app.ts";
@@ -157,4 +158,45 @@ it("download links are single use, bound to user and version, re-authorised at r
 
   // Outsiders can't mint links for files they can't read.
   expect((await downloadLink(unique("outsider"), v1)).status).toBe(404);
+});
+
+it("logs preview and download tokens only as their SHA-256, on both listeners (security-boundaries §7)", async () => {
+  const lines: string[] = [];
+  const stream = { write: (line: string) => { lines.push(line); } };
+  const logged = await startServer({ logger: { level: "info", stream } });
+  const loggedContent = buildContentApp({ pool: logged.pool, content: { contentOrigin: "http://localhost:8081", appOrigin: APP_ORIGIN }, logger: { level: "info", stream } });
+  try {
+    const w = await workbench();
+    const v = await upload(w, "/logged.png", PNG);
+    const preview = new URL((await previewToken(w.as, v)).json.url as string);
+    const download = new URL((await downloadLink(w.as, v)).json.url as string, logged.base);
+    const previewTokenValue = preview.pathname.split("/").pop()!;
+    const downloadTokenValue = download.pathname.split("/").pop()!;
+    expect((await loggedContent.inject({ url: preview.pathname })).statusCode).toBe(200);
+    expect((await fetch(logged.base + download.pathname)).status).toBe(200);
+    expect((await loggedContent.inject({ url: "/p/unknown-synthetic-token?x=1" })).statusCode).toBe(404);
+    // Fastify decodes the path before routing, so an encoded prefix still reaches the preview route (Codex review).
+    const encodedPrefixToken = (await previewToken(w.as, v)).json.url.split("/").pop() as string;
+    expect((await loggedContent.inject({ url: `/%70/${encodedPrefixToken}` })).statusCode).toBe(200);
+    expect((await loggedContent.inject({ url: "//p/stray-synthetic-token/extra" })).statusCode).toBe(404);
+    expect((await loggedContent.inject({ url: "/%70/bad%zz-synthetic-token" })).statusCode).toBe(400);
+
+    const sha = (t: string) => createHash("sha256").update(t).digest("hex");
+    const all = lines.join("");
+    expect(all).not.toContain(previewTokenValue);
+    expect(all).not.toContain(downloadTokenValue);
+    expect(all).not.toContain("unknown-synthetic-token");
+    expect(all).not.toContain(encodedPrefixToken);
+    expect(all).not.toContain("stray-synthetic-token");
+    expect(all).not.toContain("bad%zz-synthetic-token");
+    const urls = lines.map((l) => JSON.parse(l) as { req?: { url: string } }).flatMap((l) => (l.req ? [l.req.url] : []));
+    expect(urls).toContain(`/p/sha256:${sha(previewTokenValue)}`);
+    expect(urls).toContain(`/api/v1/downloads/sha256:${sha(downloadTokenValue)}`);
+    expect(urls).toContain(`/p/sha256:${sha("unknown-synthetic-token")}?x=1`);
+    expect(urls).toContain(`/p/sha256:${sha(encodedPrefixToken)}`);
+    expect(urls).toContain(`//p/sha256:${sha("stray-synthetic-token")}/extra`);
+  } finally {
+    await loggedContent.close();
+    await logged.close();
+  }
 });

@@ -58,8 +58,8 @@ export function fileTool(name: FileToolId, context?: FileToolContext): PlatformT
           const truncated = textType && end < read.bytes.length;
           result = { file_id: file.id, version_id: version.id, version: version.version, media_type: version.media_type, size: version.size, sha256: version.sha256, offset, content: text, truncated, ...(truncated ? { next_offset: end } : {}) };
         } else if (name === "search_files") {
-          const matches = await files.search(user, wb, args.query as string);
-          result = { matches: matches.slice(0, (args.limit as number | undefined) ?? 20).map(f => ({ path: f.path, file_id: f.id, latest_version: f.latest_version, media_type: f.media_type })) };
+          const matches = await files.search(user, wb, args.query as string, (args.limit as number | undefined) ?? 20);
+          result = { matches: matches.map(f => ({ path: f.path, file_id: f.id, latest_version: f.latest_version, media_type: f.media_type })) };
         } else {
           const listing = await files.listPath(user, wb, (args.path as string | undefined) ?? "/");
           const entries = [...listing.folders!.map(f => ({ kind: "folder", path: f.path, folder_id: f.id })), ...listing.files!.map(f => ({ kind: "file", path: f.path, file_id: f.id, latest_version: f.latest_version, media_type: f.media_type }))];
