@@ -13,7 +13,7 @@
 
 ## Also fix while here (audit 2026-11-14)
 
-- [x] Render PDF pages incrementally instead of rendering every page up front. See [audit #6](../../../docs/audits/2026-11-14-ponytail-audit.md#6-the-pdf-preview-renders-every-page-up-front).
+- [x] Render PDF pages incrementally instead of rendering every page up front. See [audit #6](../../../docs/archive/2026-11-14-ponytail-audit.md#6-the-pdf-preview-renders-every-page-up-front).
 
 ## Comments
 

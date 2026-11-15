@@ -11,3 +11,7 @@
 - [ ] After revocation the next access fails on API, tools, search, previews, download links and queued jobs (`access_revoked`); nothing is deleted
 - [ ] Without a grant, every path returns `not_found`
 - [ ] Cross-workbench lineage nodes are redacted: no ID, name, path, content, checksum or timestamp; keys differ per viewer workbench
+
+## Also fix while here (audit 2026-11-16)
+
+- [ ] Load lineage graphs level by level in bulk instead of one query per node and edge list. See [audit #10](../../../docs/audits/2026-11-16-ponytail-audit.md#10-a-lineage-request-can-run-up-to-about-1000-small-queries).
