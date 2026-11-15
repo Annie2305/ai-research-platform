@@ -136,6 +136,31 @@ describe("agent-run file lineage (AC-10 file parts)", () => {
     expect((await lineage(colleague, `agent-runs/${run.id}`)).status).toBe(404);
   });
 
+  it("traces a run whose input is a standalone object and whose output is staged, by the same exact-version edges", async () => {
+    const w = await workbench();
+    const form = new FormData();
+    form.set("path", "/data/large.csv");
+    form.set("file", new Blob(["sample,value\n" + "S,1\n".repeat(80_000)]), "large.csv"); // ≥ the standalone threshold
+    const input = await (await fetch(`${s.base}/api/v1/workbenches/${w.id}/files`, { method: "POST", headers: { "x-dev-user": w.as }, body: form })).json() as { file_id: string; id: string; version: number };
+    const state = async (id: string) => (await s.pool.query("SELECT storage_state FROM file_versions WHERE id=$1", [id])).rows[0].storage_state;
+    expect(await state(input.id)).toBe("standalone");
+    const session = await chat.createSession(w.userId, w.id, undefined);
+    const run = await chat.sendMessage(w.userId, session.id!, "Summarise the large file", "lineage-standalone");
+    expect(await executeRun(deps(readThenWrite(input, "/results/large-summary.csv")), run.id!)).toMatchObject({ status: "succeeded" });
+    const out = (await call(s.base, "GET", `/api/v1/workbenches/${w.id}/search?q=large-summary`, { as: w.as })).json[0];
+    const outVersion = (await call(s.base, "GET", `/api/v1/files/${out.id}/versions`, { as: w.as })).json[0];
+    expect(await state(outVersion.id)).toBe("staged");
+    const g = (await lineage(w.as, `files/${outVersion.id}`)).json;
+    expect(edgeSet(g)).toEqual(expect.arrayContaining([
+      `file_version:${outVersion.id} generated_by agent_run:${run.id}`,
+      `file_version:${outVersion.id} derived_from file_version:${input.id}`,
+      `agent_run:${run.id} used file_version:${input.id}`,
+      `agent_run:${run.id} configured_by agent_config_version:${run.agent_config_version_id}`,
+    ]));
+    const runGraph = (await lineage(w.as, `agent-runs/${run.id}?depth=1`)).json;
+    expect(runGraph.nodes.filter((n: { entity_type: string }) => n.entity_type === "tool_execution")).toHaveLength(2);
+  });
+
   it("bounds a very large run graph but always keeps its configuration snapshot", async () => {
     const w = await workbench();
     const session = await chat.createSession(w.userId, w.id, undefined);

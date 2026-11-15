@@ -10,7 +10,7 @@ export const XSS_MARKER = "ARP_XSS_EXECUTED";
 
 export const HOSTILE_HTML = `<!doctype html>
 <html><head><title>Hostile report</title>
-<script>document.title = "${XSS_MARKER}"; parent.postMessage("${XSS_MARKER}", "*");</script>
+<script>document.title = "${XSS_MARKER}"; parent.postMessage("${XSS_MARKER}", "*"); window.open("https://example.invalid/popup");</script>
 <script src="https://example.invalid/evil.js"></script>
 <style>body{font-family:sans-serif}</style></head>
 <body onload="document.body.dataset.xss='${XSS_MARKER}'">
@@ -106,3 +106,6 @@ export function makePdf(text: string, openActionJs?: string, pageCount = 1): Buf
   return Buffer.from(out, "latin1");
 }
 
+
+/** A real 32×24 baseline JPEG (synthetic solid colour, made with macOS `sips` from `makePng`), for the AC-05 JPEG preview. */
+export const SAMPLE_JPEG = Buffer.from("/9j/4AAQSkZJRgABAQAASABIAAD/4QBMRXhpZgAATU0AKgAAAAgAAYdpAAQAAAABAAAAGgAAAAAAA6ABAAMAAAABAAEAAKACAAQAAAABAAAAIKADAAQAAAABAAAAGAAAAAD/7QA4UGhvdG9zaG9wIDMuMAA4QklNBAQAAAAAAAA4QklNBCUAAAAAABDUHYzZjwCyBOmACZjs+EJ+/8AAEQgAGAAgAwEiAAIRAQMRAf/EAB8AAAEFAQEBAQEBAAAAAAAAAAABAgMEBQYHCAkKC//EALUQAAIBAwMCBAMFBQQEAAABfQECAwAEEQUSITFBBhNRYQcicRQygZGhCCNCscEVUtHwJDNicoIJChYXGBkaJSYnKCkqNDU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6g4SFhoeIiYqSk5SVlpeYmZqio6Slpqeoqaqys7S1tre4ubrCw8TFxsfIycrS09TV1tfY2drh4uPk5ebn6Onq8fLz9PX29/j5+v/EAB8BAAMBAQEBAQEBAQEAAAAAAAABAgMEBQYHCAkKC//EALURAAIBAgQEAwQHBQQEAAECdwABAgMRBAUhMQYSQVEHYXETIjKBCBRCkaGxwQkjM1LwFWJy0QoWJDThJfEXGBkaJicoKSo1Njc4OTpDREVGR0hJSlNUVVZXWFlaY2RlZmdoaWpzdHV2d3h5eoKDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uLj5OXm5+jp6vLz9PX29/j5+v/bAEMABAQEBAQEBgQEBgkGBgYJDAkJCQkMDwwMDAwMDxIPDw8PDw8SEhISEhISEhUVFRUVFRkZGRkZHBwcHBwcHBwcHP/bAEMBBAUFBwcHDAcHDB0UEBQdHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHf/dAAQAAv/aAAwDAQACEQMRAD8AvUUUV+Kn68FFFFAH/9C9RRRX4qfrwUUUUAf/2Q==", "base64");

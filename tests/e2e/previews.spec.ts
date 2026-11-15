@@ -1,5 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
-import { HOSTILE_HTML, HOSTILE_MARKDOWN, HOSTILE_SVG, XSS_MARKER, makePdf, makePng } from "../../apps/mock-api/src/fixtures";
+import { HOSTILE_HTML, HOSTILE_MARKDOWN, HOSTILE_SVG, SAMPLE_JPEG, XSS_MARKER, makePdf, makePng } from "../../apps/mock-api/src/fixtures";
 import { clearPreferencesEachTest, openFile, openWorkbench, unique, apiUpload, contentOrigin as CONTENT_ORIGIN, escapeRegExp } from "./helpers";
 
 /**
@@ -20,8 +20,17 @@ function watchForAttacks(page: Page) {
   const seen = { popups: 0, dialogs: [] as string[], hostileRequests: [] as string[], topNavigations: [] as string[], frameApiCalls: [] as string[] };
   page.on("popup", () => seen.popups++);
   page.on("dialog", (d) => (seen.dialogs.push(d.message()), void d.dismiss()));
+  const allowed = new Set([new URL(page.url() || "http://localhost:13000").origin, "http://localhost:13000", new URL(CONTENT_ORIGIN).origin]);
+  // A completed load the payload asked for: the fixtures' `src="x"` images (the preview CSP blocks them, which surfaces
+  // as a failed request, not a response) or anything outside the app and content origins.
+  page.context().on("response", (res) => {
+    const url = new URL(res.url());
+    if (["http:", "https:"].includes(url.protocol) && (!allowed.has(url.origin) || url.pathname.endsWith("/x"))) seen.hostileRequests.push(res.url());
+  });
   page.context().on("request", (r) => {
-    if (r.url().includes("example.invalid")) seen.hostileRequests.push(r.url());
+    const url = new URL(r.url());
+    // Any attempt at all to reach an external origin.
+    if (["http:", "https:"].includes(url.protocol) && !allowed.has(url.origin)) seen.hostileRequests.push(r.url());
     try {
       // An API call made from inside a preview (the fixtures' onerror fetch) would mean script ran there.
       if (r.frame() !== page.mainFrame() && r.url().includes("/api/")) seen.frameApiCalls.push(r.url());
@@ -110,6 +119,14 @@ test("previews a real PNG as an image from the content origin", async ({ page })
   const img = activePanel(page).getByTestId("image-preview");
   await expect(img).toHaveAttribute("src", new RegExp(`^${escapeRegExp(CONTENT_ORIGIN)}/p/`));
   await expect.poll(() => img.evaluate((el: HTMLImageElement) => el.naturalWidth)).toBe(64);
+});
+
+test("previews a real JPEG as an image from the content origin", async ({ page }) => {
+  const f = await withFixtures(page, { "photo.jpg": SAMPLE_JPEG });
+  await openFile(page, f.path("photo.jpg"));
+  const img = activePanel(page).getByTestId("image-preview");
+  await expect(img).toHaveAttribute("src", new RegExp(`^${escapeRegExp(CONTENT_ORIGIN)}/p/`));
+  await expect.poll(() => img.evaluate((el: HTMLImageElement) => el.naturalWidth)).toBe(32);
 });
 
 test("renders PDFs with PDF.js, including one whose OpenAction runs JavaScript, without running it", async ({ page }) => {

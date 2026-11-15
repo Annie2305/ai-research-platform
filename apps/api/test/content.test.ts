@@ -129,6 +129,15 @@ it("download links are single use, bound to user and version, re-authorised at r
   expect(await first.text()).toBe(HTML);
   expect((await fetch(s.base + link.json.url)).status).toBe(404); // single use
 
+  // The SVG fixture's link carries the same headers: active types are octet-stream attachments.
+  const svg = await upload(w, "/figure.svg", SVG);
+  const svgLink = await fetch(s.base + (await downloadLink(w.as, svg)).json.url);
+  expect(svgLink.status).toBe(200);
+  expect(svgLink.headers.get("content-disposition")).toMatch(/^attachment; filename\*=UTF-8''figure\.svg$/);
+  expect(svgLink.headers.get("content-type")).toBe("application/octet-stream");
+  expect(svgLink.headers.get("content-security-policy")).toBe("sandbox; default-src 'none'");
+  expect(svgLink.headers.get("x-content-type-options")).toBe("nosniff");
+
   // Concurrent redemption of one link: exactly one download.
   const racing = await downloadLink(w.as, v1);
   const statuses = (await Promise.all([1, 2, 3].map(() => fetch(s.base + racing.json.url)))).map(r => r.status).sort();

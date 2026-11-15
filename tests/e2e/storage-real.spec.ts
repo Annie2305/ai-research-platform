@@ -1,4 +1,5 @@
 import { expect, test } from "@playwright/test";
+import { createPool } from "../../apps/api/src/db/pool";
 import { apiUpload, clearPreferencesEachTest, item, openFile, openWorkbench, runAction, seedFile, unique, workbenchIdOf } from "./helpers";
 
 clearPreferencesEachTest();
@@ -88,4 +89,49 @@ test("real viewer membership permits reads and rejects edits", async ({ page }) 
   await expect(page.getByTestId("text-preview")).toHaveText("read only");
   await expect(page.getByRole("button", { name: "Edit", exact: true })).toHaveCount(0);
   expect((await page.request.put(`/api/v1/files/${v.file_id}/content`, { headers: { "content-type": "application/octet-stream", "if-match": "1" }, data: "forbidden" })).status()).toBe(403);
+});
+
+test("files stay readable, previewable and downloadable after the job-worker packs or places them standalone (Phase 3 exit)", async ({ page }) => {
+  // The real-backend config runs the job-worker with a 4 KiB object minimum (playwright.real-backend.config.ts).
+  const pool = createPool(process.env.E2E_DATABASE_URL!);
+  try {
+    // Its own workbench, so other tests' staged files never change what packs together.
+    await openWorkbench(page, "CoWoS-AP6");
+    const created = await page.request.post("/api/v1/workbenches", { data: { name: unique("Packing exit") } });
+    expect(created.status()).toBe(201);
+    await page.goto(`/w/${(await created.json()).id}`);
+    await expect(page.getByRole("button", { name: /^Workbench: Packing exit/ })).toBeVisible();
+    const dir = unique("packed");
+    const rows = (n: number, seed: string) => ["sample,value", ...Array.from({ length: n }, (_, i) => `${seed}-${String(i).padStart(4, "0")},${(i * 37) % 100}`)].join("\n");
+    // Sizes chosen so the whole backlog packs exactly: [report + 3 parts] and [4 parts], each ≥ 4 KiB.
+    const html = "<h1>Packed report (synthetic)</h1><script>parent.postMessage('ARP_XSS_EXECUTED','*')</script>";
+    const report = await apiUpload(page, `/${dir}/report.html`, html);
+    const small = [] as { file_id: string; id: string; name: string; text: string }[];
+    for (let i = 0; i < 8; i++) {
+      const text = rows(120, `S${i}`);
+      small.push({ ...(await apiUpload(page, `/${dir}/part-${i}.csv`, text)), name: `part-${i}.csv`, text });
+    }
+    const bigText = rows(600, "L"); // > 4 KiB: uploaded and verified as a standalone object before commit
+    const big = await apiUpload(page, `/${dir}/large.csv`, bigText);
+
+    const stateOf = async (id: string) => (await pool.query("SELECT storage_state FROM file_versions WHERE id=$1", [id])).rows[0].storage_state;
+    expect(await stateOf(big.id)).toBe("standalone");
+    await expect.poll(async () => Promise.all([...small.map(f => stateOf(f.id)), stateOf(report.id)]), { timeout: 30_000 })
+      .toEqual(Array(9).fill("packed"));
+
+    await page.reload();
+    // A packed CSV opens in the viewer (ranged read, verified).
+    await openFile(page, `/${dir}/part-2.csv`);
+    await expect(page.getByTestId("panel-viewer").getByRole("cell", { name: "S2-0000", exact: true })).toBeVisible();
+    // A packed HTML file still previews only from the content origin, statically.
+    await openFile(page, `/${dir}/report.html`);
+    await expect(page.frameLocator('[data-testid="isolated-preview"]').getByRole("heading", { name: "Packed report (synthetic)" })).toBeVisible();
+    // Downloads return the original bytes whatever the placement.
+    for (const f of [...small, { ...big, text: bigText }]) {
+      expect(await (await page.request.get(`/api/v1/files/${f.file_id}/versions/${f.id}/content`)).text()).toBe(f.text);
+    }
+    expect(await page.title()).not.toContain("ARP_XSS_EXECUTED");
+  } finally {
+    await pool.end();
+  }
 });
