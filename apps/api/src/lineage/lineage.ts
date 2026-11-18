@@ -67,8 +67,8 @@ export class Lineage {
     if (type === "file_version") {
       const r = (await this.pool.query(
         `SELECT v.workbench_id, v.version, v.sha256, v.size, v.media_type, v.created_at, v.created_by_kind, f.id AS file_id, f.name, f.deleted_at,
-                rtrim(p.path,'/') || '/' || f.name AS path
-         FROM file_versions v JOIN files f ON f.id=v.file_id JOIN folder_paths p ON p.id=f.folder_id WHERE v.id=$1`, [id])).rows[0];
+                rtrim(folder_path(f.folder_id),'/') || '/' || f.name AS path
+         FROM file_versions v JOIN files f ON f.id=v.file_id WHERE v.id=$1`, [id])).rows[0];
       return r && { workbenchId: r.workbench_id, attributes: { file_id: r.file_id, name: r.name, path: r.path, version: r.version, sha256: r.sha256, size: r.size, media_type: r.media_type, created_by_kind: r.created_by_kind, created_at: r.created_at.toISOString(), deleted: !!r.deleted_at } };
     }
     if (type === "agent_run") {

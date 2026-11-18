@@ -45,7 +45,34 @@ export function pathSegments(path: string): string[] {
 const toFolder = (f: FolderRow): Folder => ({ id: f.id, workbench_id: f.workbench_id, parent_id: f.parent_id, name: f.name, path: f.path });
 const toFile = (f: FileRow): File => ({ id: f.id, workbench_id: f.workbench_id, folder_id: f.folder_id, name: f.name, path: f.path, latest_version: f.latest_version, media_type: f.media_type, deleted: !!f.deleted_at, shared: false });
 const toVersion = (v: VersionRow): FileVersion => ({ id: v.id, file_id: v.file_id, version: v.version, size: v.size, media_type: v.media_type, sha256: v.sha256, created_at: v.created_at.toISOString(), provenance: { kind: v.created_by_kind, ref: v.created_by_ref, user_id: v.created_by_user } });
-const FILE_SELECT = `SELECT f.*, rtrim(p.path,'/') || '/' || f.name AS path, COALESCE(v.media_type,'application/octet-stream') AS media_type FROM files f JOIN folder_paths p ON p.id=f.folder_id LEFT JOIN file_versions v ON v.file_id=f.id AND v.version=f.latest_version`;
+/**
+ * Files with their path and latest media type. Paths resolve upward from the file's own folder (`folder_path`,
+ * migration 0013), never from a tree of every workbench (audit #3); a listing passes its folder's path once instead.
+ */
+const fileSelect = (folderPath = "folder_path(f.folder_id)") => `SELECT f.*, rtrim(${folderPath},'/') || '/' || f.name AS path, COALESCE(v.media_type,'application/octet-stream') AS media_type FROM files f LEFT JOIN file_versions v ON v.file_id=f.id AND v.version=f.latest_version`;
+const FILE_SELECT = fileSelect();
+/** A workbench's live folders with their paths, top-down from its root: search needs every path, but only its own. */
+const WORKBENCH_TREE = `WITH RECURSIVE tree AS (
+  SELECT id, '/'::text AS path FROM folders WHERE workbench_id=$1 AND parent_id IS NULL
+  UNION ALL
+  SELECT c.id, rtrim(t.path,'/') || '/' || c.name FROM folders c JOIN tree t ON c.parent_id=t.id WHERE c.deleted_at IS NULL
+)`;
+
+/** Runs read-only queries in one REPEATABLE READ snapshot. */
+async function snapshot<T>(pool: pg.Pool, fn: (db: pg.PoolClient) => Promise<T>): Promise<T> {
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
+    const result = await fn(client);
+    await client.query("COMMIT");
+    return result;
+  } catch (e) {
+    await client.query("ROLLBACK").catch(() => undefined);
+    throw e;
+  } finally {
+    client.release();
+  }
+}
 
 /** Bytes placed by `Files.upload`, waiting for `writeUpload` (or `discard`). */
 export interface Upload { readonly workbenchId: string; readonly placement: Placement }
@@ -80,7 +107,7 @@ export class Files {
   }
   private async folder(db: Db, wb: string, id: string): Promise<FolderRow> {
     if (!isUuid(id)) throw notFound();
-    const f = (await db.query<FolderRow>("SELECT * FROM folder_paths WHERE id=$1 AND workbench_id=$2 AND deleted_at IS NULL", [id, wb])).rows[0];
+    const f = (await db.query<FolderRow>("SELECT f.*, folder_path(f.id) AS path FROM folders f WHERE id=$1 AND workbench_id=$2 AND deleted_at IS NULL", [id, wb])).rows[0];
     if (!f) throw notFound();
     return f;
   }
@@ -188,10 +215,14 @@ export class Files {
   async get(user: string, id: string) { return toFile(await this.file(this.pool, user, id)); }
   async list(user: string, wb: string, folderId?: string): Promise<FolderListing> {
     await authorize(this.pool, user, wb, "workbench.read");
-    const parent = await this.folder(this.pool, wb, folderId || wb);
-    const folders = await this.pool.query<FolderRow>("SELECT * FROM folder_paths WHERE parent_id=$1 AND deleted_at IS NULL ORDER BY name,id", [parent.id]);
-    const files = await this.pool.query<FileRow>(`${FILE_SELECT} WHERE f.folder_id=$1 AND f.deleted_at IS NULL ORDER BY f.name,f.id`, [parent.id]);
-    return { folders: folders.rows.map(toFolder), files: files.rows.map(toFile), next_cursor: null };
+    // One snapshot for the folder's path and its children, so a concurrent rename or move can't combine an old
+    // parent path with a new child name (a path that never existed).
+    return snapshot(this.pool, async db => {
+      const parent = await this.folder(db, wb, folderId || wb);
+      const folders = await db.query<FolderRow>("SELECT f.*, rtrim($2::text,'/') || '/' || f.name AS path FROM folders f WHERE parent_id=$1 AND deleted_at IS NULL ORDER BY name,id", [parent.id, parent.path]);
+      const files = await db.query<FileRow>(`${fileSelect("$2::text")} WHERE f.folder_id=$1 AND f.deleted_at IS NULL ORDER BY f.name,f.id`, [parent.id, parent.path]);
+      return { folders: folders.rows.map(toFolder), files: files.rows.map(toFile), next_cursor: null };
+    });
   }
   async shared(user: string, wb: string): Promise<FolderListing> {
     await authorize(this.pool, user, wb, "workbench.read");
@@ -203,7 +234,8 @@ export class Files {
     await authorize(this.pool, user, wb, "workbench.read");
     if (!query.length || query.length > 200) throw validationFailed("Query must be 1–200 characters");
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > SEARCH_LIMIT) throw validationFailed(`Search limit must be 1–${SEARCH_LIMIT}`);
-    const rows = await this.pool.query<FileRow>(`${FILE_SELECT} WHERE f.workbench_id=$1 AND f.deleted_at IS NULL AND strpos(lower(rtrim(p.path,'/') || '/' || f.name),lower($2)) > 0 ORDER BY path,f.id LIMIT $3`, [wb, query, limit]);
+    const rows = await this.pool.query<FileRow>(`${WORKBENCH_TREE} ${fileSelect("p.path")} JOIN tree p ON p.id=f.folder_id
+      WHERE f.workbench_id=$1 AND f.deleted_at IS NULL AND strpos(lower(rtrim(p.path,'/') || '/' || f.name),lower($2)) > 0 ORDER BY path,f.id LIMIT $3`, [wb, query, limit]);
     return rows.rows.map(toFile);
   }
   async versions(user: string, id: string, historical = false): Promise<FileVersion[]> {
@@ -288,7 +320,7 @@ export class Files {
   }
   private async ownedFolder(user: string, id: string) {
     if (!isUuid(id)) throw notFound();
-    const f = (await this.pool.query<FolderRow>("SELECT * FROM folder_paths WHERE id=$1 AND deleted_at IS NULL", [id])).rows[0];
+    const f = (await this.pool.query<FolderRow>("SELECT f.*, folder_path(f.id) AS path FROM folders f WHERE id=$1 AND deleted_at IS NULL", [id])).rows[0];
     if (!f) throw notFound();
     await authorize(this.pool, user, f.workbench_id, "file.write");
     if (!f.parent_id) throw validationFailed("The root folder cannot be changed");
@@ -300,7 +332,9 @@ export class Files {
     return this.mutation(user, before.workbench_id, async tx => {
       const f = await this.folder(tx, before.workbench_id, id);
       const parent = await this.folder(tx, f.workbench_id, patch.parent_id || f.parent_id!);
-      if (parent.id === id || parent.path.startsWith(f.path + "/")) throw validationFailed("A folder cannot move into itself or a descendant");
+      // Ancestry by ID, walking up from the destination (UNION stops even on a damaged, cyclic tree).
+      const intoItself = await tx.query("WITH RECURSIVE up AS (SELECT id, parent_id FROM folders WHERE id=$1 UNION SELECT p.id, p.parent_id FROM folders p JOIN up u ON p.id=u.parent_id) SELECT 1 FROM up WHERE id=$2", [parent.id, id]);
+      if (intoItself.rowCount) throw validationFailed("A folder cannot move into itself or a descendant");
       const name = patch.name ?? f.name;
       await this.available(tx, parent.id, name, id);
       await tx.query("UPDATE folders SET name=$2,parent_id=$3 WHERE id=$1", [id, name, parent.id]);

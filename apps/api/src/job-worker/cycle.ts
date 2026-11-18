@@ -32,9 +32,12 @@ export async function runStorageCycle(storage: Storage, log: Log, shouldStop: ()
   const scrubbed = await storage.scrubStaged();
   const orphaned = await storage.detectOrphans();
   const collected = await storage.collectGarbage();
+  const released = await storage.releaseStaleReservations();
   const reconciled = passes++ % RECONCILE_EVERY === 0 ? await storage.reconcile() : undefined;
   const metrics = await storage.metrics();
+  // A drifted staging counter is alerted in this pass's metrics line, then recomputed (ticket 48).
+  const repaired = metrics.staging_counter_mismatches ? await storage.repairStagingCounters() : 0;
   // Structured metrics for the log pipeline (AR-14.1); alerts are warn-level so they can page (story 69).
-  log(metrics.alerts.length ? "warn" : "info", "storage metrics", { ...metrics, packs, cleaned_staged_blobs: cleaned, staged_versions_scrubbed: scrubbed, orphans_detected: orphaned.length, objects_collected: collected, ...(reconciled ? { late_objects_removed: reconciled.removed.length, unknown_object_keys: reconciled.unknown } : {}) });
+  log(metrics.alerts.length ? "warn" : "info", "storage metrics", { ...metrics, packs, cleaned_staged_blobs: cleaned, staged_versions_scrubbed: scrubbed, orphans_detected: orphaned.length, objects_collected: collected, staging_reservations_released: released, staging_counters_repaired: repaired, ...(reconciled ? { late_objects_removed: reconciled.removed.length, unknown_object_keys: reconciled.unknown } : {}) });
   return { packs, cleaned, orphaned: orphaned.length, collected, metrics };
 }

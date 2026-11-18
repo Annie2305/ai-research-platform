@@ -10,7 +10,7 @@ const PI_SOURCE = "/^@(earendil-works|mariozechner)\\u002F/";
 // AP-04 (component-architecture §2): only apps/api/src/storage talks to S3 or the physical storage tables.
 const S3_PATTERNS = ["@aws-sdk/*"];
 const S3_MESSAGE = "Only apps/api/src/storage may use the object store (AP-04). Go through Storage or Files.";
-const PHYSICAL_TABLES = "/\\b(staged_blobs|storage_objects|pack_entries|standalone_entries)\\b/";
+const PHYSICAL_TABLES = "/\\b(staged_blobs|storage_objects|pack_entries|standalone_entries|staging_usage|staging_total|staging_reservations)\\b/";
 const PHYSICAL_MESSAGE = "Only apps/api/src/storage may query physical storage tables (AP-04).";
 const piSyntax = [
   { selector: `ImportExpression[source.value=${PI_SOURCE}]`, message: PI_MESSAGE },

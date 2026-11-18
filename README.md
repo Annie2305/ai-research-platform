@@ -157,13 +157,16 @@ bucket a lifecycle rule that aborts incomplete multipart uploads (for example af
 | `STORAGE_PACK_MAX_BYTES` | 64 MiB | Largest pack |
 | `STORAGE_STAGING_MAX_BYTES`, `STORAGE_STAGING_WORKBENCH_MAX_BYTES` | 2 GiB, 256 MiB | Staging capacity; beyond it small writes get retryable 503 `staging_capacity_exceeded` |
 | `STORAGE_RETENTION_SLA_SECONDS` | 86400 | Staged age that raises the `retention_sla_breached` alert (the fallback, F-05, is still open) |
-| `STORAGE_ORPHAN_GRACE_SECONDS` | 3600 | Age at which an uncommitted upload is an orphan for GC |
+| `STORAGE_ORPHAN_GRACE_SECONDS` | 3600 | Age at which an uncommitted upload is an orphan for GC, and a small write's staging reservation is released as stale |
 | `STORAGE_PACK_INTERVAL_MS` | 10000 | job-worker pass interval |
 
 Set the **same storage values for the API, agent-worker and job-worker**. Every job-worker pass logs a JSON
 `storage metrics` line (backlog versions/bytes, oldest staged age, staging utilisation, orphans, damaged staged
-versions); alerts (`staging_capacity_high` at 80 %, `retention_sla_breached`, `orphaned_objects`,
-`staged_bytes_damaged`) are logged at `warn`. Only workbenches whose staged backlog can fill a pack are tried, and
+versions, reserved staging bytes, staging counter mismatches); alerts (`staging_capacity_high` at 80 %,
+`retention_sla_breached`, `orphaned_objects`, `staged_bytes_damaged`, `staging_counters_mismatch`) are logged at
+`warn`. Staging limits are checked against running counters (migration 0013); a pass that finds a counter differing
+from the rows it counts alerts, then recomputes it (`staging_counters_repaired`), and releases staging reservations
+left by crashed writers once they are older than the orphan grace period. Only workbenches whose staged backlog can fill a pack are tried, and
 each pass re-verifies 32 staged versions (rolling), so damaged staged bytes are found even when no pack is due. Development
 defaults are documented here because the spec leaves them open; production values need storage-policy approval.
 

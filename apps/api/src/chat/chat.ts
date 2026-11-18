@@ -257,8 +257,8 @@ export class Chat {
       // Attachments must be versions of files in this session's workbench; a guessed ID from elsewhere is refused
       // without saying whether it exists.
       const attachments = refs.length ? (await tx.query<Attachment>(
-        `SELECT v.id AS version_id, v.file_id, v.version, f.name, rtrim(p.path,'/') || '/' || f.name AS path, v.media_type, v.size, v.sha256
-         FROM file_versions v JOIN files f ON f.id=v.file_id JOIN folder_paths p ON p.id=f.folder_id
+        `SELECT v.id AS version_id, v.file_id, v.version, f.name, rtrim(folder_path(f.folder_id),'/') || '/' || f.name AS path, v.media_type, v.size, v.sha256
+         FROM file_versions v JOIN files f ON f.id=v.file_id
          WHERE v.id = ANY($1::uuid[]) AND v.workbench_id=$2 AND f.deleted_at IS NULL`, [refs, s.workbench_id])).rows : [];
       if (attachments.length !== refs.length) throw validationFailed("file_refs must be versions of live files in this workbench", { field: "file_refs" });
       attachments.sort((a, b) => refs.indexOf(a.version_id) - refs.indexOf(b.version_id));

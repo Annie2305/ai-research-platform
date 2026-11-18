@@ -113,6 +113,91 @@ it("renames, moves, copies, restores and recursively soft-deletes while keeping 
   expect((await req("GET", `/api/v1/workbenches/${w.id}/search?q=renamed`, { as: w.as })).json).toEqual([]);
 });
 
+it("resolves the same paths upward from each folder in lookups, listings, search, moves and attachments (audit #3)", async () => {
+  const w = await workbench(), other = await workbench();
+  await upload(other, "/deep/x/y/elsewhere.txt", "other workbench"); // another workbench's tree must not leak in
+  const root = (await upload(w, "/top.txt", "root file")).json;
+  const deep = (await upload(w, "/deep/x/y/z.txt", "deep file")).json;
+  expect((await req("GET", `/api/v1/files/${root.file_id}`, { as: w.as })).json.path).toBe("/top.txt");
+  expect((await req("GET", `/api/v1/files/${deep.file_id}`, { as: w.as })).json.path).toBe("/deep/x/y/z.txt");
+
+  const top = (await req("GET", `/api/v1/workbenches/${w.id}/files`, { as: w.as })).json;
+  expect(top.folders.map((f: { path: string }) => f.path)).toEqual(["/deep"]);
+  expect(top.files.map((f: { path: string }) => f.path)).toEqual(["/top.txt"]);
+  const x = (await req("GET", `/api/v1/workbenches/${w.id}/files?folder_id=${top.folders[0].id}`, { as: w.as })).json.folders[0];
+  expect(x.path).toBe("/deep/x");
+  const y = (await req("GET", `/api/v1/workbenches/${w.id}/files?folder_id=${x.id}`, { as: w.as })).json;
+  expect(y.folders.map((f: { path: string }) => f.path)).toEqual(["/deep/x/y"]);
+  const inY = (await req("GET", `/api/v1/workbenches/${w.id}/files?folder_id=${y.folders[0].id}`, { as: w.as })).json;
+  expect(inY.files.map((f: { path: string }) => f.path)).toEqual(["/deep/x/y/z.txt"]);
+
+  // Search matches folder names on the way down, only in its own workbench.
+  expect((await req("GET", `/api/v1/workbenches/${w.id}/search?q=x/y`, { as: w.as })).json.map((f: { path: string }) => f.path)).toEqual(["/deep/x/y/z.txt"]);
+
+  // Moving a middle folder changes every path below it, with no rewrite of the files themselves.
+  const moved = await req("PATCH", `/api/v1/folders/${x.id}`, { as: w.as, body: { parent_id: w.id, name: "moved" } });
+  expect(moved.json.path).toBe("/moved");
+  expect((await req("GET", `/api/v1/files/${deep.file_id}`, { as: w.as })).json.path).toBe("/moved/y/z.txt");
+  expect((await req("GET", `/api/v1/workbenches/${w.id}/search?q=moved/`, { as: w.as })).json.map((f: { path: string }) => f.path)).toEqual(["/moved/y/z.txt"]);
+  expect((await req("GET", `/api/v1/workbenches/${w.id}/search?q=deep/x`, { as: w.as })).json).toEqual([]);
+  expect(await new Files(s.pool).find(w.userId, w.id, { path: "/moved/y/z.txt" })).toMatchObject({ id: deep.file_id, path: "/moved/y/z.txt" });
+});
+
+it("refuses a folder move into itself or any descendant by ancestry, also below 2048 levels, and allows a name-prefix sibling (review round 1)", async () => {
+  const w = await workbench();
+  const mk = async (name: string, parent?: string) => (await req("POST", "/api/v1/folders", { as: w.as, body: { workbench_id: w.id, parent_id: parent, name } })).json;
+  const a = await mk("a"), ab = await mk("ab"), child = await mk("child", a.id), grandchild = await mk("grand", child.id);
+  for (const target of [a.id, child.id, grandchild.id]) expect((await req("PATCH", `/api/v1/folders/${a.id}`, { as: w.as, body: { parent_id: target } })).status).toBe(422);
+  expect((await req("PATCH", `/api/v1/folders/${ab.id}`, { as: w.as, body: { parent_id: a.id } })).json.path).toBe("/a/ab");
+
+  // A chain deeper than any path cutoff: paths stay whole, and the guard still sees the top as an ancestor.
+  const depth = 2100;
+  const ids = Array.from({ length: depth }, () => crypto.randomUUID());
+  await s.pool.query(`INSERT INTO folders(id, workbench_id, parent_id, name) SELECT id, $1, parent, 'd' FROM unnest($2::uuid[], $3::uuid[]) AS c(id, parent)`,
+    [w.id, ids, [grandchild.id, ...ids.slice(0, -1)]]);
+  const deepest = ids[depth - 1]!;
+  const listed = (await req("GET", `/api/v1/workbenches/${w.id}/files?folder_id=${ids[depth - 2]}`, { as: w.as })).json;
+  expect(listed.folders[0].path).toBe(`/a/child/grand${"/d".repeat(depth)}`);
+  expect((await req("PATCH", `/api/v1/folders/${a.id}`, { as: w.as, body: { parent_id: deepest } })).status).toBe(422);
+  expect((await req("PATCH", `/api/v1/folders/${ids[0]}`, { as: w.as, body: { parent_id: deepest } })).status).toBe(422);
+  expect((await s.pool.query("SELECT parent_id FROM folders WHERE id=$1", [a.id])).rows[0].parent_id).toBe(w.id);
+});
+
+it("lists a folder's path and its children from one snapshot, even with a concurrent rename (review round 1)", async () => {
+  const w = await workbench();
+  const v = (await upload(w, "/p/f.txt", "x")).json;
+  const p = (await req("GET", `/api/v1/workbenches/${w.id}/files`, { as: w.as })).json.folders[0];
+  // Between the folder's path and its children, rename both the folder and the file in another transaction.
+  let renamed = false;
+  const rename = async () => {
+    renamed = true;
+    await s.pool.query("BEGIN; UPDATE folders SET name='q' WHERE id='" + p.id + "'; UPDATE files SET name='g.txt' WHERE id='" + v.file_id + "'; COMMIT");
+  };
+  const intercept = <Q extends (...a: any[]) => Promise<any>>(query: Q) => (async (...args: any[]) => {
+    const result = await query(...args);
+    if (!renamed && typeof args[0] === "string" && args[0].includes("folder_path(f.id)")) await rename();
+    return result;
+  }) as Q;
+  const pool = new Proxy(s.pool, {
+    get(target, prop) {
+      if (prop === "query") return intercept(target.query.bind(target));
+      if (prop === "connect") return async () => {
+        const c = await target.connect();
+        const q = c.query, release = c.release;
+        c.query = intercept(q.bind(c)) as typeof c.query;
+        c.release = ((e?: Error | boolean) => { c.query = q; c.release = release; return release.call(c, e); }) as typeof c.release;
+        return c;
+      };
+      const value = Reflect.get(target, prop);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  const listing = await new Files(pool).list(w.userId, w.id, p.id);
+  expect(renamed).toBe(true);
+  expect(listing.files!.map(f => f.path)).toEqual(["/p/f.txt"]); // all before the rename, never "/p/g.txt"
+  expect((await new Files(s.pool).list(w.userId, w.id, p.id)).files!.map(f => f.path)).toEqual(["/q/g.txt"]);
+});
+
 it("checks permissions on every route and every model-requested file ID, including after revocation", async () => {
   const w = await workbench(), other = await workbench();
   const v = (await upload(w, "/private.txt", "private")).json;

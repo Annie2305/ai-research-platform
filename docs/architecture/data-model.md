@@ -85,6 +85,11 @@ PostgreSQL is authoritative for all metadata, lineage, job state, transcripts an
 | `storage_objects` | id, **workbench_id (NOT NULL for every object; R-13)**, kind (`pack\|standalone`), object_key, size, sha256 (NULL until a streamed standalone upload has ended; required once `verified`, migration 0012), compression (`none` in the MVP; R-11), status (`uploading\|verified\|orphaned\|deleted`), created_at | UNIQUE(id, workbench_id) |
 | `pack_entries` | pack_id, file_version_id, workbench_id, offset, length, sha256 | PK(pack_id, file_version_id); FK(pack_id, workbench_id) → storage_objects(id, workbench_id); FK(file_version_id, workbench_id) → file_versions(id, workbench_id). **These make cross-workbench packs impossible** (ADR-004). |
 | `standalone_entries` | file_version_id, object_id, workbench_id | Composite FKs as for `pack_entries` |
+| `staging_usage` | workbench_id, bytes | PK(workbench_id). Equals `sum(staged_blobs.size)` for the workbench, kept by `staged_blobs` triggers (migration 0013). No FK to `workbenches` here or on `staging_reservations`: an FK check would wait for a version transaction's workbench lock |
+| `staging_reservations` | id, workbench_id, size, created_at | Global staging capacity a small write took before its version transaction; deleted by that transaction, released on failure, or released as stale after the orphan grace period |
+| `staging_total` | bytes (one row) | Equals `sum(staged_blobs.size) + sum(staging_reservations.size)`; the global staging limit is checked against it |
+
+**Paths (migration 0013).** A folder's path is derived on read by `folder_path(folder_id)`, walking *up* from that folder (one primary-key lookup per level, no depth cutoff; a cycle fails loudly). A folder move is refused when the moved folder is an ancestor of the destination, checked by ID; there is no stored path and no view over every workbench's tree (audit #3). A listing resolves its folder's path once; search walks only its own workbench's tree.
 
 **Version allocation (R-12).** A new version is created with `SELECT … FROM files WHERE id = $1 FOR UPDATE`, then `latest_version + 1` is inserted. Two concurrent writers to the same file get N+1 and N+2. `write_file` without a base version never gets a conflict. A UI save with a stale base version gets `version_conflict`.
 
@@ -141,7 +146,7 @@ Python code and environment aren't separate nodes. They're attributes of the `sa
 
 | Operation | Single transaction covers |
 |---|---|
-| Small-file write | `file_versions` row, `staged_blobs` row, `files.latest_version`, lineage edges |
+| Small-file write | `file_versions` row, `staged_blobs` row (with its `staging_usage` change), claiming its `staging_reservations` row, `files.latest_version`, lineage edges. The reservation itself is taken in a short transaction *before* (it adds to `staging_total`), so the write transaction never locks anything shared between workbenches. |
 | Pack commit | storage state `staged → packed` for every entry, plus `pack_entries`. Deleting staged bytes is a **separate, idempotent cleanup step** (R-11). |
 | Turn commit | `tool_result` entries, status update to `committed` for the turn |
 | Python execution commit | All output `file_versions` (with staged bytes, or standalone references uploaded beforehand), the log file version, lineage edges, and the terminal `sandbox_executions` and `jobs` status |
