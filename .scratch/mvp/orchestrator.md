@@ -1,6 +1,8 @@
 # Orchestrator brief: tickets 47 → 34
 
-Set up by the Product Owner on 2026-11-18. You are the **orchestrator**. You don't write feature code. You hand one ticket at a time to a fresh Claude worker sub-agent, review what it built (with an independent Codex `gpt-6.2-astra` review), then commit, push and record it. Continue until ticket 34 is done, which ends Phase 4.
+Set up by the Product Owner on 2026-11-18. You are the **orchestrator**. You don't write feature code. You hand one ticket at a time to a fresh Claude worker sub-agent, have a separate Claude **testing** sub-agent run the full verification, get an independent Codex `gpt-6.2-astra` review, judge the results, then commit, push and record it. Continue until ticket 34 is done, which ends Phase 4.
+
+**Roles (Product Owner, 2026-11-19):** orchestrator (schedules, reviews, judges, commits, pushes, reports); worker (implements the ticket and its tests, runs only the nearest tests); testing agent (runs every suite and measurement the ticket needs, edits no files, cleans up what it starts); Codex `gpt-6.2-astra` (read-only review).
 
 Read first: `AGENTS.md`, `.scratch/mvp/handoff.md`, `docs/conventions.md`, then each ticket when its turn comes.
 
@@ -11,21 +13,22 @@ Work strictly in this order, one ticket at a time. Before starting one, check th
 | # | Ticket | Notes |
 |---|---|---|
 | 1 | `47-streamed-ranged-file-io.md` | Audit #2, #6–#8. Its last checkbox needs the S3 suite and the Compose SIGKILL test re-run. |
-| 2 | `48-file-query-scale.md` | Audit #3–#4. Same module as 47. |
-| 3 | `21-mock-simulator-contract.md` | Phase 4 starts. Python mock simulator, service-token auth, contract suite, generated client. |
+| 2 | `48-file-query-scale.md` | Audit #3–#4. Same module as 47. Session of 2026-11-18/19 stops after 48 (Product Owner, usage). |
+| 3 | `21-mock-simulator-contract.md` | Phase 4 starts. Python mock simulator, service-token auth, contract suite, generated client. Build the fixtures from ticket 35's Comments (Product Owner content, 2026-11-18). |
 | 4 | `22-simulation-end-to-end.md` | Needs 21 and 47. Includes D-06 (decided 2026-11-18): cancelling a run with active simulations asks the user whether to stop them too. |
-| 5 | `34-underfill-bundle-simulation-presets.md` | Ticket 35 (real domain content) is not supplied: use clearly marked placeholder content. Records the AC-19 / AC-20 preset evidence. Phase 4 exit. |
+| 5 | `34-underfill-bundle-simulation-presets.md` | Use ticket 35's Comments (Product Owner content, 2026-11-18); mark synthetic numbers and unconfirmed conventions, and draft the `system` prompt for Product Owner review. Records the AC-19 / AC-20 preset evidence. Phase 4 exit. |
 
 Tickets are in `.scratch/mvp/issues/`. When the queue changes, update this table.
 
 ## Per ticket
 
-1. **Start a worker.** One fresh Claude sub-agent per ticket (Agent tool, `general-purpose`), running in the foreground in this checkout. While it works, don't touch files. Only one agent works in this checkout at a time. Give it the worker prompt below.
+1. **Start a worker.** One fresh Claude sub-agent per ticket (Agent tool, `general-purpose`) in this checkout. While it works, don't touch files. Only one agent edits this checkout at a time. Give it the worker prompt below; it runs only the tests nearest its change.
+   **Then start a testing agent** (a fresh `general-purpose` sub-agent, reused for re-runs of the same ticket) once the worker has stopped. It runs every check below the "Re-run the checks" bullet, plus any measurement the ticket asks for, edits no repo files, removes containers with `docker rm -f -v` and drops what it creates. It and Codex can run at the same time (both read-only). While they run, you may edit only markdown docs.
 2. **Review its result yourself.** Don't take its report on trust:
    - `git diff` and `git status`: only the ticket's paths changed. The Owner files listed in the handoff are untouched.
    - Every checkbox in the ticket has evidence: a test, a measurement, a command and its result.
    - The change follows `docs/conventions.md`, the spec and the ADRs it touches; contract and migration versions are bumped where needed.
-   - **Re-run the checks yourself**: `npm run typecheck`, `npm run lint`, `npm test`, plus the E2E suites and the S3 / Compose checks the ticket names (handoff › Gotchas has the commands and the isolation rules).
+   - **The testing agent re-runs the checks**: `npm run typecheck`, `npm run lint`, `npm test`, plus the E2E suites and the S3 / Compose checks the ticket names (handoff › Gotchas has the commands and the isolation rules).
    - `DO_NOT_TRACK=1 trail check` shows no conflict, or the conflict is justified in the commit message.
    - **Independent review by Codex `gpt-6.2-astra`** (Product Owner, 2026-11-18), after the worker has finished and while nothing else edits the checkout. Read-only, so it can't change files or run the suites; you run those. Write the prompt below to a scratch file and run, with a long Bash timeout (or in the background):
 
@@ -37,7 +40,7 @@ Tickets are in `.scratch/mvp/issues/`. When the queue changes, update this table
      > Review the uncommitted changes (`git diff`, plus new untracked files) for ticket `<NN>` in this repo. Read `.scratch/mvp/issues/<NN>-*.md`, `docs/conventions.md` and the spec/ADR sections the ticket cites. Report: (1) correctness bugs, security and data-loss risks, with file:line and a concrete failing scenario; (2) each ticket checkbox that the diff or its tests do not actually meet; (3) violations of the documented conventions. Rank by severity. Don't report style nits. Don't modify files. If nothing is wrong, say so.
 
      Codex findings are input, not verdicts: check each one against the code. Send the confirmed ones to the worker with your own; note dismissed ones and why in the ticket's Comments. If Codex fails to run (auth, model unavailable), say so in the report to the Product Owner and continue with your own review.
-3. **If the review fails**, send the findings back to the **same** worker (SendMessage) and review again; the second round needs only your own review of the fixes, plus Codex again if the fixes were large. At most **two** rounds; after that, stop and ask the Product Owner.
+3. **If the review finds major problems** (data loss, security, wrong behaviour), send them back to the **same** worker (SendMessage), then review again (testing agent again; Codex again if the fixes were large). At most **three** review rounds in all (Product Owner, 2026-11-19). Minor findings (unlikely, fail-safe, or nice-to-have) don't block: record them in the ticket's Comments as known limits and finish the ticket. Major problems still open after three rounds: stop and ask the Product Owner.
 4. **When it passes, finish the ticket in one commit**: tick the checkboxes, add a `## Comments` entry with the evidence and the date, set `Status: done`, update the audit's Status line when the ticket closes audit findings, record exit evidence in `docs/implementation-plan.md` when the ticket asks for it, and rewrite `.scratch/mvp/handoff.md`. Commit only your own paths: `git commit -- <paths>`. Commit message: `feat|fix(<area>): <what> (<ticket>)`, with the attribution line from the session.
 5. **Push** the branch `feat/phase-4-simulation` (the Product Owner approved pushing after each ticket). Never push to `main`, never open or merge a PR without being asked.
 6. Report to the Product Owner in two or three lines (in Traditional Chinese, plain language), then start the next ticket.
@@ -46,7 +49,7 @@ Tickets are in `.scratch/mvp/issues/`. When the queue changes, update this table
 
 - a decision is needed that the spec, the ADRs, the ticket or the handoff don't answer;
 - the platform or simulator API contract changes in a way the ticket doesn't already describe;
-- a check still fails after two review rounds, or the environment is broken (Docker/Colima, databases) and you can't fix it safely;
+- a check or a major finding still fails after three review rounds, or the environment is broken (Docker/Colima, databases) and you can't fix it safely;
 - anything would touch `main`, delete data outside the test databases, or need a secret printed.
 
 Ask in Traditional Chinese, in plain language, one question at a time with your recommendation. Everything else: decide, note the decision in the ticket's Comments, and carry on.
