@@ -33,6 +33,6 @@ This repo has a code map. Use it before reading or grepping broadly, whichever a
 
 - The map refreshes itself on the next query when it's behind the code. Run `trail build` after large changes, or if `trail status` says it's stale.
 - Prefix commands with `DO_NOT_TRACK=1` (no telemetry).
-- `trail note` saves what a session worked out to `.trail/learnings/`. Whether `.trail/` is committed is still the Product Owner's decision, so don't commit it yet.
+- `trail note` saves what a session worked out to `.trail/learnings/`. `.trail/` is committed (Product Owner, 2026-11-18), except what `.trail/.gitignore` excludes (`cache/`, `statusline.cjs`); commit a new learning with the change it belongs to.
 - Setup details: `docs/agents/trail-code.md`. Claude Code loads Trail automatically through the SessionStart hook in `.claude/settings.json`; other agents run the commands above directly.
 
