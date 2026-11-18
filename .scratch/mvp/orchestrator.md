@@ -1,6 +1,6 @@
 # Orchestrator brief: tickets 47 → 34
 
-Set up by the Product Owner on 2026-11-18. You are the **orchestrator**. You don't write feature code. You hand one ticket at a time to a fresh Claude worker sub-agent, review what it built, then commit, push and record it. Continue until ticket 34 is done, which ends Phase 4.
+Set up by the Product Owner on 2026-11-18. You are the **orchestrator**. You don't write feature code. You hand one ticket at a time to a fresh Claude worker sub-agent, review what it built (with an independent Codex `gpt-6.2-astra` review), then commit, push and record it. Continue until ticket 34 is done, which ends Phase 4.
 
 Read first: `AGENTS.md`, `.scratch/mvp/handoff.md`, `docs/conventions.md`, then each ticket when its turn comes.
 
@@ -27,7 +27,17 @@ Tickets are in `.scratch/mvp/issues/`. When the queue changes, update this table
    - The change follows `docs/conventions.md`, the spec and the ADRs it touches; contract and migration versions are bumped where needed.
    - **Re-run the checks yourself**: `npm run typecheck`, `npm run lint`, `npm test`, plus the E2E suites and the S3 / Compose checks the ticket names (handoff › Gotchas has the commands and the isolation rules).
    - `DO_NOT_TRACK=1 trail check` shows no conflict, or the conflict is justified in the commit message.
-3. **If the review fails**, send the findings back to the **same** worker (SendMessage) and review again. At most **two** rounds; after that, stop and ask the Product Owner.
+   - **Independent review by Codex `gpt-6.2-astra`** (Product Owner, 2026-11-18), after the worker has finished and while nothing else edits the checkout. Read-only, so it can't change files or run the suites; you run those. Write the prompt below to a scratch file and run, with a long Bash timeout (or in the background):
+
+     ```sh
+     codex exec -m gpt-6.2-astra -s read-only -C ~/Desktop/ai-research-platform \
+       -o <scratch>/codex-review-<NN>.md - < <scratch>/codex-prompt-<NN>.md
+     ```
+
+     > Review the uncommitted changes (`git diff`, plus new untracked files) for ticket `<NN>` in this repo. Read `.scratch/mvp/issues/<NN>-*.md`, `docs/conventions.md` and the spec/ADR sections the ticket cites. Report: (1) correctness bugs, security and data-loss risks, with file:line and a concrete failing scenario; (2) each ticket checkbox that the diff or its tests do not actually meet; (3) violations of the documented conventions. Rank by severity. Don't report style nits. Don't modify files. If nothing is wrong, say so.
+
+     Codex findings are input, not verdicts: check each one against the code. Send the confirmed ones to the worker with your own; note dismissed ones and why in the ticket's Comments. If Codex fails to run (auth, model unavailable), say so in the report to the Product Owner and continue with your own review.
+3. **If the review fails**, send the findings back to the **same** worker (SendMessage) and review again; the second round needs only your own review of the fixes, plus Codex again if the fixes were large. At most **two** rounds; after that, stop and ask the Product Owner.
 4. **When it passes, finish the ticket in one commit**: tick the checkboxes, add a `## Comments` entry with the evidence and the date, set `Status: done`, update the audit's Status line when the ticket closes audit findings, record exit evidence in `docs/implementation-plan.md` when the ticket asks for it, and rewrite `.scratch/mvp/handoff.md`. Commit only your own paths: `git commit -- <paths>`. Commit message: `feat|fix(<area>): <what> (<ticket>)`, with the attribution line from the session.
 5. **Push** the branch `feat/phase-4-simulation` (the Product Owner approved pushing after each ticket). Never push to `main`, never open or merge a PR without being asked.
 6. Report to the Product Owner in two or three lines (in Traditional Chinese, plain language), then start the next ticket.
