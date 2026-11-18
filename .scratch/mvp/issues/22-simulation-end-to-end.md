@@ -10,6 +10,7 @@
 - [ ] Outputs appear on the workbench event stream and in the File Explorer
 - [ ] From an output version, lineage returns the simulation run (simulator version, parameters, job), input versions and hashes, tool execution, agent run and snapshot
 - [ ] Cancel and failure fixtures produce the right terminal states and structured errors
+- [ ] D-06 (decided 2026-11-18, ticket 20): cancelling a run that has active simulations asks the user whether to stop them too (default: keep them running). `cancelAgentRun` takes the choice (for example `cancel_simulations`, default `false`) in the contract and the mock; when true, each active simulation job of that run is cancelled through the job cancel path. Tested both ways, and a simulation can still be cancelled on its own afterwards.
 - [ ] Phase 4 exit evidence recorded in the implementation plan
 
 ## Comments

@@ -145,7 +145,7 @@ sequenceDiagram
 
 **Fallback if a control message is lost.** The agent-worker polls `cancel_requested_at` every 2 s [P] while a run is active, and at every `beforeToolCall`. The job-worker polls `jobs.cancel_requested_at` at the same interval.
 
-**Simulations.** Simulations an agent run submitted are asynchronous jobs in their own right. Cancelling the agent run does **not** cancel them [P]. The user cancels them separately (decision D-06).
+**Simulations (decision D-06, 2026-11-18).** Simulations an agent run submitted are asynchronous jobs in their own right. The user chooses whether a run cancel also stops them: when the run has active simulations, the browser asks before sending the cancel, and the request carries that choice (for example `cancel_simulations: true`; default `false`, so they keep running). When it is true, the api sets `cancel_requested_at` on each of that run's active simulation jobs in the same transaction as the run's, and publishes `job-control:{job}` for each, so they follow the job cancel path above. Either way, the user can still cancel a simulation on its own later.
 
 ### 4.3 Python analysis (ADR-015, ADR-016)
 

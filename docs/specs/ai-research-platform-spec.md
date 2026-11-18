@@ -262,7 +262,7 @@ Use these terms consistently in code, APIs, documentation and UI.
 - **PR-3.6** [D] Cancelling a run:
   - stops further model calls and tool calls,
   - cancels in-flight `run_python` executions (no outputs committed),
-  - leaves already-submitted simulations running [P] (decision D-06),
+  - leaves already-submitted simulations running unless the user chooses to stop them too (decision D-06): when the run has active simulations, the cancel asks the user, and the default is to keep them running,
   - ends in `cancelled`, and
   - repairs the interrupted turn.
 
@@ -688,7 +688,7 @@ Defined in [simulator-service.openapi.yaml](../api/simulator-service.openapi.yam
 | **D-03** | Python limits and timeouts (120 s default / 600 s max job timeout, 2 vCPU, 4 GiB, 512 MiB output, 50 files, 2 concurrent per workbench) | As listed [P] | Phase 5 |
 | **D-04** | Python sandbox image package set (for example numpy, pandas, scipy, matplotlib, …) and the Python version | To be proposed in Phase 5 | Phase 5 |
 | **D-05** | Python output allowlist (`csv tsv txt md json png jpg jpeg svg html pdf`) and committing valid outputs on a non-zero exit | As listed [P] | Phase 5 |
-| **D-06** | Cancelling an agent run doesn't cancel the simulations it submitted | Not cancelled [P] | Phase 4 |
+| **D-06** | Whether cancelling an agent run cancels the simulations it submitted | **Decided 2026-11-18:** the user chooses. When the run has submitted simulations that are still active, cancelling asks whether to stop them too; the default is to keep them running. Simulations can still be cancelled on their own later. | — (closed) |
 | **D-07** | Skill caps (32 KiB per skill, 96 KiB total) and text-only resources | **Decided 2026-11-14:** the Product Owner confirmed the proposed caps and the text-only rule unchanged. | — (closed) |
 | **D-08** | Content origin in production as a separate registrable domain (IT and Security) | Required [P] | Phase 6 |
 | **D-09** | Library caps and model-context headroom (ADR-023) | **Decided 2026-11-14:** 8 KiB per prompt; 96 KiB for the complete rendered system prompt; 32 enabled tools per snapshot; 100 workbench-scope item identities. Admin-adjustable platform defaults; fixed input plus reserved output must fit within 50% of the model context. Counting and enforcement: [D-09 decision](../decisions/d-09-library-caps-proposal.md). | — (closed) |
