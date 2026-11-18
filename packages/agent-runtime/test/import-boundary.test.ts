@@ -18,7 +18,9 @@ const PI_IMPORT = /(?:from\s+|import\s*\(\s*|require\s*\(\s*|import\s+)["']@(?:e
 function sourceFiles(dir: string): string[] {
   const out: string[] = [];
   for (const name of readdirSync(dir)) {
-    if (SKIP_DIRS.has(name)) continue;
+    // Every Next.js build directory (`.next`, and NEXT_DIST_DIR variants such as `.next-e2e`): generated bundles that a
+    // concurrent build rewrites mid-scan, which made this test fail intermittently.
+    if (SKIP_DIRS.has(name) || name.startsWith(".next")) continue;
     const path = join(dir, name);
     if (statSync(path).isDirectory()) out.push(...sourceFiles(path));
     else if (SOURCE.test(name)) out.push(path);

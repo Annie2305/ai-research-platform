@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: AI Research Platform API
-  version: 0.4.6
+  version: 0.4.10
   summary: Public REST and SSE API of the AI Research Platform (v1 routes).
   description: |
     Phase 0 contract for spec v0.4. The frontend (Phase 1 mocks included) and all integration tests use only this API.
@@ -455,7 +455,7 @@ paths:
         - { name: q, in: query, required: true, schema: { type: string, minLength: 1, maxLength: 200 } }
         - { name: include_shared, in: query, schema: { type: boolean, default: false } }
       responses:
-        "200": { description: Name and path matches, content: { application/json: { schema: { type: array, items: { $ref: "#/components/schemas/File" } } } } }
+        "200": { description: "Name and path matches, ordered by path; at most 200.", content: { application/json: { schema: { type: array, maxItems: 200, items: { $ref: "#/components/schemas/File" } } } } }
 
   /api/v1/folders:
     post:
@@ -537,6 +537,7 @@ paths:
         "201": { description: New version, content: { application/json: { schema: { $ref: "#/components/schemas/FileVersion" } } } }
         "403": { $ref: "#/components/responses/Error" }
         "409": { description: "`version_conflict`", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+        "503": { description: "`staging_capacity_exceeded` (retryable)", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
   /api/v1/files/{fileId}/copy:
     parameters: [ { $ref: "#/components/parameters/FileId" } ]
     post:
@@ -549,6 +550,7 @@ paths:
         content: { application/json: { schema: { type: object, required: [destination_workbench_id, path], properties: { destination_workbench_id: { $ref: "#/components/schemas/Uuid" }, path: { $ref: "#/components/schemas/Path" }, version: { type: integer, minimum: 1 } } } } }
       responses:
         "201": { description: New file, version 1, content: { application/json: { schema: { $ref: "#/components/schemas/FileVersion" } } } }
+        "503": { description: "`staging_capacity_exceeded` (retryable)", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
   /api/v1/files/{fileId}/versions:
     parameters: [ { $ref: "#/components/parameters/FileId" } ]
     get:
@@ -576,6 +578,7 @@ paths:
       responses:
         "201": { description: New version with a `restored_from` edge, content: { application/json: { schema: { $ref: "#/components/schemas/FileVersion" } } } }
         "403": { $ref: "#/components/responses/Error" }
+        "503": { description: "`staging_capacity_exceeded` (retryable)", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
   /api/v1/files/{fileId}/versions/{versionId}/preview-token:
     parameters: [ { $ref: "#/components/parameters/FileId" }, { $ref: "#/components/parameters/VersionId" } ]
     post:
@@ -593,15 +596,17 @@ paths:
     post:
       tags: [content]
       operationId: createDownloadLink
+      description: Bound to (user, version, `download`), single use, valid for 5 minutes, re-authorised at redemption. Only the token's SHA-256 is stored.
       responses:
         "201": { description: Single-use download URL (AR-11.6), content: { application/json: { schema: { $ref: "#/components/schemas/ContentUrl" } } } }
+        "404": { $ref: "#/components/responses/Error" }
   /api/v1/downloads/{token}:
     parameters: [ { name: token, in: path, required: true, schema: { type: string } } ]
     get:
       tags: [content]
       operationId: redeemDownload
       security: []
-      description: Re-authorises the token's user at redemption (ADR-009). Single use. Always an attachment.
+      description: Re-authorises the token's user at redemption (ADR-009). Single use. Always an attachment. An unknown, used, expired or no-longer-authorised token is 404.
       responses:
         "200": { $ref: "#/components/responses/FileBytes" }
         "404": { $ref: "#/components/responses/Error" }
@@ -685,7 +690,12 @@ paths:
     post:
       tags: [sessions]
       operationId: sendMessage
-      description: "[C] route. Starts an agent run. Rejected if a run is already active (`run_active`) or the admission check fails (`context_exceeded`)."
+      description: |
+        [C] route. Starts an agent run. Rejected if a run is already active (`run_active`) or the admission check fails (`context_exceeded`).
+        `file_refs` are attachments (PR-3.4): upload the file first, then reference its immutable version. Every version must belong
+        to a file in the session's workbench (otherwise 422 `validation_failed`). The user transcript entry stores them as
+        `message.attachments` (version_id, file_id, version, name, path, media_type, size, sha256) plus a text block for the model,
+        and the run records `used` lineage edges to them (ticket 18).
       parameters: [ { $ref: "#/components/parameters/IdempotencyKey" } ]
       requestBody:
         required: true
@@ -697,12 +707,12 @@ paths:
               additionalProperties: false
               properties:
                 text: { type: string, minLength: 1, maxLength: 100000 }
-                file_refs: { type: array, maxItems: 20, items: { type: object, required: [version_id], properties: { version_id: { $ref: "#/components/schemas/Uuid" } } } }
+                file_refs: { type: array, maxItems: 20, items: { type: object, required: [version_id], additionalProperties: false, properties: { version_id: { $ref: "#/components/schemas/Uuid" } } } }
       responses:
         "202": { description: Run created, content: { application/json: { schema: { $ref: "#/components/schemas/AgentRun" } } } }
         "403": { $ref: "#/components/responses/Error" }
         "409": { description: "`run_active` or `context_exceeded`", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
-        "422": { description: "`config_invalid`", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+        "422": { description: "`config_invalid`, or `validation_failed` for an invalid `file_refs` entry", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
   /api/v1/agent-runs/{runId}:
     parameters: [ { $ref: "#/components/parameters/RunId" } ]
     get:
@@ -820,6 +830,11 @@ paths:
     get:
       tags: [lineage]
       operationId: getFileVersionLineage
+      description: |
+        Causes of a file version, breadth first to `depth` hops along effect → cause edges (data-model §7). Visible node keys are
+        `<entity_type>:<id>`; nodes in workbenches the caller can't read are redacted references, never expanded (ADR-020; grants
+        extend visibility in ticket 25). Agent runs and tool executions are visible only to the run's user (chat sessions are private).
+        An unreadable root is 404. At most 500 nodes (`truncated`).
       responses:
         "200": { description: Lineage graph, content: { application/json: { schema: { $ref: "#/components/schemas/LineageGraph" } } } }
         "404": { $ref: "#/components/responses/Error" }
@@ -835,6 +850,7 @@ paths:
     get:
       tags: [lineage]
       operationId: getAgentRunLineage
+      description: Like file lineage, plus the run's own tool executions (`executed_in`) and outputs (`generated_by`) pointing at the root.
       responses:
         "200": { description: Lineage graph, content: { application/json: { schema: { $ref: "#/components/schemas/LineageGraph" } } } }
   /api/v1/lineage/python-executions/{executionId}:
@@ -1275,7 +1291,8 @@ components:
     ContentUrl:
       type: object
       required: [url, expires_at]
-      properties: { url: { type: string, format: uri }, expires_at: { type: string, format: date-time } }
+      description: Preview URLs are absolute (content origin). Download links are root-relative (`/api/v1/downloads/{token}`), so the browser redeems them through the app origin's API path.
+      properties: { url: { type: string, format: uri-reference }, expires_at: { type: string, format: date-time } }
 
     Session:
       type: object
@@ -1389,6 +1406,7 @@ components:
       required: [root, nodes, edges]
       properties:
         root: { type: string }
+        truncated: { type: boolean, description: "True when the 500-node budget cut the graph short. Causes (configuration snapshot first) are kept before the root's own effects." }
         nodes: { type: array, items: { $ref: "#/components/schemas/LineageNode" } }
         edges:
           type: array

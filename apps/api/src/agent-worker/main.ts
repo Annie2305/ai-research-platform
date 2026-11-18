@@ -2,6 +2,7 @@ import { createRedis } from "../agent/redis.ts";
 import { ConfigError } from "../config.ts";
 import { createPool } from "../db/pool.ts";
 import { loadWorkerConfig } from "./config.ts";
+import { configureStorage, storageSetupFromEnv } from "../storage/default.ts";
 import { runnerDeps, startAgentWorker } from "./worker.ts";
 
 /**
@@ -12,6 +13,7 @@ import { runnerDeps, startAgentWorker } from "./worker.ts";
 let config;
 try {
   config = loadWorkerConfig();
+  configureStorage(storageSetupFromEnv()); // file tools read and write through Unified File Storage
 } catch (e) {
   if (e instanceof ConfigError) {
     console.error(`agent-worker: ${e.message}`);

@@ -10,7 +10,7 @@ A multi-workbench agentic research platform built on the Pi agent runtime.
 
 ## Current phase
 
-**Phase 2: Backend and Pi agent.** Identity, workbenches, chat, model configuration and the Library API run on the real API (`apps/api`, PostgreSQL/Redis). File workflows still use the stateful mock API. **Synthetic data only.**
+**Phase 3: Unified file storage** (starting with ticket 15; Phase 2 exited on 2026-11-14). Identity, workbenches, chat, model configuration, the Library and file workflows run on the real API (`apps/api`, PostgreSQL/Redis). File versions are durably staged in PostgreSQL and checksum-verified on read. S3 placement, isolated previews, grants and lineage follow in later tickets. **Synthetic data only.**
 
 ## Development
 
@@ -30,11 +30,14 @@ npm run dev:web       # web app on :3000 (proxies /api to the mock)
 
 The web app proxies `/api`. Routes the real API implements (`REAL_API_ROUTES` in `apps/web/next.config.ts`) go to
 `PLATFORM_API_URL` when it's set; the rest go to the mock at `MOCK_API_URL`. Both backends seed the same users and
-workbenches with the same IDs (`DEV_SEED` in `@arp/shared-types`), so seeded workbenches show their mock files and chats.
-A workbench created on the real API has no files or chats in the mock yet.
+workbenches with the same IDs (`DEV_SEED` in `@arp/shared-types`). Real workbenches start with an empty file tree;
+mock fixture files are separate. File metadata, bytes, preview tokens and download links always go to the same backend.
+With `PLATFORM_API_URL` set, point `NEXT_PUBLIC_CONTENT_ORIGIN` at the real API's content origin (below) so the app's
+CSP allows its preview frames.
 
-**With Docker:** `docker compose up --build` starts PostgreSQL, Redis, a one-shot migrate-and-seed job and the API on
-`:8080`. Then run the mock on another port and point the web app at both:
+**With Docker:** `docker compose up --build` starts PostgreSQL, Redis, an S3-compatible store (SeaweedFS) with a
+one-shot bucket job, a one-shot migrate-and-seed job, the job-worker and the API on `:8080` (`ARP_API_PORT` changes
+the host port). Then run the mock on another port and point the web app at both:
 
 ```sh
 MOCK_API_PORT=8090 npm run dev:mock
@@ -48,6 +51,7 @@ npm run db:local -w @arp/api -- start             # throwaway server on :55432, 
 export DATABASE_URL=postgres://postgres@127.0.0.1:55432/arp DEPLOYMENT_ENV=local
 npm run db:migrate -w @arp/api && npm run db:seed -w @arp/api
 AUTH_MODE=dev DEV_AUTH_DEFAULT_USER=researcher npm run dev:api   # API on :8080
+npm run job-worker -w @arp/api                    # optional: packs staged files (same DATABASE_URL and storage env)
 # then the mock and web commands above
 npm run db:local -w @arp/api -- stop
 ```
@@ -82,6 +86,87 @@ without a snapshot can't start runs (`config_invalid`).
   `google-generative-ai` with `secret_ref: "env:MODEL_SECRET_GOOGLE"`. An opt-in test drives Gemma 4 through the whole path:
   `ARP_LIVE_GOOGLE=1 GOOGLE_API_KEY=… npm test -w @arp/api -- live-google`. Provider requests that fail before any
   output (Gemma 4 returns HTTP 500 on roughly 40% of first attempts) are retried up to 3 times; agent runs never are.
+
+### File storage (ticket 15)
+
+Owners and editors can upload, edit, rename, move, copy, delete and restore file versions. Viewers can read and
+download. Versions and staged bytes commit atomically in PostgreSQL; a successful response means the bytes are durable.
+Reads verify SHA-256. File IDs survive rename/move, and soft deletion retains historical versions for members.
+Concurrent writes allocate consecutive versions under a file row lock; stale UI saves return `version_conflict`.
+
+The Library publishes `list_files`, `read_file`, `write_file` and `search_files` (1.0.0). Enable them explicitly in a saved
+snapshot. Each invocation rechecks permissions and stays inside its run's workbench, including when the caller belongs
+to other workbenches. Tool inputs and outputs use logical paths and IDs. UTF-8 `write_file` is limited to 1 MiB;
+uploads and UI saves to 50 MiB.
+Resource grants (ticket 25) are not implemented on the real backend yet; its shared listing is empty.
+
+### Lineage and chat attachments (ticket 18)
+
+Every agent run records lineage (insert-only `lineage_edges`, effect → cause): `configured_by` its configuration
+snapshot, `used` for each version it reads with `read_file` and each attachment, `executed_in` for its tool
+executions; an agent-written version is `generated_by` the run and `derived_from` every version the run used before
+the write. Copies and restores record `copied_from` / `restored_from`. Edges reference immutable version IDs, so
+renaming, moving, deleting or packing an input never changes a trace. `GET /api/v1/lineage/files/{versionId}` and
+`/lineage/agent-runs/{runId}` (`depth` 1–10, default 3) return the graph; nodes in workbenches the caller can't read are
+redacted references (`rdx_…`, HMAC with `LINEAGE_REDACTION_KEY`, required outside local/ci; a development default is
+used in local/ci) and are never expanded. Chat sessions are private, so runs and tool executions are visible only to
+the run's user; colleagues see them as redacted references. Graphs stop at 500 nodes (`truncated: true`), keeping the
+configuration snapshot and other causes first.
+
+Chat attachments: upload the file into the workbench, then send `file_refs: [{ version_id }]` with the message. The
+versions must belong to the session's workbench. The user transcript entry pins them as `message.attachments` (for the
+UI, ticket 43) and adds a text block with logical paths and IDs that the agent can pass to `read_file`.
+
+### Content origin, previews and download links (ticket 17)
+
+The API process runs a second listener, the **content origin**, which serves only `GET /p/{token}`. HTML, SVG, PNG
+and JPEG previews come from it with a script-free CSP sandbox (`frame-ancestors` = the app origin), `nosniff` and
+`no-referrer`; images are served only after a magic-byte check. It never reads cookies: the 5-minute preview token is
+the only credential, and every fetch re-authorises the token's user. All API-origin bytes stay attachments (active
+types as `application/octet-stream`). `POST …/download-link` returns a root-relative, single-use link bound to the
+user and version, re-authorised at redemption. Only token hashes are stored; the job-worker purges expired ones.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `CONTENT_PORT` | 8081 | Content listener port (must differ from `API_PORT`) |
+| `CONTENT_ORIGIN` | `http://localhost:<CONTENT_PORT>` | Public origin used in preview URLs; in production a separate registrable domain |
+| `APP_ORIGIN` | `http://localhost:3000` | Origin allowed to frame previews; must differ from `CONTENT_ORIGIN` |
+
+In the local preview the mock already uses 8081, so start the real API with `CONTENT_PORT=8091` and the web app with
+`NEXT_PUBLIC_CONTENT_ORIGIN=http://localhost:8091`. Compose publishes it on `ARP_CONTENT_PORT` (default 8081).
+
+### Object storage and packing (ticket 16)
+
+Small versions (below `STORAGE_MIN_OBJECT_BYTES + STORAGE_OBJECT_MARGIN_BYTES`, default 256 KiB + 32 KiB) commit with
+their bytes staged in PostgreSQL and are readable at once. The **job-worker** packs each workbench's staged versions,
+oldest first, into one S3 object of at least that size (never mixing workbenches), reads it back, verifies it, flips
+the versions to packed in one transaction and then deletes the staged bytes. Larger versions are uploaded and verified
+as standalone objects before their metadata commits. Every read verifies SHA-256; packed reads are ranged GETs.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `STORAGE_BACKEND` | `filesystem` | `s3`, or `filesystem` (a directory standing in for S3; only with `DEPLOYMENT_ENV` local/ci) |
+| `S3_BUCKET`, `S3_REGION`, `S3_ENDPOINT`, `S3_FORCE_PATH_STYLE` | —, `us-east-1`, AWS, `false` | S3 target; credentials come from the AWS default chain (`AWS_ACCESS_KEY_ID`… or the platform's role) |
+| `STORAGE_FS_ROOT` | `<tmp>/arp-object-store` | Filesystem store directory |
+| `STORAGE_MIN_OBJECT_BYTES`, `STORAGE_OBJECT_MARGIN_BYTES` | 262144, 32768 | Minimum object size and safety margin; also the standalone threshold |
+| `STORAGE_PACK_MAX_BYTES` | 64 MiB | Largest pack |
+| `STORAGE_STAGING_MAX_BYTES`, `STORAGE_STAGING_WORKBENCH_MAX_BYTES` | 2 GiB, 256 MiB | Staging capacity; beyond it small writes get retryable 503 `staging_capacity_exceeded` |
+| `STORAGE_RETENTION_SLA_SECONDS` | 86400 | Staged age that raises the `retention_sla_breached` alert (the fallback, F-05, is still open) |
+| `STORAGE_ORPHAN_GRACE_SECONDS` | 3600 | Age at which an uncommitted upload is an orphan for GC |
+| `STORAGE_PACK_INTERVAL_MS` | 10000 | job-worker pass interval |
+
+Set the **same storage values for the API, agent-worker and job-worker**. Every job-worker pass logs a JSON
+`storage metrics` line (backlog versions/bytes, oldest staged age, staging utilisation, orphans, damaged staged
+versions); alerts (`staging_capacity_high` at 80 %, `retention_sla_breached`, `orphaned_objects`,
+`staged_bytes_damaged`) are logged at `warn`. Only workbenches whose staged backlog can fill a pack are tried, and
+each pass re-verifies 32 staged versions (rolling), so damaged staged bytes are found even when no pack is due. Development
+defaults are documented here because the spec leaves them open; production values need storage-policy approval.
+
+**Tests.** `TEST_S3_ENDPOINT=http://127.0.0.1:58333 AWS_ACCESS_KEY_ID=… AWS_SECRET_ACCESS_KEY=… npm test -w @arp/api`
+runs the API suite against S3 (a fresh bucket per run), for example a SeaweedFS container:
+`docker run -d -p 127.0.0.1:58333:8333 chrislusf/seaweedfs:3.97 server -s3 -dir=/data -volume.max=200`. Without it,
+objects go to a throwaway directory. `apps/api/scripts/compose-storage-sigkill.sh` is the Compose-level AC-07 test:
+it SIGKILLs the job-worker container mid-pack and verifies every committed version after a restart.
 
 ### Library API (tickets 30–31)
 

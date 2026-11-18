@@ -669,6 +669,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
+        /** @description Bound to (user, version, `download`), single use, valid for 5 minutes, re-authorised at redemption. Only the token's SHA-256 is stored. */
         post: operations["createDownloadLink"];
         delete?: never;
         options?: never;
@@ -685,7 +686,7 @@ export interface paths {
             };
             cookie?: never;
         };
-        /** @description Re-authorises the token's user at redemption (ADR-009). Single use. Always an attachment. */
+        /** @description Re-authorises the token's user at redemption (ADR-009). Single use. Always an attachment. An unknown, used, expired or no-longer-authorised token is 404. */
         get: operations["redeemDownload"];
         put?: never;
         post?: never;
@@ -810,7 +811,13 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** @description [C] route. Starts an agent run. Rejected if a run is already active (`run_active`) or the admission check fails (`context_exceeded`). */
+        /**
+         * @description [C] route. Starts an agent run. Rejected if a run is already active (`run_active`) or the admission check fails (`context_exceeded`).
+         *     `file_refs` are attachments (PR-3.4): upload the file first, then reference its immutable version. Every version must belong
+         *     to a file in the session's workbench (otherwise 422 `validation_failed`). The user transcript entry stores them as
+         *     `message.attachments` (version_id, file_id, version, name, path, media_type, size, sha256) plus a text block for the model,
+         *     and the run records `used` lineage edges to them (ticket 18).
+         */
         post: operations["sendMessage"];
         delete?: never;
         options?: never;
@@ -1038,6 +1045,12 @@ export interface paths {
             };
             cookie?: never;
         };
+        /**
+         * @description Causes of a file version, breadth first to `depth` hops along effect → cause edges (data-model §7). Visible node keys are
+         *     `<entity_type>:<id>`; nodes in workbenches the caller can't read are redacted references, never expanded (ADR-020; grants
+         *     extend visibility in ticket 25). Agent runs and tool executions are visible only to the run's user (chat sessions are private).
+         *     An unreadable root is 404. At most 500 nodes (`truncated`).
+         */
         get: operations["getFileVersionLineage"];
         put?: never;
         post?: never;
@@ -1078,6 +1091,7 @@ export interface paths {
             };
             cookie?: never;
         };
+        /** @description Like file lineage, plus the run's own tool executions (`executed_in`) and outputs (`generated_by`) pointing at the root. */
         get: operations["getAgentRunLineage"];
         put?: never;
         post?: never;
@@ -1536,8 +1550,9 @@ export interface components {
             files?: components["schemas"]["File"][];
             next_cursor?: string | null;
         };
+        /** @description Preview URLs are absolute (content origin). Download links are root-relative (`/api/v1/downloads/{token}`), so the browser redeems them through the app origin's API path. */
         ContentUrl: {
-            /** Format: uri */
+            /** Format: uri-reference */
             url: string;
             /** Format: date-time */
             expires_at: string;
@@ -1676,6 +1691,8 @@ export interface components {
         };
         LineageGraph: {
             root: string;
+            /** @description True when the 500-node budget cut the graph short. Causes (configuration snapshot first) are kept before the root's own effects. */
+            truncated?: boolean;
             nodes: components["schemas"]["LineageNode"][];
             edges: {
                 source: string;
@@ -2772,7 +2789,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Name and path matches */
+            /** @description Name and path matches, ordered by path; at most 200. */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -2990,6 +3007,15 @@ export interface operations {
                     "application/json": components["schemas"]["Error"];
                 };
             };
+            /** @description `staging_capacity_exceeded` (retryable) */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
         };
     };
     copyFile: {
@@ -3020,6 +3046,15 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["FileVersion"];
+                };
+            };
+            /** @description `staging_capacity_exceeded` (retryable) */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
                 };
             };
         };
@@ -3087,6 +3122,15 @@ export interface operations {
                 };
             };
             403: components["responses"]["Error"];
+            /** @description `staging_capacity_exceeded` (retryable) */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
         };
     };
     createPreviewToken: {
@@ -3143,6 +3187,7 @@ export interface operations {
                     "application/json": components["schemas"]["ContentUrl"];
                 };
             };
+            404: components["responses"]["Error"];
         };
     };
     redeemDownload: {
@@ -3386,7 +3431,7 @@ export interface operations {
                     "application/json": components["schemas"]["Error"];
                 };
             };
-            /** @description `config_invalid` */
+            /** @description `config_invalid`, or `validation_failed` for an invalid `file_refs` entry */
             422: {
                 headers: {
                     [name: string]: unknown;

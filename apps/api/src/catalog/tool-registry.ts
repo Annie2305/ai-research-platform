@@ -1,18 +1,19 @@
 import type { PlatformTool } from "@arp/agent-runtime";
+import { Files } from "../files/files.ts";
 import type pg from "pg";
 import { builtinTool, type BuiltinToolOptions } from "./builtin-tools.ts";
 import { RunConfigError } from "../agent-config/agent-config.ts";
 import { presetBase, presetDefinition, presetInputValidator, type PresetRow } from "../library/presets.ts";
 import { authorize, type WorkbenchAction } from "../workbench/authorization.ts";
 
-interface Context { userId: string; workbenchId: string }
-type Db = Pick<pg.Pool, "query">;
+interface Context { userId: string; workbenchId: string; runId?: string }
+type Db = pg.Pool;
 type ToolRow = PresetRow & { tool_id: string; version: string; kind: string; name: string; description: string; required_permission: WorkbenchAction; status: string; owner_workbench_id: string | null };
 
 // Dispatchers are platform code; Library data cannot register a handler. Script arrives with the Phase 5 sandbox.
 const HANDLERS = Object.freeze({
   builtin: async (db: Db, row: ToolRow, context: Context, options: BuiltinToolOptions): Promise<PlatformTool> => {
-    const tool = builtinTool(row.tool_id, row.version, options);
+    const tool = builtinTool(row.tool_id, row.version, { ...options, fileContext: { files: new Files(db), ...context } });
     if (!tool) throw new RunConfigError(`tool ${row.tool_id} ${row.version} has no builtin handler`);
     return { ...tool, toolId: row.tool_id, execute: async (args, ctx) => {
       await authorize(db, context.userId, context.workbenchId, row.required_permission);

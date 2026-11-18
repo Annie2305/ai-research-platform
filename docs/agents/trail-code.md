@@ -61,7 +61,7 @@ Before compaction or a handoff, append a short checkpoint to the active ticket's
 - Other agents' files to leave alone:
 ```
 
-On resuming, read the ticket's latest checkpoint, implementation-handoff §2,
+On resuming, read the ticket's latest checkpoint, docs/conventions.md,
 and the relevant map entries. Check the working tree before editing; a
 checkpoint records past observations, not a guarantee of the current state.
 Keep durable decisions in the existing ADR/spec documents rather than copying

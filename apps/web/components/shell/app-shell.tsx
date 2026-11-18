@@ -1,28 +1,46 @@
 "use client";
 
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
+import { createPortal } from "react-dom";
 import { FocusScope } from "@radix-ui/react-focus-scope";
 import { Group, Panel, Separator, useDefaultLayout, usePanelRef, type PanelImperativeHandle } from "react-resizable-panels";
-import { ChevronDown, ChevronUp, FolderTree, Maximize2, MessageSquare, Minimize2, PanelLeftClose, PanelRightClose } from "lucide-react";
-import { ThemeSwitch } from "@/components/shell/theme-switch";
+import { ChevronDown, ChevronUp, FolderTree, Maximize2, MessageSquare, Minimize2, MoreHorizontal, PanelLeftClose, PanelRightClose } from "lucide-react";
+import { ThemeSwitch, useDarkMode } from "@/components/shell/theme-switch";
 import { Button } from "@/components/ui/button";
+import { DropdownMenu, DropdownMenuCheckboxItem, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { safeStorage, storageKeys } from "@/lib/browser-storage";
+import { useCompactLayout } from "@/lib/compact-layout";
+import { cn } from "@/lib/utils";
 
 /**
- * Three-column resizable layout (PR-6.1): File Explorer 20% · Result Viewer 45% · AI Chat 35%.
+ * Three-column resizable layout (PR-6.1): File Explorer 20% · Result Viewer 45% · Chat 35%.
  * All panels resize; Explorer and Chat collapse; the Result Viewer has a fullscreen mode.
  * The left column stacks the file tree over the chat thread list (resizable; the thread list collapses to its header).
  * Layout is remembered per user in this browser (PR-6.2).
  * Sizes are strings: in react-resizable-panels v4 bare numbers mean pixels.
+ *
+ * Below COMPACT_BREAKPOINT_PX (HC-02) the same content shows one pane at a time behind Files/Results/Chat tabs,
+ * and secondary header actions move into a "More actions" menu. Pane content is rendered once through portals
+ * into stable nodes that are moved between layouts, so crossing the breakpoint never remounts open files,
+ * unsaved edits or chat drafts.
  */
+export interface HeaderAction {
+  label: string;
+  onSelect: () => void;
+}
+
 interface Props {
   userId: string;
   topBar: ReactNode;
+  /** Secondary actions: header buttons on desktop, "More actions" menu items in the compact layout. */
+  actions?: HeaderAction[];
   explorer: ReactNode;
   /** Chat thread list, shown under the file tree in the left column. */
   threads: ReactNode;
   viewer: ReactNode;
   chat: ReactNode;
+  /** The compact layout switches to Results whenever this count increases (a file was opened). */
+  revealViewer?: number;
 }
 
 const PANEL_IDS = ["explorer", "viewer", "chat"];
@@ -30,7 +48,38 @@ const SIDEBAR_PANEL_IDS = ["files", "threads"];
 /** Height of a panel header (h-9); the thread list collapses to exactly this. Numbers are pixels in v4. */
 const HEADER_PX = 36;
 
-export function AppShell({ userId, topBar, explorer, threads, viewer, chat }: Props) {
+type PaneId = "explorer" | "viewer" | "chat";
+const PANES: Array<{ id: PaneId; label: string }> = [
+  { id: "explorer", label: "Files" },
+  { id: "viewer", label: "Results" },
+  { id: "chat", label: "Chat" },
+];
+
+type Slots = Record<"explorer" | "threads" | "viewer" | "chat", HTMLDivElement>;
+
+function createSlots(): Slots | null {
+  if (typeof document === "undefined") return null;
+  const make = () => {
+    const node = document.createElement("div");
+    node.style.display = "contents";
+    return node;
+  };
+  return { explorer: make(), threads: make(), viewer: make(), chat: make() };
+}
+
+/** Mounts a stable content node wherever the current layout puts it. */
+function Slot({ node }: { node: HTMLDivElement | undefined }) {
+  const ref = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    if (ref.current && node && node.parentElement !== ref.current) ref.current.appendChild(node);
+  });
+  return <div ref={ref} className="contents" />;
+}
+
+export function AppShell({ userId, topBar, actions = [], explorer, threads, viewer, chat, revealViewer }: Props) {
+  const compact = useCompactLayout();
+  const theme = useDarkMode();
+  const [slots] = useState(createSlots);
   const explorerRef = usePanelRef();
   const chatRef = usePanelRef();
   const threadsRef = usePanelRef();
@@ -38,9 +87,12 @@ export function AppShell({ userId, topBar, explorer, threads, viewer, chat }: Pr
   const [explorerCollapsed, setExplorerCollapsed] = useState(false);
   const [chatCollapsed, setChatCollapsed] = useState(false);
   const [viewerFullscreen, setViewerFullscreen] = useState(false);
+  const [pane, setPane] = useState<PaneId>("explorer");
   const shellRef = useRef<HTMLDivElement>(null);
   const viewerRef = useRef<HTMLElement>(null);
   const fullscreenButtonRef = useRef<HTMLButtonElement>(null);
+  const paneTabRefs = useRef<Partial<Record<PaneId, HTMLButtonElement | null>>>({});
+  const pendingMenuAction = useRef<(() => void) | null>(null);
 
   const { defaultLayout, onLayoutChanged } = useDefaultLayout({
     id: storageKeys.layout(userId),
@@ -52,6 +104,10 @@ export function AppShell({ userId, topBar, explorer, threads, viewer, chat }: Pr
     panelIds: SIDEBAR_PANEL_IDS,
     storage: safeStorage,
   });
+
+  useEffect(() => {
+    if (revealViewer) setPane("viewer");
+  }, [revealViewer]);
 
   useEffect(() => {
     if (!viewerFullscreen) return;
@@ -86,7 +142,8 @@ export function AppShell({ userId, topBar, explorer, threads, viewer, chat }: Pr
       }
       fullscreenButtonRef.current?.focus();
     };
-  }, [viewerFullscreen]);
+    // Re-run on a layout change: the viewer then sits in a different subtree.
+  }, [viewerFullscreen, compact]);
 
   const toggle = (ref: React.RefObject<PanelImperativeHandle | null>) => {
     const p = ref.current;
@@ -95,138 +152,249 @@ export function AppShell({ userId, topBar, explorer, threads, viewer, chat }: Pr
     else p.collapse();
   };
 
-  return (
-    <div ref={shellRef} className="flex h-screen flex-col bg-background text-foreground">
-      <header className="flex h-12 shrink-0 items-center gap-3 border-b px-3">
-        {topBar}
-        <div className="ml-auto flex items-center gap-1">
-          <ThemeSwitch />
-          <Button
-            variant="ghost"
-            size="icon"
-            aria-label={explorerCollapsed ? "Show File Explorer" : "Hide File Explorer"}
-            aria-pressed={!explorerCollapsed}
-            onClick={() => toggle(explorerRef)}
-          >
-            <FolderTree className="size-4" aria-hidden />
-          </Button>
-          <Button
-            variant="ghost"
-            size="icon"
-            aria-label={chatCollapsed ? "Show AI Chat" : "Hide AI Chat"}
-            aria-pressed={!chatCollapsed}
-            onClick={() => toggle(chatRef)}
-          >
-            <MessageSquare className="size-4" aria-hidden />
-          </Button>
-        </div>
-      </header>
+  const selectPane = (id: PaneId, focus = false) => {
+    setPane(id);
+    if (focus) paneTabRefs.current[id]?.focus();
+  };
+  const onPaneKey = (e: ReactKeyboardEvent) => {
+    const index = PANES.findIndex((p) => p.id === pane);
+    const keys: Record<string, number> = { ArrowRight: index + 1, ArrowLeft: index - 1, Home: 0, End: PANES.length - 1 };
+    const next = e.key in keys ? PANES[(keys[e.key]! + PANES.length) % PANES.length] : undefined;
+    if (!next) return;
+    e.preventDefault();
+    selectPane(next.id, true);
+  };
 
-      <Group
-        id="main-layout"
-        className="min-h-0 flex-1"
-        defaultLayout={defaultLayout}
-        onLayoutChanged={onLayoutChanged}
+  const viewerSection = (
+    <FocusScope asChild trapped={viewerFullscreen} loop={viewerFullscreen}
+      onMountAutoFocus={(event) => event.preventDefault()}
+      onUnmountAutoFocus={(event) => event.preventDefault()}
+    >
+      <section
+        ref={viewerRef}
+        role={viewerFullscreen ? "dialog" : "region"}
+        aria-modal={viewerFullscreen ? true : undefined}
+        data-testid="panel-viewer"
+        aria-label="Result Viewer"
+        className={
+          viewerFullscreen
+            ? "fixed inset-0 z-50 flex flex-col bg-background"
+            : "flex h-full flex-col"
+        }
       >
-        <Panel
-          id="explorer"
-          panelRef={explorerRef}
-          defaultSize="20%"
-          minSize="12%"
-          collapsible
-          collapsedSize="0%"
-          onResize={(size) => setExplorerCollapsed(size.asPercentage === 0)}
-        >
-          <div data-testid="panel-explorer" className="h-full">
-            <Group
-              id="sidebar-layout"
-              orientation="vertical"
-              className="h-full"
-              defaultLayout={sidebarLayout.defaultLayout}
-              onLayoutChanged={sidebarLayout.onLayoutChanged}
-            >
-              <Panel id="files" defaultSize="62%" minSize="25%">
-                <PanelFrame title="File Explorer" onCollapse={() => explorerRef.current?.collapse()} collapseIcon="left">
-                  {explorer}
-                </PanelFrame>
-              </Panel>
-              <Separator className="h-px bg-border transition-colors hover:bg-ring data-[separator=active]:bg-ring" aria-label="Resize Chat threads" />
-              <Panel
-                id="threads"
-                panelRef={threadsRef}
-                defaultSize="38%"
-                minSize="15%"
-                collapsible
-                collapsedSize={HEADER_PX}
-                onResize={(size) => setThreadsCollapsed(size.inPixels <= HEADER_PX + 1)}
-              >
-                <section aria-label="Chat threads" data-testid="panel-threads" className="flex h-full flex-col">
-                  <PanelHeader title="Chat threads">
-                    <Button
-                      variant="ghost"
-                      size="icon-sm"
-                      aria-label={threadsCollapsed ? "Expand Chat threads" : "Collapse Chat threads"}
-                      aria-expanded={!threadsCollapsed}
-                      onClick={() => toggle(threadsRef)}
-                    >
-                      {threadsCollapsed ? <ChevronUp className="size-4" aria-hidden /> : <ChevronDown className="size-4" aria-hidden />}
-                    </Button>
-                  </PanelHeader>
-                  {!threadsCollapsed && <div className="min-h-0 flex-1 overflow-auto">{threads}</div>}
-                </section>
-              </Panel>
-            </Group>
-          </div>
-        </Panel>
-        <Separator className="w-px bg-border transition-colors hover:bg-ring data-[separator=active]:bg-ring" aria-label="Resize File Explorer" />
-        <Panel id="viewer" defaultSize="45%" minSize="25%">
-          <FocusScope asChild trapped={viewerFullscreen} loop={viewerFullscreen}
-            onMountAutoFocus={(event) => event.preventDefault()}
-            onUnmountAutoFocus={(event) => event.preventDefault()}
+        <PanelHeader title="Result Viewer">
+          <Button
+            ref={fullscreenButtonRef}
+            variant="ghost"
+            size="icon-sm"
+            aria-label={viewerFullscreen ? "Exit fullscreen" : "Fullscreen"}
+            aria-pressed={viewerFullscreen}
+            onClick={() => setViewerFullscreen((f) => !f)}
           >
-            <section
-              ref={viewerRef}
-              role={viewerFullscreen ? "dialog" : "region"}
-              aria-modal={viewerFullscreen ? true : undefined}
-              data-testid="panel-viewer"
-              aria-label="Result Viewer"
-              className={
-                viewerFullscreen
-                  ? "fixed inset-0 z-50 flex flex-col bg-background"
-                  : "flex h-full flex-col"
-              }
-            >
-              <PanelHeader title="Result Viewer">
-                <Button
-                  ref={fullscreenButtonRef}
-                  variant="ghost"
-                  size="icon-sm"
-                  aria-label={viewerFullscreen ? "Exit fullscreen" : "Fullscreen"}
-                  aria-pressed={viewerFullscreen}
-                  onClick={() => setViewerFullscreen((f) => !f)}
-                >
-                  {viewerFullscreen ? <Minimize2 className="size-4" aria-hidden /> : <Maximize2 className="size-4" aria-hidden />}
-                </Button>
-              </PanelHeader>
-              <div className="min-h-0 flex-1 overflow-auto">{viewer}</div>
-            </section>
-          </FocusScope>
-        </Panel>
-        <Separator className="w-px bg-border transition-colors hover:bg-ring data-[separator=active]:bg-ring" aria-label="Resize AI Chat" />
-        <Panel
-          id="chat"
-          panelRef={chatRef}
-          defaultSize="35%"
-          minSize="20%"
-          collapsible
-          collapsedSize="0%"
-          onResize={(size) => setChatCollapsed(size.asPercentage === 0)}
+            {viewerFullscreen ? <Minimize2 className="size-4" aria-hidden /> : <Maximize2 className="size-4" aria-hidden />}
+          </Button>
+        </PanelHeader>
+        <div className="min-h-0 flex-1 overflow-auto">{viewer}</div>
+      </section>
+    </FocusScope>
+  );
+
+  const threadsSection = (
+    <section aria-label="Threads" data-testid="panel-threads" className="flex h-full flex-col">
+      <PanelHeader title="Threads">
+        <Button
+          variant="ghost"
+          size="icon-sm"
+          aria-label={threadsCollapsed ? "Expand Threads" : "Collapse Threads"}
+          aria-expanded={!threadsCollapsed}
+          onClick={() => (compact ? setThreadsCollapsed((c) => !c) : toggle(threadsRef))}
         >
-          <PanelFrame title="AI Chat" testId="panel-chat" onCollapse={() => chatRef.current?.collapse()} collapseIcon="right">
-            {chat}
-          </PanelFrame>
-        </Panel>
-      </Group>
+          {threadsCollapsed ? <ChevronUp className="size-4" aria-hidden /> : <ChevronDown className="size-4" aria-hidden />}
+        </Button>
+      </PanelHeader>
+      {!threadsCollapsed && <div className="min-h-0 flex-1 overflow-auto"><Slot node={slots?.threads} /></div>}
+    </section>
+  );
+
+  // One header tree for both layouts, so topBar (switcher, dialogs and their state) never remounts.
+  const header = (
+    <header className={cn("flex h-12 shrink-0 items-center border-b px-3", compact ? "gap-2" : "gap-3")}>
+      {!compact && <span className="shrink-0 text-sm font-semibold">AI Research Platform</span>}
+      <div className={compact ? "flex min-w-0 items-center gap-2 [&_button]:min-w-0" : "contents"}>{topBar}</div>
+      {!compact && actions.map((action) => (
+        <Button key={action.label} variant="ghost" data-shell-action={action.label} onClick={action.onSelect}>{action.label}</Button>
+      ))}
+      <div className={cn("ml-auto flex items-center", compact ? "shrink-0" : "gap-1")}>
+        {compact ? (
+          <DropdownMenu>
+            <DropdownMenuTrigger asChild>
+              <Button variant="ghost" size="icon" aria-label="More actions" data-shell-action-menu="">
+                <MoreHorizontal className="size-4" aria-hidden />
+              </Button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent
+              align="end"
+              onCloseAutoFocus={() => {
+                // Open a dialog only after focus is back on the trigger, so closing the dialog returns there.
+                const run = pendingMenuAction.current;
+                pendingMenuAction.current = null;
+                if (run) setTimeout(run, 0);
+              }}
+            >
+              {actions.map((action) => (
+                <DropdownMenuItem key={action.label} onSelect={() => { pendingMenuAction.current = action.onSelect; }}>
+                  {action.label}
+                </DropdownMenuItem>
+              ))}
+              {actions.length > 0 && <DropdownMenuSeparator />}
+              <DropdownMenuCheckboxItem checked={theme.dark} onCheckedChange={theme.toggle}>Dark mode</DropdownMenuCheckboxItem>
+            </DropdownMenuContent>
+          </DropdownMenu>
+        ) : (
+          <>
+            <ThemeSwitch dark={theme.dark} onToggle={theme.toggle} />
+            <Button
+              variant="ghost"
+              size="icon"
+              aria-label={explorerCollapsed ? "Show File Explorer" : "Hide File Explorer"}
+              aria-pressed={!explorerCollapsed}
+              onClick={() => toggle(explorerRef)}
+            >
+              <FolderTree className="size-4" aria-hidden />
+            </Button>
+            <Button
+              variant="ghost"
+              size="icon"
+              aria-label={chatCollapsed ? "Show Chat" : "Hide Chat"}
+              aria-pressed={!chatCollapsed}
+              onClick={() => toggle(chatRef)}
+            >
+              <MessageSquare className="size-4" aria-hidden />
+            </Button>
+          </>
+        )}
+      </div>
+    </header>
+  );
+
+  return (
+    <div ref={shellRef} className="flex h-dvh flex-col overflow-hidden bg-background text-foreground">
+      {header}
+
+      {compact ? (
+        <>
+          <div role="tablist" aria-label="Workspace panes" className="flex shrink-0 border-b" onKeyDown={onPaneKey}>
+            {PANES.map((p) => (
+              <button
+                key={p.id}
+                ref={(el) => { paneTabRefs.current[p.id] = el; }}
+                type="button"
+                role="tab"
+                id={`pane-tab-${p.id}`}
+                aria-controls={`pane-${p.id}`}
+                aria-selected={pane === p.id}
+                tabIndex={pane === p.id ? 0 : -1}
+                onClick={() => selectPane(p.id)}
+                className={cn(
+                  "flex-1 border-b-2 px-3 py-2 text-sm outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset",
+                  pane === p.id ? "border-primary font-medium text-foreground" : "border-transparent text-muted-foreground hover:text-foreground",
+                )}
+              >
+                {p.label}
+              </button>
+            ))}
+          </div>
+          <div className="relative min-h-0 flex-1">
+            <div role="tabpanel" id="pane-explorer" aria-labelledby="pane-tab-explorer" hidden={pane !== "explorer"} className="h-full">
+              <PanelFrame title="File Explorer" testId="panel-explorer"><Slot node={slots?.explorer} /></PanelFrame>
+            </div>
+            <div role="tabpanel" id="pane-viewer" aria-labelledby="pane-tab-viewer" hidden={pane !== "viewer"} className="h-full">
+              <Slot node={slots?.viewer} />
+            </div>
+            <div role="tabpanel" id="pane-chat" aria-labelledby="pane-tab-chat" hidden={pane !== "chat"} className="h-full">
+              <div className="flex h-full flex-col">
+                <div className={cn("shrink-0 border-b", threadsCollapsed ? "" : "h-[35%]")}>{threadsSection}</div>
+                <div className="min-h-0 flex-1">
+                  <PanelFrame title="Chat" testId="panel-chat"><Slot node={slots?.chat} /></PanelFrame>
+                </div>
+              </div>
+            </div>
+          </div>
+        </>
+      ) : (
+        <Group
+          id="main-layout"
+          className="min-h-0 flex-1"
+          defaultLayout={defaultLayout}
+          onLayoutChanged={onLayoutChanged}
+        >
+          <Panel
+            id="explorer"
+            panelRef={explorerRef}
+            defaultSize="20%"
+            minSize={180}
+            collapsible
+            collapsedSize="0%"
+            onResize={(size) => setExplorerCollapsed(size.asPercentage === 0)}
+          >
+            <div data-testid="panel-explorer" className="h-full">
+              <Group
+                id="sidebar-layout"
+                orientation="vertical"
+                className="h-full"
+                defaultLayout={sidebarLayout.defaultLayout}
+                onLayoutChanged={sidebarLayout.onLayoutChanged}
+              >
+                <Panel id="files" defaultSize="62%" minSize="25%">
+                  <PanelFrame title="File Explorer" onCollapse={() => explorerRef.current?.collapse()} collapseIcon="left">
+                    <Slot node={slots?.explorer} />
+                  </PanelFrame>
+                </Panel>
+                <Separator className="h-px bg-border transition-colors hover:bg-ring data-[separator=active]:bg-ring" aria-label="Resize Threads" />
+                <Panel
+                  id="threads"
+                  panelRef={threadsRef}
+                  defaultSize="38%"
+                  minSize="15%"
+                  collapsible
+                  collapsedSize={HEADER_PX}
+                  onResize={(size) => setThreadsCollapsed(size.inPixels <= HEADER_PX + 1)}
+                >
+                  {threadsSection}
+                </Panel>
+              </Group>
+            </div>
+          </Panel>
+          <Separator className="w-px bg-border transition-colors hover:bg-ring data-[separator=active]:bg-ring" aria-label="Resize File Explorer" />
+          <Panel id="viewer" defaultSize="45%" minSize={320}>
+            <Slot node={slots?.viewer} />
+          </Panel>
+          <Separator className="w-px bg-border transition-colors hover:bg-ring data-[separator=active]:bg-ring" aria-label="Resize Chat" />
+          <Panel
+            id="chat"
+            panelRef={chatRef}
+            defaultSize="35%"
+            minSize={280}
+            collapsible
+            collapsedSize="0%"
+            onResize={(size) => setChatCollapsed(size.asPercentage === 0)}
+          >
+            <PanelFrame title="Chat" testId="panel-chat" onCollapse={() => chatRef.current?.collapse()} collapseIcon="right">
+              <Slot node={slots?.chat} />
+            </PanelFrame>
+          </Panel>
+        </Group>
+      )}
+
+      {slots && (
+        <>
+          {createPortal(explorer, slots.explorer)}
+          {createPortal(threads, slots.threads)}
+          {/* The whole viewer section moves, so its FocusScope stays a React ancestor of the content (portal events bubble by React tree). */}
+          {createPortal(viewerSection, slots.viewer)}
+          {createPortal(chat, slots.chat)}
+        </>
+      )}
     </div>
   );
 }
@@ -244,22 +412,25 @@ function PanelFrame({
   title,
   testId,
   onCollapse,
-  collapseIcon,
+  collapseIcon = "left",
   children,
 }: {
   title: string;
   testId?: string;
-  onCollapse: () => void;
-  collapseIcon: "left" | "right";
+  /** Omitted in the compact layout, where pane tabs replace collapsing. */
+  onCollapse?: () => void;
+  collapseIcon?: "left" | "right";
   children: ReactNode;
 }) {
   const Icon = collapseIcon === "left" ? PanelLeftClose : PanelRightClose;
   return (
     <section data-testid={testId} aria-label={title} className="flex h-full flex-col">
       <PanelHeader title={title}>
-        <Button variant="ghost" size="icon-sm" aria-label={`Collapse ${title}`} onClick={onCollapse}>
-          <Icon className="size-4" aria-hidden />
-        </Button>
+        {onCollapse && (
+          <Button variant="ghost" size="icon-sm" aria-label={`Collapse ${title}`} onClick={onCollapse}>
+            <Icon className="size-4" aria-hidden />
+          </Button>
+        )}
       </PanelHeader>
       <div className="min-h-0 flex-1 overflow-auto">{children}</div>
     </section>

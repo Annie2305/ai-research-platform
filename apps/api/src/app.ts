@@ -1,12 +1,19 @@
 import { snapshotInputSchema } from "./agent-config/schema.ts";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import type { Queue } from "bullmq";
-import Fastify, { type FastifyError, type FastifyInstance, type FastifyServerOptions } from "fastify";
+import Fastify, { type FastifyError, type FastifyInstance, type FastifyRequest, type FastifyServerOptions } from "fastify";
 import type { Redis } from "ioredis";
 import type pg from "pg";
 import type { User } from "@arp/shared-types";
 import type { AgentRunJob } from "./agent/redis.ts";
 import { AgentConfigs, etagOf, type SnapshotInput } from "./agent-config/agent-config.ts";
+import { Files } from "./files/files.ts";
+import type { Storage } from "./storage/storage.ts";
+import { registerFileRoutes } from "./files/routes.ts";
+import { ContentTokens, type ContentConfig } from "./files/content.ts";
+import { Lineage } from "./lineage/lineage.ts";
+import { DEV_LINEAGE_REDACTION_KEY } from "./config.ts";
+import { sendFileBytesAsAttachment } from "@arp/shared-types/file-serving";
 import { Library } from "./library/library.ts";
 import { registerLibraryRoutes } from "./library/routes.ts";
 import { loadLibraryCaps, type LibraryCaps } from "./library/caps.ts";
@@ -35,18 +42,55 @@ export interface AppDeps {
   modelPolicy: ModelPolicy;
   logger?: FastifyServerOptions["logger"];
   libraryCaps?: LibraryCaps;
+  /** Unified File Storage; defaults to the process configuration (ADR-003). */
+  storage?: Storage;
+  /** Content-origin URLs for preview links and framing (ADR-017). */
+  content?: ContentConfig;
+  /** HMAC key for redacted lineage references (ADR-020). */
+  lineageRedactionKey?: string;
 }
+
+export const DEFAULT_CONTENT_CONFIG: ContentConfig = { contentOrigin: "http://localhost:8081", appOrigin: "http://localhost:3000" };
 
 /** An inbound `X-Request-Id` is kept when it's safe to log and echo; otherwise the API assigns one. */
 const INBOUND_REQUEST_ID = /^[A-Za-z0-9._:-]{1,128}$/;
 
 /**
+ * Preview and download tokens are credentials in the path; request logs carry only their SHA-256 (security-boundaries §7).
+ * A matched route logs its own pattern with the hashed `token` param, so no URL encoding (`/%70/<token>`) slips through;
+ * an unmatched URL is decoded and then redacted by shape.
+ */
+const TOKEN_PATH = /^(\/+p\/+|\/+api\/+v1\/+downloads\/+)([^/?#]+)/i;
+const hashedToken = (token: string) => `sha256:${createHash("sha256").update(token).digest("hex")}`;
+export function loggedUrl(url: string, route?: { pattern?: string; token?: unknown }): string {
+  if (typeof route?.token === "string" && route.pattern?.includes(":token")) {
+    const query = url.indexOf("?");
+    return route.pattern.replace(":token", hashedToken(route.token)) + (query < 0 ? "" : url.slice(query));
+  }
+  let decoded: string;
+  try { decoded = decodeURI(url); } catch { return "[undecodable url]"; }
+  return decoded.replace(TOKEN_PATH, (_, prefix: string, token: string) => prefix + hashedToken(token));
+}
+
+/** Fastify's default request serializer, with the token path segment hashed. */
+function tokenSafeLogger(logger: AppDeps["logger"]): AppDeps["logger"] {
+  if (!logger) return logger;
+  const options = logger === true ? {} : logger;
+  const req = (r: FastifyRequest) => ({
+    method: r.method,
+    url: loggedUrl(r.url, { pattern: r.routeOptions?.url, token: (r.params as { token?: unknown } | undefined)?.token }),
+    host: r.host, remoteAddress: r.ip, remotePort: r.socket?.remotePort,
+  });
+  return { ...options, serializers: { ...options.serializers, req } };
+}
+
+/**
  * The app API listener (component-architecture §1). Conventions from the contract header:
  * every response carries `X-Request-Id`, errors use the `Error` envelope, and every `/api/v1` route is authenticated.
  */
-export function buildApp({ pool, redis, agentQueue, authenticate, modelPolicy, logger = false, libraryCaps = loadLibraryCaps() }: AppDeps): FastifyInstance {
+export function buildApp({ pool, redis, agentQueue, authenticate, modelPolicy, logger = false, libraryCaps = loadLibraryCaps(), storage, content = DEFAULT_CONTENT_CONFIG, lineageRedactionKey = DEV_LINEAGE_REDACTION_KEY }: AppDeps): FastifyInstance {
   const app = Fastify({
-    logger,
+    logger: tokenSafeLogger(logger),
     requestIdHeader: false,
     genReqId: (req) => {
       const inbound = req.headers["x-request-id"];
@@ -98,12 +142,25 @@ export function buildApp({ pool, redis, agentQueue, authenticate, modelPolicy, l
     }
   });
 
+  const files = new Files(pool, storage);
+  const tokens = new ContentTokens(pool, files, content);
+  // Single-use download links carry their own authority (the token), so this route sits outside the authenticated
+  // v1 scope; redemption re-authorises the token's user (ADR-009, I-6).
+  app.get<{ Params: { token: string } }>("/api/v1/downloads/:token", async (req, reply) => {
+    const read = await tokens.redeemDownload(req.params.token);
+    reply.raw.setHeader("x-request-id", req.id);
+    reply.hijack();
+    sendFileBytesAsAttachment(reply.raw, read.bytes, read.version.media_type!, read.file.name!, read.version.sha256!);
+  });
+
   app.register(
     async (v1) => {
       // Authentication runs before body parsing and validation, so an anonymous caller learns nothing else.
       v1.addHook("onRequest", async (req) => {
         req.principal = await authenticate(req.headers);
       });
+      registerFileRoutes(v1, files, tokens);
+      registerLineageRoutes(v1, new Lineage(pool, lineageRedactionKey));
       registerRoutes(v1, new Workbenches(pool));
       registerChatRoutes(v1, new Chat(pool, agentQueue, redis, modelPolicy, libraryCaps), redis);
       registerCatalogRoutes(v1, new Catalog(pool, modelPolicy));
@@ -238,16 +295,16 @@ function registerChatRoutes(v1: FastifyInstance, chat: Chat, redis: Redis) {
             file_refs: {
               type: "array",
               maxItems: 20,
-              items: { type: "object", required: ["version_id"], properties: { version_id: { type: "string" } } },
+              items: { type: "object", required: ["version_id"], additionalProperties: false, properties: { version_id: { type: "string" } } },
             },
           },
         },
       },
     },
     async (req, reply) => {
-      // File references need the storage module (Phase 3); refuse them rather than drop them silently.
-      if (req.body.file_refs?.length) throw validationFailed("file_refs are not supported yet", { field: "file_refs" });
-      return reply.status(202).send(await chat.sendMessage(me(req).id, req.params.sessionId, req.body.text, req.id));
+      // Attachments are committed as workbench files first (upload), then referenced here by version (PR-3.4).
+      const fileRefs = (req.body.file_refs ?? []).map((r) => r.version_id);
+      return reply.status(202).send(await chat.sendMessage(me(req).id, req.params.sessionId, req.body.text, req.id, fileRefs));
     },
   );
 
@@ -355,4 +412,36 @@ function registerAgentConfigRoutes(v1: FastifyInstance, configs: AgentConfigs) {
 
   v1.get<{ Params: { workbenchId: string } }>("/workbenches/:workbenchId/agent-config/versions", async (req) => configs.list(me(req).id, req.params.workbenchId));
   v1.get<{ Params: { versionId: string } }>("/agent-config-versions/:versionId", async (req) => configs.get(me(req).id, req.params.versionId));
+}
+
+/**
+ * The content-origin listener (ADR-017; security-boundaries §5.1): a second listener of the api deployable that serves
+ * only `GET /p/{token}`. It has no session or cookie handling at all; the preview token is the only credential.
+ */
+export function buildContentApp({ pool, storage, content = DEFAULT_CONTENT_CONFIG, logger = false }: Pick<AppDeps, "pool" | "storage" | "content" | "logger">): FastifyInstance {
+  const app = Fastify({ logger: tokenSafeLogger(logger), requestIdHeader: false, genReqId: () => randomUUID() });
+  const tokens = new ContentTokens(pool, new Files(pool, storage), content);
+  app.setNotFoundHandler((req, reply) => reply.status(404).send(envelope("not_found", "Not found", req.id)));
+  app.get("/healthz", async () => ({ status: "ok" }));
+  app.get<{ Params: { token: string } }>("/p/:token", async (req, reply) => {
+    reply.hijack();
+    try {
+      await tokens.servePreview(req.params.token, reply.raw);
+    } catch (e) {
+      const status = e instanceof ApiProblem && e.status < 500 ? 404 : 500;
+      if (status === 500) req.log.error({ err: e }, "content origin error");
+      reply.raw.writeHead(status, { "content-type": "application/json", "cache-control": "no-store", "x-content-type-options": "nosniff" });
+      reply.raw.end(JSON.stringify(envelope(status === 404 ? "not_found" : "internal", status === 404 ? "Not found" : "Internal error", req.id)));
+    }
+  });
+  return app;
+}
+
+function registerLineageRoutes(v1: FastifyInstance, lineage: Lineage) {
+  const depth = { type: "object", additionalProperties: false, properties: { depth: { type: "string", pattern: "^(10|[1-9])$" } } } as const;
+  type Q = { Querystring: { depth?: string } };
+  v1.get<{ Params: { versionId: string } } & Q>("/lineage/files/:versionId", { schema: { querystring: depth } }, async (req) =>
+    lineage.fileVersion(me(req).id, req.params.versionId, Number(req.query.depth ?? 3)));
+  v1.get<{ Params: { runId: string } } & Q>("/lineage/agent-runs/:runId", { schema: { querystring: depth } }, async (req) =>
+    lineage.agentRun(me(req).id, req.params.runId, Number(req.query.depth ?? 3)));
 }

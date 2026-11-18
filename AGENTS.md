@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Before implementing, read `docs/implementation-handoff.md` §2 (conventions established during implementation).
+Before implementing, read `docs/conventions.md` (conventions established during implementation).
 
 Starting or finishing a ticket: read `.scratch/mvp/handoff.md` (current state and working rules). When you finish, rewrite it in place.
 

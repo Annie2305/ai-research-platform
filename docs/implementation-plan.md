@@ -3,7 +3,7 @@
 | | |
 |---|---|
 | **Spec** | [v0.4](./specs/ai-research-platform-spec.md). The phase table there is authoritative. This document breaks it down into work. |
-| **Status** | Phase 0 deliverable, draft for owner sign-off |
+| **Status** | Phase 0 deliverable, accepted with spec v0.4 (signed off 2026-11-13). Phase exits are recorded below as they happen. |
 | **Date** | 2026-11-13 |
 
 **Rules** [C]: implement one phase at a time; write unit and integration tests every phase; don't start a phase until the previous exit criterion passes; get approval before architecture changes.
@@ -120,7 +120,46 @@ Exit: AC-02, AC-03, AC-18, the mock-tool parts of AC-16, and the skill, prompt a
 4. Lineage edges and queries (without redaction yet).
 5. Content-origin listener, safe byte-serving headers, preview and download tokens (`access_tokens`).
 
+Ticket 15 delivers the PostgreSQL storage tracer, real file routes and four file tools; evidence is in [ticket 15](../.scratch/mvp/issues/15-unified-file-storage-tracer.md). Ticket 16 adds per-workbench packing, standalone large objects, the job-worker, orphan detection/GC, staging limits and backlog metrics, with fault injection at every pack step and a Compose SIGKILL test ([ticket 16](../.scratch/mvp/issues/16-packing-and-recovery.md)). Ticket 17 adds the real content-origin listener, preview tokens and single-use download links, with the AC-05 suite on the real backend; ticket 18 adds lineage edges and queries (with membership-based redaction) and chat attachments by version. Ticket 19 is the Phase 3 exit.
+
 Exit: AC-04 to AC-08 and the file parts of AC-10.
+
+| Item | Status (2026-11-15) | Evidence |
+|---|---|---|
+| 1. Storage module: staged and standalone writes, row-lock version allocation, per-workbench two-step packing, GC, recovery | Done | Tickets 15 (`bee3474`) and 16 (`0c09dc7`); migrations 0008–0009 |
+| 2. Test hooks: `runPackJobNow`, fault points, the SIGKILL test | Done | Ticket 16: `PACK_FAULT_POINTS`/`STANDALONE_FAULT_POINTS`, `STORAGE_TEST_FAULT`, `job-worker-process.test.ts`, `apps/api/scripts/compose-storage-sigkill.sh` |
+| 3. File API routes, the four file tools, attachments | Done | Tickets 15 and 18 (`e1ab254`) |
+| 4. Lineage edges and queries | Done, with membership-based redaction ahead of ticket 25 | Ticket 18; migration 0011 |
+| 5. Content-origin listener, safe byte serving, preview and download tokens | Done | Ticket 17 (`81714f9`); migration 0010 |
+
+**Acceptance criteria** (ticket 19). API tests are in `apps/api/test/`, E2E in `tests/e2e/`. Codex audited the clause coverage read-only; the gaps it found were closed in ticket 19.
+
+| AC | Evidence |
+|---|---|
+| AC-04 | `files.test.ts`: upload, rename/move, download, consecutive versions under concurrent uploads, stale UI save `version_conflict`, restore. `agent-file-access.test.ts`: two concurrent `write_file` calls to one path → N+1 and N+2. E2E `storage-real.spec.ts` (real Explorer upload/rename/move/copy/download/delete; CSV edit, conflict, restore; viewer read-only). |
+| AC-05 | E2E `previews.spec.ts`, run on the mock **and** the real API with its content origin: HTML, SVG, PNG, JPEG previews from the content origin in no-allowance sandboxes; HTML disguised as PNG refused; PDF (incl. JavaScript OpenAction) via PDF.js; hostile Markdown with raw HTML disabled; no script, dialog, popup, top navigation, completed `src=x` load, external request or API call from a preview; sandboxed documents can't read cookies/storage; direct navigation to current/version content and single-use download links for HTML and SVG downloads with attachment/nosniff/sandbox CSP/octet-stream. `result-viewer.spec.ts` covers CSV, TXT, MD. `content.test.ts`: headers for every API-origin byte response and both download links, content-origin CSP, per-fetch re-authorisation, expiry, single use under concurrency. |
+| AC-06 | `storage.test.ts` "AC-06": 10 KB CSV readable at once, `runPackJobNow` packs it with same-workbench filler into a ≥ 288 KiB object, another workbench's backlog never counts, reads byte-identical via ranged GETs; the database constraint probe rejects cross-workbench pack and standalone entries (23503). Passes on the filesystem store and on S3 (SeaweedFS). |
+| AC-07 | `storage.test.ts`: a crash at each of 7 pack points and 4 standalone points loses and duplicates nothing; orphans detected and collected; next pass packs once. `job-worker-process.test.ts`: the job-worker process SIGKILLed mid-pack. Compose-level: `compose-storage-sigkill.sh` SIGKILLs the job-worker container mid-pack and verifies all 40 committed versions through the API after restart. |
+| AC-08 | `agent-file-access.test.ts`: `read_file` returns the same original bytes and output shape for staged, packed and standalone versions, with no physical fields. `files.test.ts`: workbench boundary and permission rechecks. Live (opt-in) `live-google.test.ts`: Gemma 4 reads a **packed** CSV with `read_file` and writes a derived file. |
+| AC-10, file parts | `lineage.test.ts`: an agent-written version → `generated_by` run → `configured_by` snapshot, `derived_from` and `used` every exact input version (pinned v1 although v2 exists) and the attachment; the run's tool executions; identical trace after rename, move, delete and packing of inputs, and for a standalone input; copy/restore edges; redaction of unreadable workbenches and other users' private runs. Live: the Gemma run above is traced to its input and snapshot. Simulation parts are Phase 4. |
+
+**Exit check** (`9bd5774` plus ticket 19's test-only changes, 2026-11-15):
+
+| Check | Command | Result |
+|---|---|---|
+| Typecheck and lint | `npm run typecheck`, `npm run lint` | exit 0 |
+| Unit and HTTP-seam tests | `npm test` | api 174 passed, 2 skipped (live provider, opt-in); web 44; mock 11; agent-runtime 37 |
+| API suite on S3 | `TEST_S3_ENDPOINT=http://127.0.0.1:58333 … npx vitest run` (SeaweedFS 3.97) | 174 passed, 2 skipped |
+| E2E against the mocks | `NEXT_DIST_DIR=.next-e2e npm run test:e2e` | 114 / 114 passed |
+| E2E against the real backend | `npm run test:e2e:real` (own database, Redis db, job-worker with 4 KiB minimum) | 46 / 46 passed |
+| Compose SIGKILL | `apps/api/scripts/compose-storage-sigkill.sh` | PASS: 31 packed once, 9 staged below the minimum, orphan collected, 40 verified |
+| Live model (opt-in) | `ARP_LIVE_GOOGLE=1 GOOGLE_API_KEY=… npx vitest run test/live-google.test.ts` | both pass (Google's intermittent HTTP 500 for Gemma can fail a single run; rerun) |
+| Production build of the web app | `npm run build -w @arp/web` | succeeded |
+| Runtime dependency audit | `npm audit --omit=dev` | 0 vulnerabilities |
+
+Open, not blocking the exit: the unpackable-file fallback (F-05/F-51) stays external, so low-volume workbenches stay staged and raise the retention alert; lineage visibility is membership-only until grants (ticket 25); production storage values need policy approval.
+
+**Phase 3 exit: met on 2026-11-15.** Files stay accessible and traceable whatever their physical storage state, on the real API, worker, job-worker, PostgreSQL, Redis and an S3-compatible store. Phase 4 starts with ticket 20 (D-06) and 21.
 
 ## Phase 4 — Simulator and job execution
 

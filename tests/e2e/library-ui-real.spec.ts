@@ -58,7 +58,7 @@ for (const kind of ["skill", "prompt", "tool"] as const) test(`Library creates, 
   expect(refs).toMatchObject([{ [`${kind === "tool" ? "tool" : kind}_id`]: first.item_id, version: "1.0.1" }]);
   if (kind === "prompt") {
     await dialog.getByRole("button", { name: "Close", exact: true }).click();
-    await page.getByRole("region", { name: "Chat threads" }).getByRole("button", { name: "New chat", exact: true }).click();
+    await page.getByRole("region", { name: "Threads" }).getByRole("button", { name: "New chat", exact: true }).click();
     await page.getByRole("button", { name: "Insert prompt", exact: true }).click();
     await page.getByLabel("Message prompt", { exact: true }).selectOption(`${first.item_id}:1.0.1`);
     await page.getByLabel("Variable sample", { exact: true }).fill("AP6");

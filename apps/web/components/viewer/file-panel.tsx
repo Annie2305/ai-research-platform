@@ -15,6 +15,7 @@ import {
 import { ApiRequestError, InvalidTextEncodingError, api } from "@/lib/api";
 import { parseCsv, serializeCsv, type CsvDocument } from "@/lib/csv";
 import { formatBytes, formatDateTime, provenanceLabel } from "@/lib/format";
+import { copyName, fileErrorText } from "@/lib/file-actions";
 import { cn } from "@/lib/utils";
 import { EDITABLE_FORMATS, PREVIEW_LIMIT_BYTES, versionContentUrl, viewerFormat, type ViewerFormat } from "@/lib/viewer-formats";
 import { CsvGrid } from "./csv-grid";
@@ -48,7 +49,8 @@ type Viewed =
   | { kind: "ready"; version: FileVersion; format: ViewerFormat; tooLarge: boolean; text: string; csv: CsvDocument | null; downloadOnly: string | null }
   | { kind: "error"; version: FileVersion; message: string };
 
-const TEXT_FORMATS: ReadonlySet<ViewerFormat> = new Set(["csv", "markdown", "txt", "html"]);
+const TEXT_FORMATS = EDITABLE_FORMATS;
+const errorText = (e: unknown) => fileErrorText(e, "you don't have permission to change this file");
 
 const tooLargeFor = (format: ViewerFormat, size: number) => format !== "unsupported" && size > PREVIEW_LIMIT_BYTES[format];
 
@@ -185,7 +187,7 @@ export function FilePanel({ fileId, workbenchId, canWrite, active, versionsSigna
       const folderPath = (ready.file.path ?? "").replace(/\/[^/]*$/, "") || "/";
       const siblings = await api.listFolder(workbenchId, ready.file.folder_id);
       const taken = [...(siblings.files ?? []), ...(siblings.folders ?? [])].map((e) => e.name ?? "");
-      const name = copyName(ready.file.name ?? "file", taken);
+      const name = copyName(ready.file.name ?? "file", taken, "(my edits)");
       const created = await api.uploadFile(workbenchId, (folderPath === "/" ? "" : folderPath) + "/" + name, new Blob([currentBody()]));
       onSaved();
       // Your edits are safe in the copy, so this tab moves on to the latest version.
@@ -433,18 +435,4 @@ function DownloadButton({ href }: { href: string }) {
 
 function Centered({ children }: { children: ReactNode }) {
   return <div className="grid h-full min-h-40 place-content-center justify-items-center gap-3 p-6 text-center text-sm text-muted-foreground">{children}</div>;
-}
-
-function copyName(name: string, taken: readonly string[]): string {
-  const dot = name.lastIndexOf(".");
-  const [base, ext] = dot > 0 ? [name.slice(0, dot), name.slice(dot)] : [name, ""];
-  for (let n = 1; ; n++) {
-    const candidate = `${base} (my edits)${n === 1 ? "" : ` ${n}`}${ext}`;
-    if (!taken.includes(candidate)) return candidate;
-  }
-}
-
-function errorText(e: unknown): string {
-  if (e instanceof ApiRequestError) return e.error.code === "forbidden" ? "you don't have permission to change this file" : e.message;
-  return e instanceof Error ? e.message : String(e);
 }

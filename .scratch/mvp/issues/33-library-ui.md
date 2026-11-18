@@ -1,6 +1,6 @@
 # 33: Library UI
 
-**What to build:** A Library view in the web app, reached from the workbench header. It shows Domain Bundles, skills, tools and prompts with their scope and version, and what the current snapshot enables. An owner can apply a bundle, review the draft, enable or disable items, and save. Owners and editors can create, edit (as a new version) and fork skills, prompts and preset tools. The chat input gets a picker that inserts a `message` prompt and asks for its variables (ADR-023, AC-19). Follow the conventions in `docs/implementation-handoff.md` §2.
+**What to build:** A Library view in the web app, reached from the workbench header. It shows Domain Bundles, skills, tools and prompts with their scope and version, and what the current snapshot enables. An owner can apply a bundle, review the draft, enable or disable items, and save. Owners and editors can create, edit (as a new version) and fork skills, prompts and preset tools. The chat input gets a picker that inserts a `message` prompt and asks for its variables (ADR-023, AC-19). Follow the conventions in `docs/conventions.md` (formerly `docs/implementation-handoff.md` §2).
 
 **Blocked by:** 31 Domain Bundles, 32 Preset tools
 

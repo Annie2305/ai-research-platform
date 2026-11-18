@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useParams, useRouter } from "next/navigation";
 import type { User, Workbench } from "@arp/shared-types";
@@ -28,6 +28,24 @@ export default function WorkbenchPage() {
   const router = useRouter();
   const [state, setState] = useState<State>({ kind: "loading" });
   const [configurationView, setConfigurationView] = useState<"settings" | "library" | null>(null);
+  // Settings and Library have no DialogTrigger (the shell renders their buttons or menu items), so remember the opener.
+  const configurationOpener = useRef<HTMLElement | null>(null);
+  const openConfiguration = (view: "settings" | "library") => {
+    if (!configurationView) {
+      configurationOpener.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      configurationOpenedFrom.current = view === "settings" ? "Settings" : "Library";
+    }
+    setConfigurationView(view);
+  };
+  const configurationOpenedFrom = useRef<"Settings" | "Library">("Settings");
+  const restoreConfigurationFocus = (event: Event) => {
+    // The opener is gone if the layout crossed the compact breakpoint meanwhile; use the same action in the new layout.
+    const opener = configurationOpener.current?.isConnected ? configurationOpener.current
+      : document.querySelector<HTMLElement>(`[data-shell-action="${configurationOpenedFrom.current}"], [data-shell-action-menu]`);
+    if (!opener) return;
+    event.preventDefault();
+    opener.focus();
+  };
   const viewerTabs = useViewerTabs(workbenchId);
   const [confirmLeave, setConfirmLeave] = useState<((discard: boolean) => void) | null>(null);
   const confirmNavigation = () => {
@@ -39,6 +57,8 @@ export default function WorkbenchPage() {
     setConfirmLeave(null);
   };
   const [filesChanged, setFilesChanged] = useState(0);
+  /** Counts files opened from the explorer; the compact layout then shows Results (HC-02). */
+  const [viewerReveals, setViewerReveals] = useState(0);
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
   const [sessionsChanged, setSessionsChanged] = useState(0);
   const bumpSessions = useCallback(() => setSessionsChanged((n) => n + 1), []);
@@ -87,9 +107,13 @@ export default function WorkbenchPage() {
   return (
     <AppShell
       userId={me.id ?? "anonymous"}
+      actions={[
+        { label: "Settings", onSelect: () => openConfiguration("settings") },
+        { label: "Library", onSelect: () => openConfiguration("library") },
+      ]}
+      revealViewer={viewerReveals}
       topBar={
         <>
-          <span className="text-sm font-semibold">AI Research Platform</span>
           <WorkbenchSwitcher
             workbenches={workbenches}
             current={current}
@@ -125,17 +149,17 @@ export default function WorkbenchPage() {
               </DialogFooter>
             </DialogContent>
           </Dialog>
-          <span className="text-xs text-muted-foreground" data-testid="current-role">{current.my_role}</span>
-          <SettingsDialog key={current.id} workbenchId={current.id} owner={current.my_role === "owner"} open={configurationView === "settings"} onOpenChange={open => setConfigurationView(open ? "settings" : null)} onOpenLibrary={() => setConfigurationView("library")} />
-          <LibraryDialog key={`library:${current.id}`} workbenchId={current.id} role={current.my_role} onSaved={bumpSessions} open={configurationView === "library"} onOpenChange={open => setConfigurationView(open ? "library" : null)} />
+          <span className="shrink-0 text-xs text-muted-foreground" data-testid="current-role">{current.my_role}</span>
+          <SettingsDialog key={current.id} workbenchId={current.id} owner={current.my_role === "owner"} open={configurationView === "settings"} onOpenChange={open => setConfigurationView(open ? "settings" : null)} onCloseAutoFocus={restoreConfigurationFocus} />
+          <LibraryDialog key={`library:${current.id}`} workbenchId={current.id} role={current.my_role} onSaved={bumpSessions} open={configurationView === "library"} onOpenChange={open => setConfigurationView(open ? "library" : null)} onCloseAutoFocus={restoreConfigurationFocus} />
         </>
       }
       explorer={(
         <FileExplorer
           workbenchId={current.id}
           canWrite={canWrite}
-          onOpenFile={viewerTabs.open}
-          onOpenVersions={viewerTabs.openVersions}
+          onOpenFile={(file) => { viewerTabs.open(file); setViewerReveals((n) => n + 1); }}
+          onOpenVersions={(file) => { viewerTabs.openVersions(file); setViewerReveals((n) => n + 1); }}
           layoutStorageKey={storageKeys.explorerLayout(me.id ?? "anonymous")}
           refreshSignal={filesChanged}
         />

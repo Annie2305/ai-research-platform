@@ -89,7 +89,7 @@ test("prompt picker uses saved message versions and fills repeated variables lit
     const data = await response.json();
     await route.fulfill({ response, json: { ...data, snapshot: { ...data.snapshot, prompts: [{ prompt_id: prompt.item_id, version: prompt.version }] } } });
   });
-  await page.getByRole("region", { name: "Chat threads", exact: true }).getByRole("button", { name: "New chat", exact: true }).click();
+  await page.getByRole("region", { name: "Threads", exact: true }).getByRole("button", { name: "New chat", exact: true }).click();
   await page.getByLabel("Message", { exact: true }).fill("Existing draft");
   await page.getByRole("button", { name: "Insert prompt", exact: true }).click();
   const dialog = page.getByRole("dialog");
@@ -101,17 +101,20 @@ test("prompt picker uses saved message versions and fills repeated variables lit
   await expect(page.getByLabel("Message", { exact: true })).toHaveValue("Existing draft\nCompare $& {{baseline}} with control. Recheck $& {{baseline}}.");
 });
 
-test("Settings owns model preferences, links to Library, and Library search narrows items", async ({ page }) => {
+test("Settings owns model preferences without duplicating Library, and Library search narrows items", async ({ page }) => {
   await fixture(page);
   await page.getByRole("button", { name: "Settings", exact: true }).click();
   const settings = page.getByRole("dialog", { name: "Settings", exact: true });
   await expect(settings.getByLabel("Model", { exact: true })).toBeVisible();
   await expect(settings.getByRole("checkbox")).toHaveCount(0);
-  await settings.getByLabel("Workbench prompt", { exact: true }).fill("Unsaved instruction");
-  await expect(settings.getByRole("button", { name: "Manage in Library", exact: true })).toBeDisabled();
+  await settings.getByLabel("Instructions", { exact: true }).fill("Unsaved instruction");
+  await expect(settings.getByRole("region", { name: "Library configuration" })).toHaveCount(0);
   await settings.getByRole("button", { name: "Close", exact: true }).click();
   await page.getByRole("button", { name: "Settings", exact: true }).click();
-  await settings.getByRole("button", { name: "Manage in Library", exact: true }).click();
+  await expect(settings.getByLabel("Instructions", { exact: true })).toHaveValue("Unsaved instruction");
+  await settings.getByRole("button", { name: "Discard changes", exact: true }).click();
+  await settings.getByRole("button", { name: "Close", exact: true }).click();
+  await page.getByRole("button", { name: "Library", exact: true }).click();
   const library = page.getByRole("dialog", { name: "Library", exact: true });
   await expect(library.getByRole("article", { name: "Evidence skill 1.0.0", exact: true })).toBeVisible();
   await expect(library.getByLabel("Draft model", { exact: true })).toHaveCount(0);
@@ -133,7 +136,7 @@ for (const name of ["Settings", "Library"] as const) test(`${name} keeps its fra
   });
   await page.getByRole("button", { name, exact: true }).click();
   const dialog = page.getByRole("dialog", { name, exact: true });
-  await expect(dialog.getByRole("status")).toHaveText("Loading…");
+  await expect(dialog.getByRole("status")).toHaveText(name === "Settings" ? "Loading settings…" : "Loading…");
   const before = await dialog.boundingBox();
   const style = await dialog.evaluate(el => ({ animation: getComputedStyle(el).animationName, transform: getComputedStyle(el).transform }));
   expect(style.animation).toBe("none");
@@ -151,5 +154,6 @@ for (const name of ["Settings", "Library"] as const) test(`${name} keeps its fra
   expect(compact!.x + compact!.width).toBeLessThanOrEqual(390);
   await dialog.getByRole("button", { name: "Close", exact: true }).click();
   await expect(dialog).toHaveCount(0);
-  await expect(page.getByRole("button", { name, exact: true })).toBeFocused();
+  // HC-02: at 390 px the header action lives in the More actions menu, so focus returns there.
+  await expect(page.getByRole("button", { name: "More actions", exact: true })).toBeFocused();
 });

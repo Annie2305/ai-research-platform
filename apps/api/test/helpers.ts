@@ -1,4 +1,6 @@
-import type { LibraryCaps } from "../src/library/caps.ts";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { DEVELOPMENT_MODEL_POLICY } from "../src/agent-worker/worker.ts";
 import type { AddressInfo } from "node:net";
 import type { FastifyInstance } from "fastify";
@@ -7,9 +9,44 @@ import { inject } from "vitest";
 import type { Queue } from "bullmq";
 import type { Redis } from "ioredis";
 import { createAgentRunQueue, createRedis, type AgentRunJob } from "../src/agent/redis.ts";
-import { buildApp } from "../src/app.ts";
+import { buildApp, type AppDeps } from "../src/app.ts";
 import { createPool } from "../src/db/pool.ts";
 import { createDevAuthenticator } from "../src/identity/dev-auth.ts";
+import { DEFAULT_STORAGE_POLICY } from "../src/storage/config.ts";
+import { configureStorage } from "../src/storage/default.ts";
+import { FilesystemObjectStore, S3ObjectStore, type ObjectStore } from "../src/storage/object-store.ts";
+
+/** The run's object store (global setup); every test file that uses the helpers stores bytes there. */
+export function testObjectStore(): ObjectStore {
+  const o = inject("objectStore");
+  return o.kind === "s3" ? new S3ObjectStore({ bucket: o.bucket, region: o.region, endpoint: o.endpoint, forcePathStyle: true }) : new FilesystemObjectStore(o.root);
+}
+/** Environment for spawned processes (workers) so they share the run's object store. */
+export function testObjectStoreEnv(): Record<string, string> {
+  const o = inject("objectStore");
+  return o.kind === "s3"
+    ? { STORAGE_BACKEND: "s3", S3_BUCKET: o.bucket, S3_REGION: o.region, S3_ENDPOINT: o.endpoint, S3_FORCE_PATH_STYLE: "true" }
+    : { STORAGE_BACKEND: "filesystem", STORAGE_FS_ROOT: o.root };
+}
+/** A separate store (own directory or bucket) for tests that run a job-worker against their own database. */
+export async function isolatedObjectStore(): Promise<{ store: ObjectStore; env: Record<string, string>; cleanup: () => Promise<void> }> {
+  const o = inject("objectStore");
+  if (o.kind === "s3") {
+    const { CreateBucketCommand, S3Client } = await import("@aws-sdk/client-s3");
+    const bucket = `${o.bucket}-iso-${Math.random().toString(36).slice(2, 8)}`;
+    const client = new S3Client({ endpoint: o.endpoint, region: o.region, forcePathStyle: true });
+    await client.send(new CreateBucketCommand({ Bucket: bucket }));
+    client.destroy();
+    return {
+      store: new S3ObjectStore({ bucket, region: o.region, endpoint: o.endpoint, forcePathStyle: true }),
+      env: { STORAGE_BACKEND: "s3", S3_BUCKET: bucket, S3_REGION: o.region, S3_ENDPOINT: o.endpoint, S3_FORCE_PATH_STYLE: "true" },
+      cleanup: async () => {},
+    };
+  }
+  const root = mkdtempSync(join(tmpdir(), "arp-api-test-objects-iso-"));
+  return { store: new FilesystemObjectStore(root), env: { STORAGE_BACKEND: "filesystem", STORAGE_FS_ROOT: root }, cleanup: async () => rmSync(root, { recursive: true, force: true }) };
+}
+configureStorage({ store: testObjectStore(), policy: DEFAULT_STORAGE_POLICY });
 
 /** Each test makes its own uniquely named users and workbenches and never depends on test order. */
 export const unique = (prefix: string) => `${prefix}-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
@@ -24,7 +61,7 @@ export interface TestServer {
 }
 
 /** The real app on a real port against the run's PostgreSQL database and Redis. No default dev user. */
-export async function startServer(options: { libraryCaps?: LibraryCaps } = {}): Promise<TestServer> {
+export async function startServer(options: Pick<AppDeps, "libraryCaps" | "storage" | "logger"> = {}): Promise<TestServer> {
   const pool = createPool(inject("databaseUrl"));
   const redis = createRedis(inject("redisUrl"), "test-api");
   const queueConnection = createRedis(inject("redisUrl"), "test-api-queue");

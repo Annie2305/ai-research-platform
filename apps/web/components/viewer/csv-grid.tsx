@@ -28,8 +28,9 @@ export function CsvGrid({ name, rows, editable, onChange }: Props) {
   const columns = Math.max(header.length, ...visible.map((r) => r.length));
 
   const setCell = (rowIndex: number, col: number, value: string) => {
-    const next = rows.map((r) => [...r]);
-    const row = next[rowIndex + 1]!;
+    const next = rows.slice();
+    const row = [...rows[rowIndex + 1]!];
+    next[rowIndex + 1] = row;
     while (row.length <= col) row.push("");
     row[col] = value;
     onChange(next);

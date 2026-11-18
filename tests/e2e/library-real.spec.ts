@@ -44,9 +44,9 @@ test("Settings preserves Library prompt and bundle versions and withdrawal block
 
   await page.goto(`/w/${wb.id}`);
   await page.getByRole("button", { name: "Settings", exact: true }).click();
-  await page.getByLabel("Workbench prompt", { exact: true }).fill("Use concise explanations.");
-  await page.getByRole("button", { name: "Save new version", exact: true }).click();
-  await expect(page.getByRole("status")).toHaveText("Configuration saved.");
+  await page.getByLabel("Instructions", { exact: true }).fill("Use concise explanations.");
+  await page.getByRole("button", { name: "Save changes", exact: true }).click();
+  await expect(page.getByRole("status")).toHaveText("Settings saved.");
   const saved = await (await page.request.get(configPath)).json();
   expect(saved.snapshot.schema).toBe("agent-config-snapshot/2");
   expect(saved.snapshot.prompts).toEqual(previous.snapshot.prompts);

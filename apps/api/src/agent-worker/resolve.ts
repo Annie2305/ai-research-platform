@@ -33,7 +33,7 @@ export function snapshotResolver(options: SnapshotResolverOptions): RunResolver 
     const { snapshot, entry } = config;
 
     const tools: PlatformTool[] = await Promise.all(snapshot.tools.map((t) => resolveTool(
-      options.pool, t, { userId: run.user_id, workbenchId: run.workbench_id }, { mockDelayMs: options.devToolDelayMs ?? 0 },
+      options.pool, t, { userId: run.user_id, workbenchId: run.workbench_id, runId: run.id }, { mockDelayMs: options.devToolDelayMs ?? 0 },
     )));
 
     const secrets: string[] = [];

@@ -37,7 +37,7 @@ export function parseCsv(text: string): CsvDocument {
       field = "";
     } else field += c;
   }
-  if (field !== "" || row.length > 0) {
+  if (field !== "" || row.length > 0 || (text.length > 0 && !trailingNewline)) {
     row.push(field);
     rows.push(row);
   }
@@ -47,6 +47,6 @@ export function parseCsv(text: string): CsvDocument {
 const needsQuotes = (f: string) => /[",\r\n]/.test(f) || /^\s|\s$/.test(f);
 
 export function serializeCsv(doc: CsvDocument): string {
-  const body = doc.rows.map((r) => r.map((f) => (needsQuotes(f) ? `"${f.replace(/"/g, '""')}"` : f)).join(",")).join(doc.eol);
+  const body = doc.rows.map((r) => r.map((f) => ((needsQuotes(f) || (f === "" && r.length === 1)) ? `"${f.replace(/"/g, '""')}"` : f)).join(",")).join(doc.eol);
   return (doc.bom ? "\uFEFF" : "") + (doc.trailingNewline && doc.rows.length ? body + doc.eol : body);
 }

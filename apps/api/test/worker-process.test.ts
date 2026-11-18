@@ -10,7 +10,7 @@ import { Chat } from "../src/chat/chat.ts";
 import { loadMessages } from "../src/chat/transcript-store.ts";
 import { createPool } from "../src/db/pool.ts";
 import { uuidv7 } from "../src/ids.ts";
-import { waitFor } from "./helpers.ts";
+import { testObjectStoreEnv, waitFor } from "./helpers.ts";
 
 /**
  * AC-16(b) with real processes (ticket 14): the agent-worker entry point is SIGKILLed while the mock tool runs. A second
@@ -62,6 +62,7 @@ function startWorker(toolDelayMs: number): ChildProcess {
       RUN_LEASE_SECONDS: String(LEASE_SECONDS),
       AGENT_DEV_STREAM_DELAY_MS: "0",
       AGENT_DEV_TOOL_DELAY_MS: String(toolDelayMs),
+      ...testObjectStoreEnv(),
     },
     stdio: ["ignore", "pipe", "pipe"],
   });

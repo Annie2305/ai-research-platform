@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { Readable } from "node:stream";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { PlatformComponents, ApiError, ErrorCode } from "@arp/shared-types";
-import { ACTIVE_MEDIA_TYPES, Conflict, Forbidden, NotFound, Store, ValidationFailed } from "./store.ts";
+import { Conflict, Forbidden, NotFound, Store, ValidationFailed } from "./store.ts";
 
 export interface MockConfig {
   /** Origin of the web app, allowed to frame content-origin previews. */
@@ -102,36 +102,8 @@ function optionalString(body: Record<string, unknown>, key: string): string | un
   return v;
 }
 
-/**
- * API-origin byte serving (ADR-017, security-boundaries §5.2): always an attachment,
- * nosniff, CSP sandbox, and active types downgraded to application/octet-stream.
- */
-export function sendFileBytesAsAttachment(res: ServerResponse, bytes: Buffer, mediaType: string, filename: string, sha256: string) {
-  const safeType = ACTIVE_MEDIA_TYPES.has(mediaType) ? "application/octet-stream" : mediaType;
-  res.writeHead(200, {
-    "content-type": safeType,
-    "content-length": String(bytes.length),
-    "content-disposition": `attachment; filename*=UTF-8''${encodeURIComponent(filename)}`,
-    "x-content-type-options": "nosniff",
-    "content-security-policy": "sandbox; default-src 'none'",
-    "cache-control": "private, no-store",
-    "cross-origin-resource-policy": "same-origin",
-    "digest-sha256": sha256,
-  });
-  res.end(bytes);
-}
-
-/** Content-origin preview headers (security-boundaries §5.2). Scripts are never allowed. */
-export function contentOriginHeaders(mediaType: string, appOrigin: string): Record<string, string> {
-  return {
-    "content-type": mediaType,
-    "content-security-policy": `sandbox; default-src 'none'; img-src data:; style-src 'unsafe-inline'; font-src data:; form-action 'none'; frame-ancestors ${appOrigin}`,
-    "x-content-type-options": "nosniff",
-    "referrer-policy": "no-referrer",
-    "cache-control": "private, no-store",
-    "cross-origin-resource-policy": "cross-origin",
-  };
-}
+export { sendFileBytesAsAttachment, contentOriginHeaders } from "@arp/shared-types/file-serving";
+import { sendFileBytesAsAttachment, contentOriginHeaders } from "@arp/shared-types/file-serving";
 
 function wrap(router: Router, store: Store, config: MockConfig) {
   return async (req: IncomingMessage, res: ServerResponse) => {
@@ -371,6 +343,14 @@ export function createApiServer(store: Store, config: MockConfig): Server {
   r.on("GET", "/api/v1/files/{fileId}/versions/{versionId}/content", ({ res, params, userId }) => {
     const { version, file } = store.readVersion(userId, params.fileId!, params.versionId!);
     sendFileBytesAsAttachment(res, version.bytes, version.media_type, file.name, version.sha256);
+  });
+  r.on("POST", "/api/v1/files/{fileId}/versions/{versionId}/download-link", ({ res, params, userId }) => {
+    const { token, expires_at } = store.createDownloadToken(userId, params.fileId!, params.versionId!);
+    sendJson(res, 201, { url: `/api/v1/downloads/${token}`, expires_at });
+  });
+  r.on("GET", "/api/v1/downloads/{token}", ({ res, params }) => {
+    const { version, name } = store.redeemDownloadToken(params.token!);
+    sendFileBytesAsAttachment(res, version.bytes, version.media_type, name, version.sha256);
   });
   r.on("POST", "/api/v1/files/{fileId}/versions/{versionId}/preview-token", ({ res, params, userId }) => {
     const { token, expires_at } = store.createPreviewToken(userId, params.fileId!, params.versionId!);

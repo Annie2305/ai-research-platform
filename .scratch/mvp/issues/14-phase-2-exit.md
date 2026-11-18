@@ -12,9 +12,9 @@
 
 ## Also fix while here (audit 2026-11-14)
 
-- [x] Verify real-backend cancellation never leaves a toolCall without its tool_result, including after tool completion. See [audit #4](../../../docs/audits/2026-11-14-ponytail-audit.md#4-cancelling-after-the-tool-call-finishes-leaves-a-tool-call-with-no-result).
-- [x] Verify null, array and non-JSON request bodies return 4xx, never 500, on the real backend. See [audit #8](../../../docs/audits/2026-11-14-ponytail-audit.md#8-a-json-body-of-null-or-an-array-returns-500).
-- [x] Verify real-backend reconnect after cursor expiry drops or repeats no events, with or without a cursor. See [audit #13](../../../docs/audits/2026-11-14-ponytail-audit.md#13-reconnecting-without-a-cursor-after-expiry-skips-one-event).
+- [x] Verify real-backend cancellation never leaves a toolCall without its tool_result, including after tool completion. See [audit #4](../../../docs/archive/2026-11-14-ponytail-audit.md#4-cancelling-after-the-tool-call-finishes-leaves-a-tool-call-with-no-result).
+- [x] Verify null, array and non-JSON request bodies return 4xx, never 500, on the real backend. See [audit #8](../../../docs/archive/2026-11-14-ponytail-audit.md#8-a-json-body-of-null-or-an-array-returns-500).
+- [x] Verify real-backend reconnect after cursor expiry drops or repeats no events, with or without a cursor. See [audit #13](../../../docs/archive/2026-11-14-ponytail-audit.md#13-reconnecting-without-a-cursor-after-expiry-skips-one-event).
 
 ## Comments
 

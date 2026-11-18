@@ -34,27 +34,30 @@ test("compact workspace geometry", async ({ page }, info) => {
     }),
     panels: [...document.querySelectorAll('[data-testid^="panel-"]')].map(panel => ({ name: panel.getAttribute("data-testid"), width: panel.getBoundingClientRect().width })),
   }));
-  expect(geometry.header.some(button => button.right > geometry.viewport)).toBe(true);
-  await evidence(page, info, geometry);
+  // HC-02 fixed: one pane at a time behind Files/Results/Chat tabs; secondary actions sit in a More actions menu.
+  expect(geometry.documentWidth).toBeLessThanOrEqual(geometry.viewport);
+  expect(geometry.header.filter(button => button.x < 0 || button.right > geometry.viewport)).toEqual([]);
+  await expect(page.getByRole("tablist", { name: "Workspace panes", exact: true })).toBeVisible();
+  await evidence(page, info, { ...geometry, compactPanes: true });
 });
 
 test("configuration draft dismissal", async ({ page }, info) => {
   await openWorkbench(page, "CoWoS-AP6");
   await page.getByRole("button", { name: "Settings", exact: true }).click();
-  const field = page.getByLabel("Workbench prompt", { exact: true });
+  const field = page.getByLabel("Instructions", { exact: true });
   await expect(field).toBeVisible();
-  const before = await field.inputValue();
   await field.fill("Unpublished audit instructions");
   await page.keyboard.press("Escape");
   await expect(page.getByRole("dialog")).toHaveCount(0);
   await page.getByRole("button", { name: "Settings", exact: true }).click();
-  await expect(field).toHaveValue(before);
-  await evidence(page, info, { entered: "Unpublished audit instructions", reopened: await field.inputValue(), confirmationShown: false });
+  // HC-03 fixed: the unsaved draft is kept in memory and restored on reopen.
+  await expect(field).toHaveValue("Unpublished audit instructions");
+  await evidence(page, info, { entered: "Unpublished audit instructions", reopened: await field.inputValue(), draftRetained: true });
 });
 
 test("chat draft switching", async ({ page }, info) => {
   await openWorkbench(page, "CoWoS-AP6");
-  const threads = page.getByRole("region", { name: "Chat threads", exact: true });
+  const threads = page.getByRole("region", { name: "Threads", exact: true });
   const created = page.waitForResponse(response => response.request().method() === "POST" && response.url().endsWith("/api/v1/sessions"));
   await threads.getByRole("button", { name: "New chat", exact: true }).click();
   const first = await (await created).json();
@@ -63,9 +66,10 @@ test("chat draft switching", async ({ page }, info) => {
   await composer.fill("Unsent research question");
   await threads.getByRole("button", { name: "New chat", exact: true }).click();
   await threads.getByRole("button", { name: /^Audit draft source/ }).click();
-  await expect(composer).toHaveValue("");
+  // HC-04 fixed: the first chat's draft is restored after creating and leaving another chat.
+  await expect(composer).toHaveValue("Unsent research question");
   const labels = await threads.getByRole("button").allTextContents();
-  await evidence(page, info, { entered: "Unsent research question", composerAfterReturning: await composer.inputValue(), threadButtons: labels, draftPersistenceInCode: false });
+  await evidence(page, info, { entered: "Unsent research question", composerAfterReturning: await composer.inputValue(), threadButtons: labels, draftPersistenceInCode: true });
 });
 
 test("slow upload feedback and delete recovery", async ({ page }, info) => {

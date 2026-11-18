@@ -5,7 +5,7 @@ clearPreferencesEachTest();
 
 const chat = (page: Page) => page.getByTestId("panel-chat");
 const composer = (page: Page) => chat(page).getByRole("textbox", { name: "Message", exact: true });
-const thread = (page: Page, title: string) => page.getByRole("region", { name: "Chat threads", exact: true })
+const thread = (page: Page, title: string) => page.getByRole("region", { name: "Threads", exact: true })
   .getByRole("button").filter({ has: page.getByText(title, { exact: true }) });
 
 async function twoChats(page: Page) {
@@ -59,6 +59,51 @@ test("a delayed send response cannot clear another chat's draft or attach its ru
   await expect(chat(page).getByText(newChat.title, { exact: true })).toBeVisible();
   await expect(chat(page).getByTestId("live-run")).toHaveCount(0);
   expect(streams).toEqual([]);
+  // HC-04: the delivered send cleared only its own chat's draft.
+  await thread(page, oldChat.title).click();
+  await expect(chat(page).getByText(oldChat.title, { exact: true })).toBeVisible();
+  await expect(composer(page)).toHaveValue("");
+  await thread(page, newChat.title).click();
+  await expect(composer(page)).toHaveValue(draft);
+});
+
+test("a delayed send clears its chat's draft after the reader returns, unless they edited it", async ({ page }) => {
+  const [oldChat, newChat] = await twoChats(page);
+  const gates: (() => void)[] = [];
+  await page.route(`**/sessions/${oldChat.id}/messages`, async (route) => {
+    await new Promise<void>((resolve) => gates.push(resolve));
+    await route.fulfill({ json: { id: unique("returned-send-run"), status: "queued" } });
+  });
+  const open = async (title: string) => {
+    await thread(page, title).click();
+    await expect(chat(page).getByText(title, { exact: true })).toBeVisible();
+  };
+
+  // Unedited: leave, come back while pending; the response clears the restored draft.
+  const sent = unique("sent-message");
+  await composer(page).fill(sent);
+  await composer(page).press("Enter");
+  await expect.poll(() => gates.length).toBe(1);
+  await open(newChat.title);
+  await open(oldChat.title);
+  await expect(composer(page)).toHaveValue(sent);
+  let response = page.waitForResponse(`**/sessions/${oldChat.id}/messages`);
+  gates[0]!();
+  await (await response).finished();
+  await settle(page);
+  await expect(composer(page)).toHaveValue("");
+
+  // Edited while pending: the newer text is kept.
+  await composer(page).fill(unique("second-message"));
+  await composer(page).press("Enter");
+  await expect.poll(() => gates.length).toBe(2);
+  const edited = unique("edited-meanwhile");
+  await composer(page).fill(edited);
+  response = page.waitForResponse(`**/sessions/${oldChat.id}/messages`);
+  gates[1]!();
+  await (await response).finished();
+  await settle(page);
+  await expect(composer(page)).toHaveValue(edited);
 });
 
 test("cursor-expiry resync stops polling when another chat opens", async ({ page }) => {

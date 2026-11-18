@@ -10,6 +10,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { ApiRequestError, api } from "@/lib/api";
 import { openContextMenuFromKeyboard } from "@/lib/context-menu-key";
+import { chatDraftKey, clearDraft } from "@/lib/drafts";
 import { cn } from "@/lib/utils";
 
 interface Props {
@@ -77,7 +78,7 @@ export function ChatThreads({ workbenchId, canWrite, activeSessionId, onSelect, 
           </p>
         </div>
       ) : (
-        <ul aria-label="Chat threads" className="min-h-0 flex-1 overflow-auto px-1 pb-2">
+        <ul aria-label="Threads" className="min-h-0 flex-1 overflow-auto px-1 pb-2">
           {sessions.map((s) => (
             <li key={s.id}>
               <ContextMenu>
@@ -137,6 +138,7 @@ export function ChatThreads({ workbenchId, canWrite, activeSessionId, onSelect, 
           onClose={() => setDialog(null)}
           onDeleted={() => {
             setDialog(null);
+            clearDraft(chatDraftKey(workbenchId, dialog.session.id!));
             onDeleted(dialog.session.id!);
             setReload((n) => n + 1);
           }}
@@ -173,7 +175,7 @@ function RenameDialog({ session, onClose, onRenamed }: { session: Session; onClo
         <form onSubmit={submit} className="grid gap-4">
           <DialogHeader>
             <DialogTitle>Rename chat</DialogTitle>
-            <DialogDescription>The new name shows in Chat threads. The conversation doesn&apos;t change.</DialogDescription>
+            <DialogDescription>The new name shows in Threads. The conversation doesn&apos;t change.</DialogDescription>
           </DialogHeader>
           <div className="grid gap-2">
             <Label htmlFor="chat-title">Chat name</Label>
@@ -236,7 +238,7 @@ function DeleteDialog({ session, onClose, onDeleted }: { session: Session; onClo
         <DialogHeader>
           <DialogTitle>Delete chat?</DialogTitle>
           <DialogDescription className="break-words">
-            “{session.title}” disappears from Chat threads and can&apos;t be continued. Files the agent created stay in the workbench, and the run
+            “{session.title}” disappears from Threads and can&apos;t be continued. Files the agent created stay in the workbench, and the run
             history is kept for traceability.
           </DialogDescription>
         </DialogHeader>

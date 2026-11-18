@@ -1,5 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
-import { clearPreferencesEachTest, item, openFile, unique } from "./helpers";
+import { clearPreferencesEachTest, item, openFile, unique, contentOrigin, escapeRegExp } from "./helpers";
 
 /**
  * Ticket 06: the Phase 1 demo path. One researcher session through every primary UI workflow against the mocks:
@@ -44,11 +44,11 @@ test("Phase 1 demo: switch, browse, upload, edit and save, preview, chat", async
 
   // 4. Preview a figure from the isolated content origin.
   await openFile(page, "/figures/chart.png");
-  await expect(activePanel(page).getByTestId("image-preview")).toHaveAttribute("src", /^http:\/\/localhost:18081\/p\//);
+  await expect(activePanel(page).getByTestId("image-preview")).toHaveAttribute("src", new RegExp(`^${escapeRegExp(contentOrigin)}/p/`));
   await expect(page.getByRole("tab")).toHaveCount(2);
 
   // 5. Chat with the mock agent and watch the reply stream in.
-  await page.getByRole("region", { name: "Chat threads" }).getByRole("button", { name: "New chat", exact: true }).click();
+  await page.getByRole("region", { name: "Threads" }).getByRole("button", { name: "New chat", exact: true }).click();
   const chat = page.getByTestId("panel-chat");
   const composer = chat.getByRole("textbox", { name: "Message", exact: true });
   await composer.fill("What is in this workbench?");

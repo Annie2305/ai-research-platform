@@ -3,7 +3,7 @@
 | | |
 |---|---|
 | **Spec** | [v0.4](../specs/ai-research-platform-spec.md) |
-| **Status** | Phase 0 deliverable, draft for owner sign-off |
+| **Status** | Phase 0 deliverable. Accepted with spec v0.4 (signed off 2026-11-13). Changes go through an ADR. |
 | **Date** | 2026-11-13 |
 | **Related** | [pi-integration.md](./pi-integration.md), [data-model.md](./data-model.md), [security-boundaries.md](./security-boundaries.md), [platform API](../api/platform-api.openapi.yaml), [agent tools](../api/agent-tools.md), [Simulator API](../api/simulator-service.openapi.yaml) |
 

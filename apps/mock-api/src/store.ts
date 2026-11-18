@@ -48,49 +48,9 @@ interface StoredGrant {
 }
 interface PreviewToken { user_id: string; version_id: string; expires_at: number }
 
-/** Media types that a browser could render actively. Never served inline from the API origin (ADR-017). */
-export const ACTIVE_MEDIA_TYPES = new Set([
-  "text/html",
-  "image/svg+xml",
-  "application/xhtml+xml",
-  "text/xml",
-  "application/xml",
-  "text/javascript",
-  "application/javascript",
-]);
-
-/** Types previewed only through the content origin (PR-4.1, ADR-017). */
-export const CONTENT_ORIGIN_PREVIEW_TYPES = new Set(["text/html", "image/svg+xml", "image/png", "image/jpeg"]);
-
+export { ACTIVE_MEDIA_TYPES, CONTENT_ORIGIN_PREVIEW_TYPES, sniffMediaType } from "@arp/shared-types/file-serving";
+import { CONTENT_ORIGIN_PREVIEW_TYPES, sniffMediaType } from "@arp/shared-types/file-serving";
 const PREVIEW_TOKEN_TTL_MS = 5 * 60 * 1000;
-
-const EXTENSION_MEDIA_TYPES: Record<string, string> = {
-  csv: "text/csv",
-  tsv: "text/tab-separated-values",
-  txt: "text/plain",
-  md: "text/markdown",
-  json: "application/json",
-  html: "text/html",
-  htm: "text/html",
-  svg: "image/svg+xml",
-  png: "image/png",
-  jpg: "image/jpeg",
-  jpeg: "image/jpeg",
-  pdf: "application/pdf",
-};
-
-/** Server-assigned media type: extension plus magic-byte check, never the client's claim (security-boundaries §5.4). */
-export function sniffMediaType(name: string, bytes: Buffer): string {
-  const ext = name.toLowerCase().split(".").pop() ?? "";
-  const claimed = EXTENSION_MEDIA_TYPES[ext] ?? "application/octet-stream";
-  const isPng = bytes.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
-  const isJpeg = bytes.subarray(0, 3).equals(Buffer.from([0xff, 0xd8, 0xff]));
-  const isPdf = bytes.subarray(0, 5).toString("latin1") === "%PDF-";
-  if (claimed === "image/png" && !isPng) return "application/octet-stream";
-  if (claimed === "image/jpeg" && !isJpeg) return "application/octet-stream";
-  if (claimed === "application/pdf" && !isPdf) return "application/octet-stream";
-  return claimed;
-}
 
 export interface StoreOptions {
   /** Delay between scripted agent-run events in ms (MOCK_RUN_STEP_MS). */
@@ -112,6 +72,7 @@ export class Store {
   private files = new Map<string, StoredFile>();
   private versions = new Map<string, StoredVersion>();
   private previewTokens = new Map<string, PreviewToken>();
+  private downloadTokens = new Map<string, PreviewToken>();
   private grants: StoredGrant[] = [];
 
   // ---------------------------------------------------------------- users
@@ -251,7 +212,7 @@ export class Store {
    */
   writeFile(userId: string, workbenchId: string, path: string, bytes: Buffer, expectedVersion?: number): FileVersion {
     this.requireRole(userId, workbenchId, ["owner", "editor"]);
-    const { folderId, name } = this.resolveFilePath(workbenchId, path);
+    const { folderId, name } = this.resolveFilePath(workbenchId, path, expectedVersion);
     let file = this.childFile(folderId, name);
     if (expectedVersion !== undefined && (file?.latest_version ?? 0) !== expectedVersion) {
       throw new Conflict("version_conflict", `expected version ${expectedVersion}, latest is ${file?.latest_version ?? 0}`);
@@ -277,7 +238,7 @@ export class Store {
     const source = [...this.versions.values()].find((v) => v.file_id === f.id && v.version === (versionNumber ?? f.latest_version));
     if (!source) throw new NotFound();
     this.requireRole(userId, destinationWorkbenchId, ["owner", "editor"]);
-    const { folderId, name } = this.resolveFilePath(destinationWorkbenchId, path);
+    const { folderId, name } = this.resolveFilePath(destinationWorkbenchId, path, undefined, true);
     if (this.childFile(folderId, name)) throw new Conflict("conflict", `an item named ${name} already exists in ${this.folderPath(folderId)}`);
     const copy = this.newFile(destinationWorkbenchId, folderId, name);
     // Cross-workbench copies rewrite the bytes into the destination (ADR-004): a fresh buffer, never shared storage.
@@ -317,12 +278,23 @@ export class Store {
     for (const file of this.files.values()) if (doomed.has(file.folder_id)) file.deleted = true;
   }
 
-  private resolveFilePath(workbenchId: string, path: string): { folderId: string; name: string } {
+  private resolveFilePath(workbenchId: string, path: string, expectedVersion?: number, copying = false): { folderId: string; name: string } {
     if (!path.startsWith("/") || path.length > 4096) throw new ValidationFailed("path must start with / (max 4096 characters)");
     const segments = path.split("/").filter(Boolean);
     segments.forEach(validateName);
     const name = segments.pop();
     if (!name) throw new ValidationFailed("path must name a file");
+    // Preflight the complete path before materialising any missing folder.
+    let existingParent: string | undefined = this.rootFolderId(workbenchId);
+    for (const segment of segments) {
+      if (!existingParent) break;
+      if (this.childFile(existingParent, segment)) throw new Conflict("conflict", "a file blocks the folder path");
+      existingParent = this.childFolder(existingParent, segment)?.id;
+    }
+    const existing = existingParent ? this.childFile(existingParent, name) : undefined;
+    if (expectedVersion !== undefined && (existing?.latest_version ?? 0) !== expectedVersion) throw new Conflict("version_conflict", "the file version changed");
+    if (copying && existing) throw new Conflict("conflict", "the destination exists");
+    if (existingParent && this.childFolder(existingParent, name)) throw new Conflict("conflict", "a folder occupies the destination");
     const folderId = this.ensureFolderPath(workbenchId, segments.join("/"));
     if (this.childFolder(folderId, name)) throw new Conflict("conflict", `a folder named ${name} already exists here`);
     return { folderId, name };
@@ -526,6 +498,26 @@ export class Store {
     const expires = Date.now() + PREVIEW_TOKEN_TTL_MS;
     this.previewTokens.set(token, { user_id: userId, version_id: version.id, expires_at: expires });
     return { token, expires_at: new Date(expires).toISOString() };
+  }
+
+  /** Single-use download link bound to (user, version), like the real API (ticket 17). */
+  createDownloadToken(userId: string, fileId: string, versionId: string): { token: string; expires_at: string } {
+    const { version } = this.readVersion(userId, fileId, versionId);
+    const token = randomBytes(32).toString("base64url");
+    const expires = Date.now() + PREVIEW_TOKEN_TTL_MS;
+    this.downloadTokens.set(token, { user_id: userId, version_id: version.id, expires_at: expires });
+    return { token, expires_at: new Date(expires).toISOString() };
+  }
+
+  /** Consumes the token first (single use), then re-authorises its user. */
+  redeemDownloadToken(token: string): { version: StoredVersion; name: string } {
+    const t = this.downloadTokens.get(token);
+    this.downloadTokens.delete(token);
+    if (!t || t.expires_at < Date.now()) throw new NotFound();
+    const version = this.versions.get(t.version_id);
+    if (!version) throw new NotFound();
+    const { file } = this.readVersion(t.user_id, version.file_id, version.id);
+    return { version, name: file.name };
   }
 
   /** Content-origin redemption: re-authorises the token's user on every fetch (security-boundaries I-6). */

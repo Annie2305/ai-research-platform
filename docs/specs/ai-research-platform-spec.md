@@ -699,6 +699,6 @@ Still pending from the v0.2 review (not resolved by v0.4; see the [review resolu
 
 ## Further Notes
 
-- **Source format.** The v0.2 source is kept as the original RTF (`Architecture & Technical Specification v0.2.rtf`), with a verified Markdown conversion alongside it (`… v0.2.md`). F-41 is resolved.
+- **Source format.** The v0.2 source is the verified Markdown conversion (`docs/specs/archive/Architecture & Technical Specification v0.2.md`). The original RTF was removed on 2026-11-14 by the Product Owner's decision; the Markdown is now the source of record. F-41 is resolved.
 - **Development rules** [C]: v0.2 §14 applies unchanged. In particular: never bypass authorisation, never make Redis or temporary files the only durable copy, never assume a file is a standalone S3 object, and get approval before architecture changes.
 - **Tracker.** No issue tracker is configured. The specs live in `docs/`.

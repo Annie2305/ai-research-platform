@@ -6,13 +6,17 @@ import { CircleAlert, CircleCheck, CircleSlash, LoaderCircle, MessageSquare, Plu
 import { Button } from "@/components/ui/button";
 import { MarkdownView } from "@/components/viewer/markdown-view";
 import { ApiRequestError, api } from "@/lib/api";
+import { chatDraftKey, clearDraft, readDraft, writeDraft } from "@/lib/drafts";
 import { cn } from "@/lib/utils";
 import { PromptPicker } from "./prompt-picker";
 
 /**
- * AI Chat (PR-3.1 to PR-3.8), against the mock or the real API (ticket 10): the persisted transcript, a live run streamed over SSE
+ * Chat (PR-3.1 to PR-3.8), against the mock or the real API (ticket 10): the persisted transcript, a live run streamed over SSE
  * (resuming from the last event cursor after a dropped connection), cancel, and the `run_active` and
  * `context_exceeded` errors. Viewers get no composer (PR-1.4).
+ *
+ * Unsent composer text is a draft per workbench and session (HC-04), held in `lib/drafts.ts` rather than component state alone,
+ * so it survives switching chats, workbench navigation and remounts, and only a successful send of that text clears it.
  */
 interface Props {
   workbenchId: string;
@@ -21,7 +25,7 @@ interface Props {
   onCreate: () => void;
   /** Something about the session changed (title, active run): the thread list refreshes. */
   onSessionChanged: () => void;
-  /** Bumped when the session changed elsewhere (renamed in Chat threads): the header refreshes. */
+  /** Bumped when the session changed elsewhere (renamed in Threads): the header refreshes. */
   refreshSignal?: number;
 }
 
@@ -52,6 +56,16 @@ export function ChatPanel({ workbenchId, sessionId, canWrite, onCreate, onSessio
     return () => { currentSession.current = null; };
   }, [sessionScope]);
   const isCurrent = useCallback(() => currentSession.current === sessionScope, [sessionScope]);
+  const draftKey = sessionId ? chatDraftKey(workbenchId, sessionId) : null;
+  const openDraftKey = useRef(draftKey);
+  openDraftKey.current = draftKey;
+  /** Edits the open session's draft: component state for rendering, the draft store so it outlives this session view. */
+  const changeDraft = (text: string) => {
+    setDraft(text);
+    if (!draftKey) return;
+    if (text) writeDraft(draftKey, text);
+    else clearDraft(draftKey);
+  };
   const bottom = useRef<HTMLDivElement>(null);
   const scroller = useRef<HTMLDivElement>(null);
   /** Follow new output only while the reader is at the bottom, so scrolling up to read isn't interrupted. */
@@ -165,16 +179,16 @@ export function ChatPanel({ workbenchId, sessionId, canWrite, onCreate, onSessio
     setLoadError(null);
     setSendError(null);
     setSending(false);
-    setDraft("");
+    setDraft(sessionId ? readDraft<string>(chatDraftKey(workbenchId, sessionId)) ?? "" : "");
     if (!sessionId) return;
     refresh().then(
       (s) => s?.active_run_id && follow(s.active_run_id),
       (e: unknown) => isCurrent() && setLoadError(e instanceof Error ? e.message : String(e)),
     );
     return stopStream;
-  }, [sessionId, refresh, follow, isCurrent]);
+  }, [workbenchId, sessionId, refresh, follow, isCurrent]);
 
-  // Pick up a new title after a rename in Chat threads.
+  // Pick up a new title after a rename in Threads.
   useEffect(() => {
     if (sessionId && refreshSignal) void api.getSession(sessionId).then((s) => { if (isCurrent()) setSession(s); }, () => undefined);
   }, [refreshSignal, sessionId, isCurrent]);
@@ -189,13 +203,18 @@ export function ChatPanel({ workbenchId, sessionId, canWrite, onCreate, onSessio
   async function submit(e?: FormEvent) {
     e?.preventDefault();
     const text = draft.trim();
-    if (!sessionId || !text || sending) return;
+    if (!sessionId || !draftKey || !text || sending) return;
+    // The submitted session's own draft, as sent: a late response clears only that, and only if it wasn't edited meanwhile.
+    const sentKey = draftKey;
+    const sentDraft = draft;
     setSending(true);
     setSendError(null);
     try {
       const run = await api.sendMessage(sessionId, text);
+      if (readDraft<string>(sentKey) === sentDraft) clearDraft(sentKey);
+      // Also when the reader left and came back to this chat while the send was pending (a newer opening of it).
+      if (openDraftKey.current === sentKey) setDraft((current) => (current === sentDraft ? "" : current));
       if (!isCurrent()) return;
-      setDraft("");
       await refresh();
       if (!isCurrent()) return;
       onSessionChanged();
@@ -234,7 +253,7 @@ export function ChatPanel({ workbenchId, sessionId, canWrite, onCreate, onSessio
         <p className="font-medium text-foreground">No chat open</p>
         {canWrite ? (
           <>
-            <p className="max-w-72 text-pretty">Ask the agent about this workbench&apos;s files. Earlier chats are listed under Chat threads.</p>
+            <p className="max-w-72 text-pretty">Ask the agent about this workbench&apos;s files. Earlier chats are listed under Threads.</p>
             <Button size="sm" onClick={onCreate}>
               <Plus aria-hidden /> New chat
             </Button>
@@ -248,7 +267,7 @@ export function ChatPanel({ workbenchId, sessionId, canWrite, onCreate, onSessio
   if (loadError) {
     return (
       <p role="alert" className="p-4 text-sm text-destructive">
-        Couldn&apos;t open this chat: {loadError}. Choose it again from Chat threads.
+        Couldn&apos;t open this chat: {loadError}. Choose it again from Threads.
       </p>
     );
   }
@@ -296,7 +315,7 @@ export function ChatPanel({ workbenchId, sessionId, canWrite, onCreate, onSessio
 
       {canWrite ? (
         <form onSubmit={submit} className="shrink-0 border-t border-border/60 bg-card/50 p-3">
-          <PromptPicker key={workbenchId} workbenchId={workbenchId} onInsert={text => setDraft(previous => previous ? `${previous}\n${text}` : text)} />
+          <PromptPicker key={workbenchId} workbenchId={workbenchId} onInsert={text => changeDraft(draft ? `${draft}\n${text}` : text)} />
           {sendError && (
             <p role="alert" className="mb-1.5 flex items-start gap-1.5 text-xs text-destructive">
               <CircleAlert className="mt-px size-3.5 shrink-0" aria-hidden />
@@ -311,7 +330,7 @@ export function ChatPanel({ workbenchId, sessionId, canWrite, onCreate, onSessio
               id="chat-composer"
               name="message"
               value={draft}
-              onChange={(e) => setDraft(e.target.value)}
+              onChange={(e) => changeDraft(e.target.value)}
               onKeyDown={onComposerKeyDown}
               rows={2}
               autoComplete="off"

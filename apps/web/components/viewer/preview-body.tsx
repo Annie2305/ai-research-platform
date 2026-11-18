@@ -123,21 +123,54 @@ function PdfPreview({ file, version }: Pick<Props, "file" | "version">) {
         if (cancelled) return;
         const host = container.current!;
         host.replaceChildren();
+        // Audit #6: a canvas at 1.5× and devicePixelRatio costs ~17 MB per page, so pages are sized placeholders until
+        // they come near the viewport, and their backing store is released again when they scroll far away.
+        const pages: { n: number; canvas: HTMLCanvasElement; task?: { cancel(): void }; drawn: boolean }[] = [];
         for (let n = 1; n <= doc.numPages; n++) {
-          const page = await doc.getPage(n);
+          const viewport = (await doc.getPage(n)).getViewport({ scale: 1.5 });
           if (cancelled) return;
-          const viewport = page.getViewport({ scale: 1.5 });
           const canvas = document.createElement("canvas");
-          canvas.width = Math.floor(viewport.width * devicePixelRatio);
-          canvas.height = Math.floor(viewport.height * devicePixelRatio);
+          canvas.width = 0;
+          canvas.height = 0;
           canvas.style.width = `${Math.floor(viewport.width)}px`;
-          canvas.style.height = `${Math.floor(viewport.height)}px`;
-          canvas.className = "mx-auto mb-4 max-w-full bg-white shadow-sm";
+          canvas.style.aspectRatio = `${viewport.width} / ${viewport.height}`;
+          canvas.className = "mx-auto mb-4 block max-w-full bg-white shadow-sm";
           canvas.setAttribute("role", "img");
           canvas.setAttribute("aria-label", `Page ${n} of ${doc.numPages}`);
+          canvas.dataset.page = String(n);
           host.append(canvas);
-          await page.render({ canvas, viewport, transform: devicePixelRatio === 1 ? undefined : [devicePixelRatio, 0, 0, devicePixelRatio, 0, 0] }).promise;
+          pages.push({ n, canvas, drawn: false });
         }
+        const draw = async (p: (typeof pages)[number]) => {
+          if (p.drawn || cancelled) return;
+          p.drawn = true;
+          const page = await doc.getPage(p.n);
+          const viewport = page.getViewport({ scale: 1.5 });
+          p.canvas.width = Math.floor(viewport.width * devicePixelRatio);
+          p.canvas.height = Math.floor(viewport.height * devicePixelRatio);
+          const task = page.render({ canvas: p.canvas, viewport, transform: devicePixelRatio === 1 ? undefined : [devicePixelRatio, 0, 0, devicePixelRatio, 0, 0] });
+          p.task = task;
+          await task.promise.catch(() => undefined); // cancelled when scrolled away
+          p.canvas.dataset.rendered = p.drawn ? "true" : "false";
+        };
+        const release = (p: (typeof pages)[number]) => {
+          if (!p.drawn) return;
+          p.task?.cancel();
+          p.drawn = false;
+          p.canvas.width = 0;
+          p.canvas.height = 0;
+          delete p.canvas.dataset.rendered;
+        };
+        const observer = new IntersectionObserver((entries) => {
+          for (const e of entries) {
+            const p = pages[Number((e.target as HTMLElement).dataset.page) - 1]!;
+            if (e.isIntersecting) void draw(p);
+            else release(p);
+          }
+        }, { rootMargin: "1200px 0px" });
+        pages.forEach((p) => observer.observe(p.canvas));
+        const destroyDoc = destroy;
+        destroy = () => { observer.disconnect(); destroyDoc?.(); };
         if (!cancelled) setState({ kind: "ready", pages: doc.numPages });
       } catch (e) {
         if (!cancelled) setState({ kind: "error", message: e instanceof Error ? e.message : String(e) });

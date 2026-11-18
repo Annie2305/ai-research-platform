@@ -155,7 +155,7 @@ describe("preset Library and closed handlers (ADR-023, AC-20)", () => {
   });
 
   it("only the implemented builtin and preset dispatcher are registered in Phase 2", async () => {
-    expect(BUILTIN_HANDLER_IDS).toEqual(["mock_lookup"]);
+    expect(BUILTIN_HANDLER_IDS).toEqual(["list_files", "read_file", "write_file", "search_files", "mock_lookup"]);
     expect(TOOL_DISPATCHERS).toEqual(["builtin", "preset"]);
     expect(builtinTool("arbitrary_handler", "1.0.0")).toBeUndefined();
     const wb = await setup();

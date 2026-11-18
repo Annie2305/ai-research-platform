@@ -6,7 +6,7 @@
 | **Commit** | `c6ee9ab` (branch `Annie2305/claude`) |
 | **Scope** | Whole repo: `apps/mock-api`, `apps/web`, tests |
 | **Checks run** | `npm run typecheck`: exit 0. `npm test`: 41 / 41 passed. Findings 3, 4 and 7 were reproduced with a scratch script. The BOM loss (finding 2) was reproduced in Node. |
-| **Status** | Report only. Nothing fixed yet. See [Routing](#routing) for where each finding goes. |
+| **Status** | **Closed and archived (2026-11-16).** All 13 findings are fixed: #1, #2, #3, #5 by ticket 42; #4, #8, #13 by ticket 14; #7, #9–#12 by ticket 15; #6 by ticket 17. The next audit is [2026-11-16](../audits/2026-11-16-ponytail-audit.md). See [Routing](#routing). |
 
 **What this repo does:** A multi-workbench AI research platform in Phase 1. A Next.js UI with three columns (File Explorer, Result Viewer, AI Chat) runs against an in-memory mock API with synthetic data.
 
