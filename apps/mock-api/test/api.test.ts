@@ -152,6 +152,22 @@ describe("API-origin byte serving (ADR-017, AC-05)", () => {
     const res = await fetch(apiBase + `/api/v1/files/${file.id}/versions/${version.id}/preview-token`, { method: "POST" });
     expect(res.status).toBe(415);
   });
+
+  it("honours one Range on version content with a 206 attachment, and 416 past the end (contract 0.4.11)", async () => {
+    const { file, version } = await findFile(ids.ap6, "/reports", "hostile.html");
+    const url = `/api/v1/files/${file.id}/versions/${version.id}/content`;
+    const whole = Buffer.from(await (await get(url)).arrayBuffer());
+    const part = await fetch(apiBase + url, { headers: { range: "bytes=2-5" } });
+    expect(part.status).toBe(206);
+    expect(part.headers.get("content-range")).toBe(`bytes 2-5/${whole.length}`);
+    expect(part.headers.get("content-disposition")).toMatch(/^attachment/);
+    expect(part.headers.get("content-type")).toBe("application/octet-stream");
+    expect(Buffer.from(await part.arrayBuffer())).toEqual(whole.subarray(2, 6));
+    const past = await fetch(apiBase + url, { headers: { range: `bytes=${whole.length}-` } });
+    expect(past.status).toBe(416);
+    expect(past.headers.get("content-range")).toBe(`bytes */${whole.length}`);
+    expect(((await past.json()) as ApiError).code).toBe("range_not_satisfiable");
+  });
 });
 
 describe("content origin (ADR-017)", () => {

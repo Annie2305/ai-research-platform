@@ -1,7 +1,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import type pg from "pg";
 import type { ServerResponse } from "node:http";
-import { CONTENT_ORIGIN_PREVIEW_TYPES, contentOriginHeaders, hasSignatureOf } from "@arp/shared-types/file-serving";
+import { CONTENT_ORIGIN_PREVIEW_TYPES, contentOriginHeaders, hasSignatureOf, signatureLength } from "@arp/shared-types/file-serving";
 import { ApiProblem, notFound } from "../errors.ts";
 import type { Files } from "./files.ts";
 
@@ -28,16 +28,20 @@ export interface ContentConfig {
 export class ContentTokens {
   constructor(private readonly pool: pg.Pool, private readonly files: Files, private readonly config: ContentConfig) {}
 
+  /** Authorises from metadata alone (audit #7). A preview reads at most the media type's signature bytes; the
+   * bytes themselves are verified when the token is used. */
   private async issue(user: string, fileId: string, versionId: string, purpose: "preview" | "download") {
-    const read = await this.files.read(user, fileId, versionId); // authorises and verifies the version exists
-    if (purpose === "preview" && !previewable(read.version.media_type!, read.bytes)) {
-      throw new ApiProblem(415, "unsupported_media_type", "This file type can't be previewed; download it instead");
+    const { file, version } = await this.files.version(user, fileId, { id: versionId });
+    if (purpose === "preview") {
+      const type = version.media_type!, n = signatureLength(type);
+      const head = n && CONTENT_ORIGIN_PREVIEW_TYPES.has(type) ? (await this.files.readRange(user, fileId, versionId, 0, n, false)).bytes : Buffer.alloc(0);
+      if (!previewable(type, head)) throw new ApiProblem(415, "unsupported_media_type", "This file type can't be previewed; download it instead");
     }
     const token = randomBytes(32).toString("base64url");
     const expires = (await this.pool.query<{ expires_at: Date }>(
       `INSERT INTO access_tokens(token_sha256,user_id,file_version_id,workbench_id,purpose,expires_at)
        VALUES($1,$2,$3,$4,$5, now() + make_interval(secs => $6)) RETURNING expires_at`,
-      [hash(token), user, versionId, read.file.workbench_id, purpose, TOKEN_TTL_SECONDS])).rows[0]!.expires_at;
+      [hash(token), user, versionId, file.workbench_id, purpose, TOKEN_TTL_SECONDS])).rows[0]!.expires_at;
     return { token, expires_at: expires.toISOString() };
   }
 

@@ -141,7 +141,12 @@ Small versions (below `STORAGE_MIN_OBJECT_BYTES + STORAGE_OBJECT_MARGIN_BYTES`, 
 their bytes staged in PostgreSQL and are readable at once. The **job-worker** packs each workbench's staged versions,
 oldest first, into one S3 object of at least that size (never mixing workbenches), reads it back, verifies it, flips
 the versions to packed in one transaction and then deletes the staged bytes. Larger versions are uploaded and verified
-as standalone objects before their metadata commits. Every read verifies SHA-256; packed reads are ranged GETs.
+as standalone objects before their metadata commits: uploads stream to S3 while they are hashed (multipart, 8 MiB
+parts) and are verified by a streamed read, so a 50 MiB upload never sits in memory whole (ticket 47). Every read
+verifies SHA-256; packed reads are ranged GETs. `read_file` and `Range` downloads fetch only the bytes asked for, after
+the whole version has been verified by a streamed hash (once per agent run for `read_file`). A process killed mid-upload
+can leave an incomplete multipart upload, which is not an object and is invisible to orphan GC: give the production
+bucket a lifecycle rule that aborts incomplete multipart uploads (for example after one day).
 
 | Variable | Default | Meaning |
 |---|---|---|

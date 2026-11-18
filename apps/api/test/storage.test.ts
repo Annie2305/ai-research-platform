@@ -190,7 +190,10 @@ describe("AC-07 storage recovery (fault injection at every step)", () => {
   it.each(STANDALONE_FAULT_POINTS)("a crash at %s commits no version and leaves only a detectable orphan", async (point) => {
     const { w, files, readFiles, healthy } = await faultyWorkbench(point);
     const first = await readFiles.write(w.userId, w.id, "/large.bin", randomBytes(standaloneThreshold(DEFAULT_STORAGE_POLICY)));
-    await expect(files.save(w.userId, first.file_id!, 1, randomBytes(standaloneThreshold(DEFAULT_STORAGE_POLICY) + 10))).rejects.toBeInstanceOf(InjectedFault);
+    // A streamed body, as uploads arrive (ticket 47): the fault points sit on the streaming path.
+    const body = randomBytes(standaloneThreshold(DEFAULT_STORAGE_POLICY) + 10);
+    const chunks = async function* () { for (let i = 0; i < body.length; i += 64 * 1024) yield body.subarray(i, i + 64 * 1024); };
+    await expect(files.save(w.userId, first.file_id!, 1, chunks())).rejects.toBeInstanceOf(InjectedFault);
     expect((await readFiles.versions(w.userId, first.file_id!)).map(v => v.version)).toEqual([1]);
     expect(await healthy.detectOrphans({ workbenchId: w.id })).toHaveLength(1);
     expect(await healthy.collectGarbage({ workbenchId: w.id })).toBe(1);

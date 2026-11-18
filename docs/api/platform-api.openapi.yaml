@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: AI Research Platform API
-  version: 0.4.10
+  version: 0.4.11
   summary: Public REST and SSE API of the AI Research Platform (v1 routes).
   description: |
     Phase 0 contract for spec v0.4. The frontend (Phase 1 mocks included) and all integration tests use only this API.
@@ -564,11 +564,18 @@ paths:
     get:
       tags: [content]
       operationId: downloadVersionContent
-      description: Version bytes, **always as an attachment**. Supports `Range`.
+      description: |
+        Version bytes, **always as an attachment**, with `Accept-Ranges: bytes`. A single `Range: bytes=…` range gets
+        206 with `Content-Range` (still an attachment, same safety headers); only those bytes are fetched from storage,
+        after the whole version has been verified. Several ranges, an unreadable `Range` or any `If-Range` get the whole
+        version (200). A range starting at or past the end is 416 `range_not_satisfiable` with `Content-Range: bytes */<size>`.
+      parameters:
+        - { name: Range, in: header, required: false, schema: { type: string, example: "bytes=0-1023" } }
       responses:
         "200": { $ref: "#/components/responses/FileBytes" }
-        "206": { $ref: "#/components/responses/FileBytes" }
+        "206": { $ref: "#/components/responses/FileBytesPart" }
         "404": { $ref: "#/components/responses/Error" }
+        "416": { description: "`range_not_satisfiable`", headers: { Content-Range: { required: true, schema: { type: string, pattern: "^bytes \\*/[0-9]+$" } } }, content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
   /api/v1/files/{fileId}/versions/{versionId}/restore:
     parameters: [ { $ref: "#/components/parameters/FileId" }, { $ref: "#/components/parameters/VersionId" } ]
     post:
@@ -908,6 +915,18 @@ components:
       content:
         application/octet-stream: { schema: { type: string, format: binary } }
         "*/*": { schema: { type: string, format: binary } }
+    FileBytesPart:
+      description: "One byte range of the version (`Range`), served as an attachment. `Digest-SHA256` is the whole version's."
+      headers:
+        Content-Range: { required: true, schema: { type: string, pattern: "^bytes [0-9]+-[0-9]+/[0-9]+$" } }
+        Content-Disposition: { required: true, schema: { type: string, pattern: "^attachment" } }
+        X-Content-Type-Options: { required: true, schema: { type: string, const: nosniff } }
+        Content-Security-Policy: { required: true, schema: { type: string, const: "sandbox; default-src 'none'" } }
+        Cache-Control: { required: true, schema: { type: string, const: "private, no-store" } }
+        Digest-SHA256: { schema: { type: string } }
+      content:
+        application/octet-stream: { schema: { type: string, format: binary } }
+        "*/*": { schema: { type: string, format: binary } }
 
   schemas:
     Uuid: { type: string, format: uuid }
@@ -926,7 +945,7 @@ components:
           type: string
           enum: [unauthenticated, forbidden, not_found, validation_failed, conflict, version_conflict, run_active, run_terminal,
                  not_cancellable, context_exceeded, config_invalid, idempotency_key_reused, staging_capacity_exceeded,
-                 access_revoked, unsupported_media_type, payload_too_large, last_owner, simulator_unavailable, internal]
+                 access_revoked, unsupported_media_type, payload_too_large, range_not_satisfiable, last_owner, simulator_unavailable, internal]
         message: { type: string }
         request_id: { type: string }
         retryable: { type: boolean }

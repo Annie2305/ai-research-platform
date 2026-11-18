@@ -605,7 +605,12 @@ export interface paths {
             };
             cookie?: never;
         };
-        /** @description Version bytes, **always as an attachment**. Supports `Range`. */
+        /**
+         * @description Version bytes, **always as an attachment**, with `Accept-Ranges: bytes`. A single `Range: bytes=…` range gets
+         *     206 with `Content-Range` (still an attachment, same safety headers); only those bytes are fetched from storage,
+         *     after the whole version has been verified. Several ranges, an unreadable `Range` or any `If-Range` get the whole
+         *     version (200). A range starting at or past the end is 416 `range_not_satisfiable` with `Content-Range: bytes *\/<size>`.
+         */
         get: operations["downloadVersionContent"];
         put?: never;
         post?: never;
@@ -1159,7 +1164,7 @@ export interface components {
         JobStatus: "queued" | "running" | "succeeded" | "failed" | "cancelled";
         Error: {
             /** @enum {string} */
-            code: "unauthenticated" | "forbidden" | "not_found" | "validation_failed" | "conflict" | "version_conflict" | "run_active" | "run_terminal" | "not_cancellable" | "context_exceeded" | "config_invalid" | "idempotency_key_reused" | "staging_capacity_exceeded" | "access_revoked" | "unsupported_media_type" | "payload_too_large" | "last_owner" | "simulator_unavailable" | "internal";
+            code: "unauthenticated" | "forbidden" | "not_found" | "validation_failed" | "conflict" | "version_conflict" | "run_active" | "run_terminal" | "not_cancellable" | "context_exceeded" | "config_invalid" | "idempotency_key_reused" | "staging_capacity_exceeded" | "access_revoked" | "unsupported_media_type" | "payload_too_large" | "range_not_satisfiable" | "last_owner" | "simulator_unavailable" | "internal";
             message: string;
             request_id: string;
             retryable?: boolean;
@@ -1735,6 +1740,22 @@ export interface components {
         /** @description File bytes, served as an attachment. */
         FileBytes: {
             headers: {
+                "Content-Disposition": string;
+                "X-Content-Type-Options": "nosniff";
+                "Content-Security-Policy": "sandbox; default-src 'none'";
+                "Cache-Control": "private, no-store";
+                "Digest-SHA256"?: string;
+                [name: string]: unknown;
+            };
+            content: {
+                "application/octet-stream": string;
+                "*/*": string;
+            };
+        };
+        /** @description One byte range of the version (`Range`), served as an attachment. `Digest-SHA256` is the whole version's. */
+        FileBytesPart: {
+            headers: {
+                "Content-Range": string;
                 "Content-Disposition": string;
                 "X-Content-Type-Options": "nosniff";
                 "Content-Security-Policy": "sandbox; default-src 'none'";
@@ -3084,7 +3105,9 @@ export interface operations {
     downloadVersionContent: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                Range?: string;
+            };
             path: {
                 fileId: components["parameters"]["FileId"];
                 versionId: components["parameters"]["VersionId"];
@@ -3094,8 +3117,18 @@ export interface operations {
         requestBody?: never;
         responses: {
             200: components["responses"]["FileBytes"];
-            206: components["responses"]["FileBytes"];
+            206: components["responses"]["FileBytesPart"];
             404: components["responses"]["Error"];
+            /** @description `range_not_satisfiable` */
+            416: {
+                headers: {
+                    "Content-Range": string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
         };
     };
     restoreVersion: {

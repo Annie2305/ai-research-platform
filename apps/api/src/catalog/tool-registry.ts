@@ -6,7 +6,7 @@ import { RunConfigError } from "../agent-config/agent-config.ts";
 import { presetBase, presetDefinition, presetInputValidator, type PresetRow } from "../library/presets.ts";
 import { authorize, type WorkbenchAction } from "../workbench/authorization.ts";
 
-interface Context { userId: string; workbenchId: string; runId?: string }
+interface Context { userId: string; workbenchId: string; runId?: string; verifiedVersions?: Set<string> }
 type Db = pg.Pool;
 type ToolRow = PresetRow & { tool_id: string; version: string; kind: string; name: string; description: string; required_permission: WorkbenchAction; status: string; owner_workbench_id: string | null };
 

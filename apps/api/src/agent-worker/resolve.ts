@@ -32,9 +32,9 @@ export function snapshotResolver(options: SnapshotResolverOptions): RunResolver 
     const config = await loadRunConfiguration(options.pool, options.policy, run.agent_config_version_id, options.libraryCaps ?? loadLibraryCaps(env));
     const { snapshot, entry } = config;
 
-    const tools: PlatformTool[] = await Promise.all(snapshot.tools.map((t) => resolveTool(
-      options.pool, t, { userId: run.user_id, workbenchId: run.workbench_id, runId: run.id }, { mockDelayMs: options.devToolDelayMs ?? 0 },
-    )));
+    // One context per run: its file tools share the versions this run has verified (ticket 47).
+    const context = { userId: run.user_id, workbenchId: run.workbench_id, runId: run.id, verifiedVersions: new Set<string>() };
+    const tools: PlatformTool[] = await Promise.all(snapshot.tools.map((t) => resolveTool(options.pool, t, context, { mockDelayMs: options.devToolDelayMs ?? 0 })));
 
     const secrets: string[] = [];
     let model;

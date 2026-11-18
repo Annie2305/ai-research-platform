@@ -7,7 +7,7 @@ import { isUuid, uuidv7 } from "../ids.ts";
 import { authorize } from "../workbench/authorization.ts";
 import { defaultStorage } from "../storage/default.ts";
 import { recordEdges, versionsUsedByRun, type Edge } from "../lineage/lineage.ts";
-import { InjectedFault, sha256, type Placement, type Storage, type StorageState } from "../storage/storage.ts";
+import { InjectedFault, type Placement, type Storage, type StorageState } from "../storage/storage.ts";
 
 type Db = Pick<pg.Pool, "query"> | pg.PoolClient;
 interface FileRow { id: string; workbench_id: string; folder_id: string; name: string; latest_version: number; deleted_at: Date | null; path: string; media_type: string }
@@ -17,6 +17,18 @@ interface Provenance { kind: VersionRow["created_by_kind"]; ref: string | null }
 export const MAX_FILE_BYTES = 50 * 1024 * 1024;
 /** Most rows one file search returns (contract `searchFiles`; audit #12). */
 export const SEARCH_LIMIT = 200;
+/** Bytes to store: in memory (tool writes, small saves) or streamed (uploads, copies, restores; audit #2). */
+export type FileBody = Buffer | AsyncIterable<Uint8Array>;
+const tooLarge = () => new ApiProblem(413, "payload_too_large", "File is too large");
+/** Passes `source` through, failing with 413 as soon as it exceeds MAX_FILE_BYTES (before the excess is stored). */
+async function* capped(source: AsyncIterable<Uint8Array>): AsyncGenerator<Uint8Array> {
+  let size = 0;
+  for await (const chunk of source) {
+    size += chunk.length;
+    if (size > MAX_FILE_BYTES) throw tooLarge();
+    yield chunk;
+  }
+}
 const conflict = () => new ApiProblem(409, "conflict", "An item with that name already exists");
 const versionConflict = () => new ApiProblem(409, "version_conflict", "This file changed. Reload the latest version before saving.");
 
@@ -35,6 +47,9 @@ const toFile = (f: FileRow): File => ({ id: f.id, workbench_id: f.workbench_id, 
 const toVersion = (v: VersionRow): FileVersion => ({ id: v.id, file_id: v.file_id, version: v.version, size: v.size, media_type: v.media_type, sha256: v.sha256, created_at: v.created_at.toISOString(), provenance: { kind: v.created_by_kind, ref: v.created_by_ref, user_id: v.created_by_user } });
 const FILE_SELECT = `SELECT f.*, rtrim(p.path,'/') || '/' || f.name AS path, COALESCE(v.media_type,'application/octet-stream') AS media_type FROM files f JOIN folder_paths p ON p.id=f.folder_id LEFT JOIN file_versions v ON v.file_id=f.id AND v.version=f.latest_version`;
 
+/** Bytes placed by `Files.upload`, waiting for `writeUpload` (or `discard`). */
+export interface Upload { readonly workbenchId: string; readonly placement: Placement }
+
 /** Logical files and immutable versions. Physical placement (staging, packs, standalone objects) belongs to `Storage`. */
 export class Files {
   private resolvedStorage: Storage | undefined;
@@ -43,8 +58,11 @@ export class Files {
   private get storage(): Storage { return this.resolvedStorage ??= defaultStorage(this.pool); }
 
   /** Large bytes are uploaded before the version transaction; a failed transaction abandons them to orphan GC. */
-  private async placed<T>(wb: string, bytes: Buffer, fn: (placement: Placement) => Promise<T>): Promise<T> {
-    const placement = await this.storage.prepare(wb, bytes);
+  private async placed<T>(wb: string, body: FileBody, fn: (placement: Placement) => Promise<T>): Promise<T> {
+    if (Buffer.isBuffer(body) && body.length > MAX_FILE_BYTES) throw tooLarge();
+    return this.committing(await this.storage.prepare(wb, Buffer.isBuffer(body) ? body : capped(body)), fn);
+  }
+  private async committing<T>(placement: Placement, fn: (placement: Placement) => Promise<T>): Promise<T> {
     try {
       return await fn(placement);
     } catch (e) {
@@ -95,15 +113,15 @@ export class Files {
     }
     return parent;
   }
-  private async append(tx: pg.PoolClient, user: string, fileId: string, bytes: Buffer, expected: number | undefined, provenance: Provenance, placement: Placement): Promise<FileVersion> {
+  private async append(tx: pg.PoolClient, user: string, fileId: string, expected: number | undefined, provenance: Provenance, placement: Placement): Promise<FileVersion> {
     const f = (await tx.query<FileRow>("SELECT * FROM files WHERE id=$1 AND deleted_at IS NULL FOR UPDATE", [fileId])).rows[0];
     if (!f) throw notFound();
     if (expected !== undefined && expected !== f.latest_version) throw versionConflict();
     const id = uuidv7();
     const v = (await tx.query<VersionRow>(`INSERT INTO file_versions(id,file_id,workbench_id,version,size,media_type,sha256,created_by_user,created_by_kind,created_by_ref,storage_state)
       VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING *`,
-    [id, f.id, f.workbench_id, f.latest_version + 1, bytes.length, sniffMediaType(f.name, bytes), sha256(bytes), user, provenance.kind, provenance.ref, placement.kind])).rows[0]!;
-    await this.storage.commit(tx, v, bytes, placement);
+    [id, f.id, f.workbench_id, f.latest_version + 1, placement.size, sniffMediaType(f.name, placement.head), placement.sha256, user, provenance.kind, provenance.ref, placement.kind])).rows[0]!;
+    await this.storage.commit(tx, v, placement);
     await recordEdges(tx, await this.provenanceEdges(tx, v, provenance)); // same transaction as the version (data-model §9)
     await tx.query("UPDATE files SET latest_version=$2 WHERE id=$1", [f.id, v.version]);
     return toVersion(v);
@@ -130,10 +148,7 @@ export class Files {
     await recordEdges(this.pool, [{ sourceType: "agent_run", sourceId: runId, relation: "used", targetType: "file_version", targetId: versionId, workbenchId }]);
   }
 
-  private checkBytes(bytes: Buffer) {
-    if (bytes.length > MAX_FILE_BYTES) throw new ApiProblem(413, "payload_too_large", "File is too large");
-  }
-  private async writeAt(tx: pg.PoolClient, user: string, wb: string, path: string, bytes: Buffer, placement: Placement, expected?: number, provenance: Provenance = { kind: "user", ref: null }, copy = false) {
+  private async writeAt(tx: pg.PoolClient, user: string, wb: string, path: string, placement: Placement, expected?: number, provenance: Provenance = { kind: "user", ref: null }, copy = false) {
     const parts = pathSegments(path);
     const name = parts.pop();
     if (!name) throw validationFailed("Path must name a file");
@@ -146,18 +161,29 @@ export class Files {
       f = { id: uuidv7() };
       await tx.query("INSERT INTO files(id,workbench_id,folder_id,name) VALUES($1,$2,$3,$4)", [f.id, wb, parent, name]);
     }
-    return this.append(tx, user, f.id, bytes, expected, provenance, placement);
+    return this.append(tx, user, f.id, expected, provenance, placement);
   }
-  async write(user: string, wb: string, path: string, bytes: Buffer, expected?: number, provenance?: Provenance) {
-    this.checkBytes(bytes);
+  async write(user: string, wb: string, path: string, body: FileBody, expected?: number, provenance?: Provenance) {
     pathSegments(path);
-    await authorize(this.pool, user, wb, "file.write"); // before anything is uploaded
-    return this.placed(wb, bytes, placement => this.mutation(user, wb, tx => this.writeAt(tx, user, wb, path, bytes, placement, expected, provenance)));
+    return this.writeUpload(user, await this.upload(user, wb, body), path, expected, provenance);
   }
-  async save(user: string, id: string, expected: number, bytes: Buffer) {
-    this.checkBytes(bytes);
+  /**
+   * The two halves of `write`, for a multipart upload whose `path` field may arrive after the file part: `upload`
+   * authorises and places the bytes (streamed and verified when large); `writeUpload` commits them as a version at
+   * `path`, or abandons the placement when that fails. An upload that is never written is abandoned by `discard`.
+   */
+  async upload(user: string, wb: string, body: FileBody): Promise<Upload> {
+    await authorize(this.pool, user, wb, "file.write"); // before anything is uploaded
+    return this.placed(wb, body, async placement => ({ workbenchId: wb, placement }));
+  }
+  async writeUpload(user: string, upload: Upload, path: string, expected?: number, provenance?: Provenance) {
+    const wb = upload.workbenchId;
+    return this.committing(upload.placement, placement => this.mutation(user, wb, tx => this.writeAt(tx, user, wb, path, placement, expected, provenance)));
+  }
+  async discard(upload: Upload) { await this.storage.abandon(upload.placement); }
+  async save(user: string, id: string, expected: number, body: FileBody) {
     const f = await this.file(this.pool, user, id, true);
-    return this.placed(f.workbench_id, bytes, placement => this.mutation(user, f.workbench_id, tx => this.append(tx, user, id, bytes, expected, { kind: "user", ref: null }, placement)));
+    return this.placed(f.workbench_id, body, placement => this.mutation(user, f.workbench_id, tx => this.append(tx, user, id, expected, { kind: "user", ref: null }, placement)));
   }
   async get(user: string, id: string) { return toFile(await this.file(this.pool, user, id)); }
   async list(user: string, wb: string, folderId?: string): Promise<FolderListing> {
@@ -184,28 +210,52 @@ export class Files {
     await this.file(this.pool, user, id, false, historical);
     return (await this.pool.query<VersionRow>("SELECT * FROM file_versions WHERE file_id=$1 ORDER BY version DESC", [id])).rows.map(toVersion);
   }
-  private async readIn(db: Db, user: string, fileId: string, versionId?: string) {
-    const file = await this.file(db, user, fileId, false, !!versionId);
-    if (versionId && !isUuid(versionId)) throw notFound();
-    const v = (await db.query<VersionRow>(`SELECT * FROM file_versions WHERE file_id=$1 AND ${versionId ? "id=$2" : "version=$2"}`, [fileId, versionId ?? file.latest_version])).rows[0];
+  /** Authorises a read and finds the version (by ID, by number, or the latest) from metadata alone. An explicit
+   * version ID may name a version of a deleted file (pinned attachments, earlier reads); otherwise the file is live. */
+  private async locate(db: Db, user: string, fileId: string, sel: { id?: string; number?: number } = {}, historical = sel.id !== undefined) {
+    const file = await this.file(db, user, fileId, false, historical);
+    if (sel.id !== undefined && !isUuid(sel.id)) throw notFound();
+    const v = (await db.query<VersionRow>(`SELECT * FROM file_versions WHERE file_id=$1 AND ${sel.id !== undefined ? "id=$2" : "version=$2"}`, [fileId, sel.id ?? sel.number ?? file.latest_version])).rows[0];
     if (!v) throw notFound();
+    return { file, v };
+  }
+  private async readIn(db: Db, user: string, fileId: string, versionId?: string) {
+    const { file, v } = await this.locate(db, user, fileId, { id: versionId });
     return { file: toFile(file), version: toVersion(v), bytes: await this.storage.read(db, v) };
   }
+  /** Whole version, verified (length and SHA-256) before it is returned. */
   async read(user: string, fileId: string, versionId?: string) { return this.readIn(this.pool, user, fileId, versionId); }
+  /** Authorises a read and returns the file and version metadata without touching their bytes (audit #7). */
+  async version(user: string, fileId: string, sel: { id?: string; number?: number } = {}, historical?: boolean) {
+    const { file, v } = await this.locate(this.pool, user, fileId, sel, historical);
+    return { file: toFile(file), version: toVersion(v) };
+  }
+  /** Verifies a version's integrity from a streamed read (no full copy in memory). */
+  async verify(user: string, fileId: string, versionId: string) {
+    const { v } = await this.locate(this.pool, user, fileId, { id: versionId });
+    await this.storage.verify(this.pool, v);
+  }
+  /**
+   * `length` bytes from `offset` of a version, fetching only those bytes (audit #6, #8). With `verify`, the whole
+   * version is first checked by a streamed hash; without it, the caller must already have verified this version.
+   */
+  async readRange(user: string, fileId: string, versionId: string, offset: number, length: number, verify: boolean) {
+    const { file, v } = await this.locate(this.pool, user, fileId, { id: versionId });
+    if (verify) await this.storage.verify(this.pool, v);
+    return { file: toFile(file), version: toVersion(v), bytes: await this.storage.readRange(this.pool, v, offset, length) };
+  }
   async copy(user: string, id: string, wb: string, path: string, version?: number) {
     pathSegments(path);
-    const source = await this.file(this.pool, user, id);
-    const v = version === undefined ? undefined : (await this.pool.query<{ id: string }>("SELECT id FROM file_versions WHERE file_id=$1 AND version=$2", [source.id, version])).rows[0]?.id;
-    if (version !== undefined && !v) throw notFound();
-    const read = await this.readIn(this.pool, user, id, v);
+    const { v } = await this.locate(this.pool, user, id, version === undefined ? {} : { number: version }, false);
     await authorize(this.pool, user, wb, "file.write");
-    // ADR-004: the destination gets its own copy of the bytes, placed in its own workbench's storage.
-    return this.placed(wb, read.bytes, placement => this.mutation(user, wb, tx => this.writeAt(tx, user, wb, path, read.bytes, placement, undefined, { kind: "copy", ref: read.version.id! }, true)));
+    // ADR-004: the destination gets its own copy of the bytes, placed in its own workbench's storage. They stream
+    // from the source, which is verified as it is read: a mismatch fails the copy before anything commits.
+    return this.placed(wb, this.storage.stream(this.pool, v), placement => this.mutation(user, wb, tx => this.writeAt(tx, user, wb, path, placement, undefined, { kind: "copy", ref: v.id }, true)));
   }
   async restore(user: string, id: string, versionId: string) {
     const file = await this.file(this.pool, user, id, true);
-    const source = await this.readIn(this.pool, user, id, versionId);
-    return this.placed(file.workbench_id, source.bytes, placement => this.mutation(user, file.workbench_id, tx => this.append(tx, user, id, source.bytes, undefined, { kind: "restore", ref: versionId }, placement)));
+    const { v } = await this.locate(this.pool, user, id, { id: versionId });
+    return this.placed(file.workbench_id, this.storage.stream(this.pool, v), placement => this.mutation(user, file.workbench_id, tx => this.append(tx, user, id, undefined, { kind: "restore", ref: v.id }, placement)));
   }
   async createFolder(user: string, wb: string, parent: string | undefined, name: string): Promise<Folder> {
     validateName(name);

@@ -103,7 +103,7 @@ function optionalString(body: Record<string, unknown>, key: string): string | un
 }
 
 export { sendFileBytesAsAttachment, contentOriginHeaders } from "@arp/shared-types/file-serving";
-import { sendFileBytesAsAttachment, contentOriginHeaders } from "@arp/shared-types/file-serving";
+import { sendFileBytesAsAttachment, contentOriginHeaders, parseByteRange } from "@arp/shared-types/file-serving";
 
 function wrap(router: Router, store: Store, config: MockConfig) {
   return async (req: IncomingMessage, res: ServerResponse) => {
@@ -340,9 +340,16 @@ export function createApiServer(store: Store, config: MockConfig): Server {
     const { version, file } = store.readVersion(userId, params.fileId!);
     sendFileBytesAsAttachment(res, version.bytes, version.media_type, file.name, version.sha256);
   });
-  r.on("GET", "/api/v1/files/{fileId}/versions/{versionId}/content", ({ res, params, userId }) => {
+  r.on("GET", "/api/v1/files/{fileId}/versions/{versionId}/content", ({ req, res, params, userId, requestId }) => {
     const { version, file } = store.readVersion(userId, params.fileId!, params.versionId!);
-    sendFileBytesAsAttachment(res, version.bytes, version.media_type, file.name, version.sha256);
+    const ifRange = req.headers["if-range"];
+    const range = parseByteRange(req.headers.range, version.bytes.length, ifRange === undefined ? undefined : String(ifRange));
+    if (range === "unsatisfiable") {
+      res.setHeader("content-range", `bytes */${version.bytes.length}`);
+      return sendError(res, 416, "range_not_satisfiable", "The requested range is outside the file", requestId);
+    }
+    sendFileBytesAsAttachment(res, range ? version.bytes.subarray(range.start, range.end + 1) : version.bytes, version.media_type, file.name, version.sha256,
+      range ? { part: { start: range.start, size: version.bytes.length } } : { acceptRanges: true });
   });
   r.on("POST", "/api/v1/files/{fileId}/versions/{versionId}/download-link", ({ res, params, userId }) => {
     const { token, expires_at } = store.createDownloadToken(userId, params.fileId!, params.versionId!);
