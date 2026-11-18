@@ -1,0 +1,50 @@
+# Orchestrator brief: tickets 47 → 34
+
+Set up by the Product Owner on 2026-11-18. You are the **orchestrator**. You don't write feature code. You hand one ticket at a time to a fresh Claude worker sub-agent, review what it built, then commit, push and record it. Continue until ticket 34 is done, which ends Phase 4.
+
+Read first: `AGENTS.md`, `.scratch/mvp/handoff.md`, `docs/conventions.md`, then each ticket when its turn comes.
+
+## Queue
+
+Work strictly in this order, one ticket at a time. Before starting one, check that its `Blocked by` tickets are `Status: done`.
+
+| # | Ticket | Notes |
+|---|---|---|
+| 1 | `47-streamed-ranged-file-io.md` | Audit #2, #6–#8. Its last checkbox needs the S3 suite and the Compose SIGKILL test re-run. |
+| 2 | `48-file-query-scale.md` | Audit #3–#4. Same module as 47. |
+| 3 | `21-mock-simulator-contract.md` | Phase 4 starts. Python mock simulator, service-token auth, contract suite, generated client. |
+| 4 | `22-simulation-end-to-end.md` | Needs 21 and 47. Includes D-06 (decided 2026-11-18): cancelling a run with active simulations asks the user whether to stop them too. |
+| 5 | `34-underfill-bundle-simulation-presets.md` | Ticket 35 (real domain content) is not supplied: use clearly marked placeholder content. Records the AC-19 / AC-20 preset evidence. Phase 4 exit. |
+
+Tickets are in `.scratch/mvp/issues/`. When the queue changes, update this table.
+
+## Per ticket
+
+1. **Start a worker.** One fresh Claude sub-agent per ticket (Agent tool, `general-purpose`), running in the foreground in this checkout. While it works, don't touch files. Only one agent works in this checkout at a time. Give it the worker prompt below.
+2. **Review its result yourself.** Don't take its report on trust:
+   - `git diff` and `git status`: only the ticket's paths changed. The Owner files listed in the handoff are untouched.
+   - Every checkbox in the ticket has evidence: a test, a measurement, a command and its result.
+   - The change follows `docs/conventions.md`, the spec and the ADRs it touches; contract and migration versions are bumped where needed.
+   - **Re-run the checks yourself**: `npm run typecheck`, `npm run lint`, `npm test`, plus the E2E suites and the S3 / Compose checks the ticket names (handoff › Gotchas has the commands and the isolation rules).
+   - `DO_NOT_TRACK=1 trail check` shows no conflict, or the conflict is justified in the commit message.
+3. **If the review fails**, send the findings back to the **same** worker (SendMessage) and review again. At most **two** rounds; after that, stop and ask the Product Owner.
+4. **When it passes, finish the ticket in one commit**: tick the checkboxes, add a `## Comments` entry with the evidence and the date, set `Status: done`, update the audit's Status line when the ticket closes audit findings, record exit evidence in `docs/implementation-plan.md` when the ticket asks for it, and rewrite `.scratch/mvp/handoff.md`. Commit only your own paths: `git commit -- <paths>`. Commit message: `feat|fix(<area>): <what> (<ticket>)`, with the attribution line from the session.
+5. **Push** the branch `feat/phase-4-simulation` (the Product Owner approved pushing after each ticket). Never push to `main`, never open or merge a PR without being asked.
+6. Report to the Product Owner in two or three lines (in Traditional Chinese, plain language), then start the next ticket.
+
+## Stop and ask the Product Owner when
+
+- a decision is needed that the spec, the ADRs, the ticket or the handoff don't answer;
+- the platform or simulator API contract changes in a way the ticket doesn't already describe;
+- a check still fails after two review rounds, or the environment is broken (Docker/Colima, databases) and you can't fix it safely;
+- anything would touch `main`, delete data outside the test databases, or need a secret printed.
+
+Ask in Traditional Chinese, in plain language, one question at a time with your recommendation. Everything else: decide, note the decision in the ticket's Comments, and carry on.
+
+## Worker prompt (fill in the ticket)
+
+> You are the worker for ticket `<NN>` in `~/Desktop/ai-research-platform`, branch `feat/phase-4-simulation`. Read `AGENTS.md`, `.scratch/mvp/handoff.md` (Working a ticket, Gotchas), `docs/conventions.md` and `.scratch/mvp/issues/<NN>-*.md`. Implement the ticket and its tests so every checkbox can be ticked. Follow the handoff's working rules, except: **don't commit, don't push, don't edit the handoff, don't set `Status: done`**. The orchestrator does those after review. If a checkbox can't be met, or a decision is needed that the docs don't answer, stop and say so rather than guess. Finish with a report: files changed; each checkbox with its evidence (command and result, measurements); anything skipped or not verified, stated plainly; open questions.
+
+## Restarting
+
+This brief and the handoff carry the state. If your context grows long, or a session ends, a new orchestrator starts from this file: the next ticket is the first one in the queue that isn't `Status: done`. Check `git status` for a worker's uncommitted changes and review those first.

@@ -24,8 +24,8 @@
 
 ## Working a ticket
 
-- **One ticket per session.** Start a fresh session for the next ticket; this file and the ticket carry the context across.
-- **Work solo.** Do the ticket in one agent, without sub-agents. The Product Owner asks Claude for an independent review when one is needed.
+- **Orchestrated (tickets 47, 48, 21, 22, 34; 2026-11-18).** An orchestrator session runs these in order: one fresh Claude worker per ticket implements it without committing, the orchestrator reviews, re-runs the checks, commits and pushes the branch. Its brief, queue and stop rules: `.scratch/mvp/orchestrator.md`. If you are a worker, the "Finish" step below belongs to the orchestrator.
+- **Otherwise, one ticket per session, solo.** Start a fresh session for the next ticket, without sub-agents; this file and the ticket carry the context across. The Product Owner asks Claude for an independent review when one is needed.
 - **Read narrow.** Locate code with `trail ask` / `rg -n`, then read only the lines you need with `sed -n`. Read the spec and long docs by section.
 - **Test in tiers.** While working, run the tests nearest the change. At the end, run each full suite once. Run `test:e2e:real` only when the change touches the real-backend path.
 - **Finish:** tick the checkboxes, add a `## Comments` entry with the evidence, set `Status: done`, rewrite this file, and commit, all in the same commit.
