@@ -1,6 +1,6 @@
 # UI/UX healthcheck tickets
 
-Source: [2026-11-14 healthcheck report](report.md). One ticket per finding; HC numbers match the report. HC-01–HC-04 and HC-08 are complete; HC-05–07 are filed and not implemented.
+Source: [2026-11-14 healthcheck report](report.md). One ticket per finding; HC numbers match the report. HC-01–HC-05 and HC-08 are complete; HC-06 and HC-07 are filed and not implemented (HC-06 left as is by the Product Owner, 2026-11-19: recovery/purge policy undecided).
 
 | Ticket | Scope | Severity | Status |
 | --- | --- | --- | --- |
@@ -8,7 +8,7 @@ Source: [2026-11-14 healthcheck report](report.md). One ticket per finding; HC n
 | [HC-02](issues/02-compact-workspace-layout.md) | Keep workspace navigation and controls reachable on narrow screens | High | done |
 | [HC-03](issues/03-settings-library-draft-protection.md) | Protect unsaved Settings and Library drafts | High | done |
 | [HC-04](issues/04-chat-session-drafts.md) | Preserve unsent chat drafts per workbench and session | High | done |
-| [HC-05](issues/05-upload-feedback.md) | Announce upload activity and per-file outcomes | Medium | ready-for-agent |
+| [HC-05](issues/05-upload-feedback.md) | Announce upload activity and per-file outcomes | Medium | done |
 | [HC-06](issues/06-deleted-file-recovery.md) | Define and implement recovery of deleted files and folders | High | needs-triage |
 | [HC-07](issues/07-scoped-file-search.md) | Add scoped filename/path search and file-type filters | Medium | ready-for-agent |
 | [HC-08](issues/08-library-save-footer.md) | Keep Library draft status and save actions visible | Medium | done |

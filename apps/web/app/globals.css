@@ -29,6 +29,23 @@
   }
 }
 
+/* Indeterminate upload progress (HC-05): a sliding segment, or a still full-width bar with reduced motion. */
+@keyframes upload-indeterminate {
+  from { transform: translateX(-100%); }
+  to { transform: translateX(250%); }
+}
+.upload-indeterminate {
+  width: 40%;
+  animation: upload-indeterminate 1.4s ease-in-out infinite;
+}
+@media (prefers-reduced-motion: reduce) {
+  .upload-indeterminate {
+    width: 100%;
+    opacity: 0.45;
+    animation: none;
+  }
+}
+
 :root {
   color-scheme: light;
   --background: oklch(1 0 0);

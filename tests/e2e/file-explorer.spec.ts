@@ -39,7 +39,7 @@ test("uploads a file into a folder without a page reload; re-uploading shows the
   const name = `${unique("upload")}.csv`;
 
   await uploadInto(page, "data", name, "a,b\n1,2\n");
-  await expect(page.getByRole("status").filter({ hasText: /^Uploaded / })).toHaveText(`Uploaded ${name} (v1) to /data.`);
+  await expect(page.getByRole("status").filter({ hasText: /^Uploaded / })).toHaveText(`Uploaded ${name} (v1) to /data in CoWoS-AP6.`);
   await expect(item(page, name)).toBeVisible();
   await expect(item(page, name)).toContainText(/v1$/);
   await expect(item(page, "sample.csv")).toBeVisible(); // siblings still listed

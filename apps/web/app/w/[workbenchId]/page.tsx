@@ -157,6 +157,7 @@ export default function WorkbenchPage() {
       explorer={(
         <FileExplorer
           workbenchId={current.id}
+          workbenchName={current.name}
           canWrite={canWrite}
           onOpenFile={(file) => { viewerTabs.open(file); setViewerReveals((n) => n + 1); }}
           onOpenVersions={(file) => { viewerTabs.openVersions(file); setViewerReveals((n) => n + 1); }}

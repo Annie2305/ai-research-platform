@@ -3,7 +3,7 @@ import { openWorkbench, seedFile, item, runAction, unique } from "../../../tests
 import { writeFile } from "node:fs/promises";
 
 // Unresolved findings reproduce audit observations. The fullscreen probe now checks
-// the HC-01 fix. No real API or provider is involved.
+// the HC-01 fix; the slow-upload half of the last probe checks the HC-05 fix. No real API or provider is involved.
 async function evidence(page: Page, info: TestInfo, data: unknown) {
   await writeFile(info.outputPath("observation.json"), JSON.stringify(data, null, 2));
   await page.screenshot({ path: info.outputPath("screen.png") });
@@ -84,9 +84,11 @@ test("slow upload feedback and delete recovery", async ({ page }, info) => {
   const chooserPromise = page.waitForEvent("filechooser");
   await page.getByRole("button", { name: "Upload file", exact: true }).click();
   await (await chooserPromise).setFiles({ name: `${unique("pending")}.txt`, mimeType: "text/plain", buffer: Buffer.from("Synthetic pending upload") });
-  await expect(page.getByRole("button", { name: "Upload file", exact: true })).toBeDisabled();
-  const duringUpload = { statusMessages: await page.getByRole("status").allTextContents(), progressIndicators: await page.getByRole("progressbar").count(), label: await page.getByRole("button", { name: "Upload file", exact: true }).textContent() };
-  expect(duringUpload.statusMessages.filter(text => /upload/i.test(text))).toHaveLength(0);
+  // HC-05 fixed: the button says "Uploading…", a polite status names the file and destination, and an indeterminate bar shows.
+  await expect(page.getByRole("button", { name: "Uploading…", exact: true })).toBeDisabled();
+  await expect(page.getByRole("status").filter({ hasText: /^Uploading file 1 of 1 to \/ in CoWoS-AP6: pending-.+\.txt…$/ })).toHaveCount(1);
+  const duringUpload = { statusMessages: await page.getByRole("status").allTextContents(), progressIndicators: await page.getByRole("progressbar").count(), label: await page.getByRole("button", { name: "Uploading…", exact: true }).textContent() };
+  expect(duringUpload.progressIndicators).toBe(1);
   release();
   await expect(page.getByRole("button", { name: "Upload file", exact: true })).toBeEnabled();
   await item(page, file).click();

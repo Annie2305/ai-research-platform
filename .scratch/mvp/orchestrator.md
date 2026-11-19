@@ -1,6 +1,6 @@
 # Orchestrator brief: tickets 47 → 34
 
-Set up by the Product Owner on 2026-11-18. You are the **orchestrator**. You don't write feature code. You hand one ticket at a time to a fresh Claude worker sub-agent, have a separate Claude **testing** sub-agent run the full verification, get an independent Codex `gpt-6.2-astra` review, judge the results, then commit, push and record it. Continue until ticket 34 is done, which ends Phase 4.
+Set up by the Product Owner on 2026-11-18. You are the **orchestrator**. You don't write feature code. You hand one ticket at a time to a fresh Claude worker sub-agent, have a separate Claude **testing** sub-agent run the full verification, get an independent Codex `gpt-6.2-astra` review, judge the results, then commit, push and record it. Work through the queue below in order (as of 2026-11-19: HC-05, 43, HC-07, 38, 44; the simulator tickets are paused).
 
 **Roles (Product Owner, 2026-11-19):** orchestrator (schedules, reviews, judges, commits, pushes, reports); worker (implements the ticket and its tests, runs only the nearest tests); testing agent (runs every suite and measurement the ticket needs, edits no files, cleans up what it starts); Codex `gpt-6.2-astra` (read-only review).
 
@@ -12,13 +12,17 @@ Work strictly in this order, one ticket at a time. Before starting one, check th
 
 | # | Ticket | Notes |
 |---|---|---|
-| 1 | `47-streamed-ranged-file-io.md` | Audit #2, #6–#8. Its last checkbox needs the S3 suite and the Compose SIGKILL test re-run. |
-| 2 | `48-file-query-scale.md` | Audit #3–#4. Same module as 47. Session of 2026-11-18/19 stops after 48 (Product Owner, usage). |
-| 3 | `21-mock-simulator-contract.md` | Phase 4 starts. Python mock simulator, service-token auth, contract suite, generated client. Build the fixtures from ticket 35's Comments (Product Owner content, 2026-11-18). |
-| 4 | `22-simulation-end-to-end.md` | Needs 21 and 47. Includes D-06 (decided 2026-11-18): cancelling a run with active simulations asks the user whether to stop them too. |
-| 5 | `34-underfill-bundle-simulation-presets.md` | Use ticket 35's Comments (Product Owner content, 2026-11-18); mark synthetic numbers and unconfirmed conventions, and draft the `system` prompt for Product Owner review. Records the AC-19 / AC-20 preset evidence. Phase 4 exit. |
+| 1 | `47-streamed-ranged-file-io.md` | **Done** (`ab042ba`). |
+| 2 | `48-file-query-scale.md` | **Done** (`1b4c4ba`). |
+| 3 | `.scratch/ui-healthcheck/issues/05-upload-feedback.md` (HC-05) | Upload feedback in the Explorer. Shared wording in `apps/web/lib/uploads.ts`. |
+| 4 | `43-chat-file-mentions-and-drop.md` | Reuses HC-05's `uploads.ts` (and its pre-send size check). |
+| 5 | `.scratch/ui-healthcheck/issues/07-scoped-file-search.md` (HC-07) | Scoped file search and type filters. |
+| 6 | `38-idempotency-keys.md` | Status codes decided 2026-11-18. Also closes HC-05's retry gap (upload route). |
+| 7 | `44-deployment-readiness.md` | Web image, compose `web` service, `deployment.md`. No OIDC/Helm. |
+| — | `21`, `22`, `34` | **Paused** (Product Owner, 2026-11-19): the vendor already builds the Simulator Service, so the contract may need to follow the vendor's API. Waiting for the vendor's API document. Partial ticket 21 work is in `git stash` ("WIP ticket 21 mock simulator…", without its `.venv`). Fixtures from ticket 35's Comments. |
+| — | HC-06 | **Left as is** (Product Owner, 2026-11-19): recovery and purge policy undecided (F-07). |
 
-Tickets are in `.scratch/mvp/issues/`. When the queue changes, update this table.
+MVP tickets are in `.scratch/mvp/issues/` (`**Status:**` line); HC tickets in `.scratch/ui-healthcheck/issues/` (`Status:` line, plus the table in `.scratch/ui-healthcheck/tickets.md`). When the queue changes, update this table.
 
 ## Per ticket
 
