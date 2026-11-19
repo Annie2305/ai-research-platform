@@ -81,9 +81,14 @@ export const api = {
       body: JSON.stringify({ destination_workbench_id: destinationWorkbenchId, path }),
     }),
   getFile: (fileId: string) => request<File>(`/api/v1/files/${encodeURIComponent(fileId)}`),
-  /** Files of one workbench whose path contains `query` (1–200 characters), ordered by path; at most 200. */
-  searchFiles: (workbenchId: string, query: string) =>
-    request<File[]>(`/api/v1/workbenches/${encodeURIComponent(workbenchId)}/search?q=${encodeURIComponent(query)}`),
+  /**
+   * Files of one workbench whose path contains `query` (1–200 characters), ordered by path; at most 200. With
+   * `includeShared`, resources shared with the workbench too (marked `shared`, read-only).
+   */
+  searchFiles: (workbenchId: string, query: string, includeShared = false) =>
+    request<File[]>(
+      `/api/v1/workbenches/${encodeURIComponent(workbenchId)}/search?q=${encodeURIComponent(query)}${includeShared ? "&include_shared=true" : ""}`,
+    ),
   listVersions: (fileId: string) => request<FileVersion[]>(`/api/v1/files/${encodeURIComponent(fileId)}/versions`),
   restoreVersion: (fileId: string, versionId: string) =>
     request<FileVersion>(`/api/v1/files/${encodeURIComponent(fileId)}/versions/${encodeURIComponent(versionId)}/restore`, { method: "POST" }),

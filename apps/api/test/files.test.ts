@@ -157,6 +157,11 @@ it("resolves the same paths upward from each folder in lookups, listings, search
 
   // Search matches folder names on the way down, only in its own workbench.
   expect((await req("GET", `/api/v1/workbenches/${w.id}/search?q=x/y`, { as: w.as })).json.map((f: { path: string }) => f.path)).toEqual(["/deep/x/y/z.txt"]);
+  // The Explorer's shared scope (HC-07) asks with include_shared: no grants exist before ticket 25, so it adds nothing.
+  const withShared = (await req("GET", `/api/v1/workbenches/${w.id}/search?q=x/y&include_shared=true`, { as: w.as })).json;
+  expect(withShared.map((f: { path: string; shared: boolean }) => [f.path, f.shared])).toEqual([["/deep/x/y/z.txt", false]]);
+  expect((await req("GET", `/api/v1/workbenches/${w.id}/search?q=x&include_shared=yes`, { as: w.as })).status).toBe(422);
+  expect((await req("GET", `/api/v1/workbenches/${w.id}/search?q=x&include_shared=true&include_shared=false`, { as: w.as })).status).toBe(422);
 
   // Moving a middle folder changes every path below it, with no rewrite of the files themselves.
   const moved = await req("PATCH", `/api/v1/folders/${x.id}`, { as: w.as, body: { parent_id: w.id, name: "moved" } });

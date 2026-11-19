@@ -748,6 +748,23 @@ describe("chat file references: create-only uploads, search, attachments (ticket
     expect((await get(`/api/v1/workbenches/${ids.ap3}/search?q=a`)).status).toBe(404);
   });
 
+  it("searches resources shared with the workbench only with include_shared, read-only, never the rest of their workbench (HC-07)", async () => {
+    const search = async (q: string, shared?: string) =>
+      (await (await get(`/api/v1/workbenches/${ids.ap6}/search?q=${q}${shared ? `&include_shared=${shared}` : ""}`)).json()) as { path: string; shared: boolean; workbench_id: string }[];
+    // AP3 grants AP6 one file and the /standards folder; its other files stay out of reach.
+    // (An earlier test copies the shared CSV into AP6 as /imported/materials.csv: an own file, not this one.)
+    expect(await search("material-properties")).toEqual([]);
+    expect(await search("material-properties", "false")).toEqual([]);
+    const shared = await search("e", "true");
+    const sharedPaths = shared.filter((f) => f.shared).map((f) => f.path);
+    expect(sharedPaths).toEqual(["/reference/material-properties.csv", "/standards/jedec-notes.txt"]);
+    expect(shared.filter((f) => f.shared).every((f) => f.workbench_id === ids.ap3)).toBe(true);
+    expect(shared.some((f) => !f.shared && f.path === "/notes/readme.md")).toBe(true);
+    expect(await search("confidential", "true")).toEqual([]);
+    expect((await get(`/api/v1/workbenches/${ids.ap6}/search?q=a&include_shared=yes`)).status).toBe(422);
+    expect((await get(`/api/v1/workbenches/${ids.ap6}/search?q=a&include_shared=true&include_shared=false`)).status).toBe(422);
+  });
+
   it("pins file_refs as message.attachments; with read_file enabled the scripted run reads the exact version", async () => {
     const wb = await ownWorkbench();
     const path = `/uploads/pinned-${Date.now()}.txt`;

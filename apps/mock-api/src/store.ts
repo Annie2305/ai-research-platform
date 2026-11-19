@@ -464,16 +464,42 @@ export class Store {
     return { folders, files, next_cursor: null };
   }
 
-  /** searchFiles: live files of one workbench whose path contains `query` (case-insensitive), by path, at most 200. */
-  searchFiles(userId: string, workbenchId: string, query: string): File[] {
+  /**
+   * searchFiles: live files of one workbench whose path contains `query` (case-insensitive), by path, at most 200.
+   * With `includeShared`, also the live files `listShared` reaches (granted files, and every file below a granted
+   * folder), marked shared (read-only); their paths are in the owning workbench.
+   */
+  searchFiles(userId: string, workbenchId: string, query: string, includeShared = false): File[] {
     if (!this.roleOf(userId, workbenchId)) throw new NotFound();
     const q = query.toLowerCase();
-    return [...this.files.values()]
+    const own = [...this.files.values()]
       .filter((f) => f.workbench_id === workbenchId && !f.deleted && !this.inDeletedFolder(f))
-      .map((f) => this.toFile(f))
+      .map((f) => this.toFile(f));
+    const shared = includeShared ? this.sharedFiles(userId, workbenchId) : [];
+    return [...own, ...shared]
       .filter((f) => f.path!.toLowerCase().includes(q))
-      .sort((a, b) => a.path!.localeCompare(b.path!))
+      .sort((a, b) => a.path!.localeCompare(b.path!) || a.id!.localeCompare(b.id!))
       .slice(0, 200);
+  }
+
+  /** Every live file reached by the grants `listShared` shows (to this workbench or the caller), once each. */
+  private sharedFiles(userId: string, workbenchId: string): File[] {
+    const { folders = [], files = [] } = this.listShared(userId, workbenchId);
+    const byId = new Map<string, File>(files.map((f) => [f.id!, f]));
+    if (folders.length === 0) return [...byId.values()];
+    // Only the granted folders' own workbenches are looked at; a file counts when a granted folder is an ancestor.
+    const roots = new Set(folders.map((f) => f.id!));
+    const sources = new Set(folders.map((f) => f.workbench_id!));
+    for (const f of this.files.values()) {
+      if (!sources.has(f.workbench_id) || f.deleted || this.inDeletedFolder(f)) continue;
+      for (let folder = this.folders.get(f.folder_id); folder; folder = folder.parent_id ? this.folders.get(folder.parent_id) : undefined) {
+        if (roots.has(folder.id)) {
+          byId.set(f.id, this.toFile(f, true));
+          break;
+        }
+      }
+    }
+    return [...byId.values()];
   }
 
   private inDeletedFolder(f: StoredFile): boolean {

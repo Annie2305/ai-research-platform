@@ -237,7 +237,11 @@ export function createApiServer(store: Store, config: MockConfig): Server {
   r.on("GET", "/api/v1/workbenches/{workbenchId}/search", ({ res, params, url, userId }) => {
     const q = url.searchParams.get("q") ?? "";
     if (q.length < 1 || q.length > 200) throw new ValidationFailed("q must be 1..200 characters");
-    sendJson(res, 200, store.searchFiles(userId, params.workbenchId!, q));
+    const shared = url.searchParams.getAll("include_shared");
+    const includeShared = shared[0] ?? "false";
+    // Like the real API's schema: one boolean, given at most once.
+    if (shared.length > 1 || (includeShared !== "true" && includeShared !== "false")) throw new ValidationFailed("include_shared must be given once, as true or false");
+    sendJson(res, 200, store.searchFiles(userId, params.workbenchId!, q, includeShared === "true"));
   });
   r.on("POST", "/api/v1/folders", async ({ req, res, userId }) => {
     const body = (await readJson(req)) as { workbench_id?: unknown; parent_id?: unknown; name?: unknown };

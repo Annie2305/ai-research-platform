@@ -3,7 +3,7 @@ import { openWorkbench, seedFile, item, runAction, unique } from "../../../tests
 import { writeFile } from "node:fs/promises";
 
 // Unresolved findings reproduce audit observations. The fullscreen probe now checks
-// the HC-01 fix; the slow-upload half of the last probe checks the HC-05 fix. No real API or provider is involved.
+// the HC-01 fix; the last probe checks the HC-05 (slow upload) and HC-07 (Explorer search field) fixes. No real API or provider is involved.
 async function evidence(page: Page, info: TestInfo, data: unknown) {
   await writeFile(info.outputPath("observation.json"), JSON.stringify(data, null, 2));
   await page.screenshot({ path: info.outputPath("screen.png") });
@@ -95,5 +95,9 @@ test("slow upload feedback and delete recovery", async ({ page }, info) => {
   await runAction(page, "Delete…");
   await page.getByRole("dialog", { name: "Delete file?", exact: true }).getByRole("button", { name: "Delete file", exact: true }).click();
   await expect(item(page, file)).toHaveCount(0);
-  await evidence(page, info, { duringUpload, undoButtonsAfterDelete: await page.getByRole("button", { name: /undo|trash|recently deleted/i }).count(), searchFieldsInExplorer: await page.getByRole("region", { name: "File Explorer", exact: true }).getByRole("searchbox").count() });
+  // HC-07 fixed: the Explorer has one scoped name/path search field.
+  const searchFields = page.getByRole("region", { name: "File Explorer", exact: true }).getByRole("combobox", { name: "Search by name or path", exact: true });
+  await expect(searchFields).toHaveCount(1); // polls: the closing delete dialog hides the page from the accessibility tree briefly
+  const searchFieldsInExplorer = await searchFields.count();
+  await evidence(page, info, { duringUpload, undoButtonsAfterDelete: await page.getByRole("button", { name: /undo|trash|recently deleted/i }).count(), searchFieldsInExplorer });
 });

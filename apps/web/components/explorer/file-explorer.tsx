@@ -42,11 +42,13 @@ import { copyName, fileErrorText as errorText } from "@/lib/file-actions";
 import { destinationGone, tooLarge, UPLOAD_LIMIT_BYTES, uploadFailure, uploadItemText, uploadStatusText, type UploadItem } from "@/lib/uploads";
 import { cn } from "@/lib/utils";
 import { DeleteDialog } from "./delete-dialog";
+import { FileSearchControls, FileSearchResults, useFileSearch } from "./file-search";
 import { NameDialog } from "./name-dialog";
 
 /**
  * File Explorer (PR-5.1 to PR-5.6, PR-5.9): the current workbench's logical folder tree, loaded one folder at a time,
- * and a read-only "Shared with this workbench" section.
+ * and a read-only "Shared with this workbench" section. A scoped name/path search with type filters (HC-07) covers the
+ * tree with its results while active; the tree stays mounted, so clearing the search returns to it unchanged.
  * Owners and editors upload, create, rename, move (drag and drop or the Move action), copy and delete.
  * Viewers and shared items are read-only. Every write is re-checked by the API.
  */
@@ -130,13 +132,26 @@ export function FileExplorer({ workbenchId, workbenchName, canWrite, onOpenFile,
   const currentWorkbench = useRef(workbenchId);
   const listingRequest = useRef(new Map<string, number>());
   const [dialog, setDialog] = useState<DialogState>(null);
-  const [shared, setShared] = useState<FolderListing | null>(null);
   const [sharedChildren, setSharedChildren] = useState<Record<string, FolderListing>>({});
   const fileInput = useRef<HTMLInputElement>(null);
   const loadedKeys = useRef<Set<string>>(new Set());
   /** Entries rendered in this pass, by ID, so a right-click can find the item it landed on. */
   const entryIndex = useRef(new Map<string, Entry>());
   const split = useDefaultLayout({ id: layoutStorageKey, panelIds: ["own", "shared"], storage: safeStorage });
+  /** Bumped when a loaded folder is re-fetched (after a write here, or a change signalled from elsewhere). */
+  const [filesRevision, setFilesRevision] = useState(0);
+  const [shared, setShared] = useState<FolderListing | null>(null);
+  /** The shared listing failed: "nothing shared" is unknown, so the shared scope still searches. */
+  const [sharedFailed, setSharedFailed] = useState(false);
+  /** A write succeeded: an open search asks again, whether or not the tree's follow-up listing works. */
+  const filesChanged = () => setFilesRevision((n) => n + 1);
+  const search = useFileSearch({
+    workbenchId,
+    revision: filesRevision,
+    onOpenFile,
+    sharedEmpty: !!shared && !sharedFailed && (shared.folders?.length ?? 0) + (shared.files?.length ?? 0) === 0,
+  });
+  const searchScopeName = workbenchName ?? "this workbench";
 
   /** Re-fetches one folder of this workbench. */
   const refresh = useCallback(
@@ -146,6 +161,7 @@ export function FileExplorer({ workbenchId, workbenchName, canWrite, onOpenFile,
       // Only the newest response for this folder, in the workbench still shown, may replace the listing. A stale
       // failure is dropped too, so it can't remove a newer listing (refreshLoaded's catch) or report an error.
       const stale = () => currentWorkbench.current !== workbenchId || listingRequest.current.get(key) !== request;
+      const refetch = loadedKeys.current.has(key);
       let listing: FolderListing;
       try {
         listing = await api.listFolder(workbenchId, key === ROOT ? undefined : key);
@@ -156,6 +172,8 @@ export function FileExplorer({ workbenchId, workbenchName, canWrite, onOpenFile,
       if (stale()) return;
       loadedKeys.current.add(key);
       setListings((prev) => ({ ...prev, [key]: listing }));
+      // Files may have changed: an open search asks again.
+      if (refetch) setFilesRevision((n) => n + 1);
     },
     [workbenchId],
   );
@@ -187,6 +205,7 @@ export function FileExplorer({ workbenchId, workbenchName, canWrite, onOpenFile,
     setNotice(null);
     setLoadError(null);
     setShared(null);
+    setSharedFailed(false);
     setSharedChildren({});
     setUploads(null);
     setBusy(false);
@@ -194,7 +213,11 @@ export function FileExplorer({ workbenchId, workbenchName, canWrite, onOpenFile,
     refresh(ROOT).catch((e: unknown) => current() && setLoadError(errorText(e)));
     api.listShared(workbenchId).then(
       (listing) => current() && setShared(listing),
-      () => current() && setShared({ folders: [], files: [], next_cursor: null }),
+      () => {
+        if (!current()) return;
+        setShared({ folders: [], files: [], next_cursor: null });
+        setSharedFailed(true);
+      },
     );
     return () => {
       // Leaving the workbench (or unmounting) stops its upload batch: files not yet sent stay unsent.
@@ -323,6 +346,7 @@ export function FileExplorer({ workbenchId, workbenchName, canWrite, onOpenFile,
       try {
         const version = await api.uploadFile(workbenchId, joinPath(into.path, item.name), item.file);
         update(key, { status: "done", version: version.version });
+        filesChanged();
         void refresh(into.key).catch(() => undefined);
       } catch (e) {
         const failure = uploadFailure(e, item.name, item.file.size, into.path);
@@ -364,6 +388,7 @@ export function FileExplorer({ workbenchId, workbenchName, canWrite, onOpenFile,
     try {
       if (entry.kind === "file") await api.moveFile(entry.id, destId);
       else await api.moveFolder(entry.id, destId);
+      filesChanged();
       setSelected({ ...entry, path: joinPath(dest.path, entry.name), parent: dest });
       setMoving(null);
       setNotice({ kind: "status", text: `Moved ${entry.name} to ${dest.path}.` });
@@ -669,6 +694,7 @@ export function FileExplorer({ workbenchId, workbenchName, canWrite, onOpenFile,
   return (
     <div className="flex h-full flex-col text-sm">
       <div className="flex flex-col gap-1 border-b px-2 py-1.5">
+        <FileSearchControls search={search} workbenchName={searchScopeName} />
         <div className="flex flex-wrap items-center gap-1">
           {canWrite && (
             <>
@@ -782,9 +808,11 @@ export function FileExplorer({ workbenchId, workbenchName, canWrite, onOpenFile,
         )}
       </div>
 
+      <div className="relative min-h-0 flex-1">
       <ContextMenu>
         <ContextMenuTrigger asChild>
-          <div className="min-h-0 flex-1" onContextMenuCapture={onContextMenuCapture} data-testid="explorer-body">
+          {/* Hidden (not unmounted) under search results: expansion, selection and scroll survive a search. */}
+          <div className={cn("h-full", search.covering && "invisible")} onContextMenuCapture={onContextMenuCapture} data-testid="explorer-body">
             {hasShared ? (
               <Group id="explorer-split" orientation="vertical" className="h-full" defaultLayout={split.defaultLayout} onLayoutChanged={split.onLayoutChanged}>
                 <Panel id="own" defaultSize="70%" minSize="20%">
@@ -826,6 +854,8 @@ export function FileExplorer({ workbenchId, workbenchName, canWrite, onOpenFile,
           {actionItems(menuEntry, { Item: ContextMenuItem, Separator: ContextMenuSeparator, Shortcut: ContextMenuShortcut })}
         </ContextMenuContent>
       </ContextMenu>
+      <FileSearchResults search={search} workbenchName={searchScopeName} liveRoot={liveRoot} />
+      </div>
 
       {canWrite && (
         <NameDialog
@@ -840,6 +870,7 @@ export function FileExplorer({ workbenchId, workbenchName, canWrite, onOpenFile,
           onSubmit={async (name) => {
             const t = target;
             await api.createFolder(workbenchId, t.key === ROOT ? undefined : t.key, name);
+            filesChanged();
             setNotice({ kind: "status", text: `Created folder ${joinPath(t.path, name)}.` });
             await refresh(t.key);
             expand(t.key);
@@ -862,6 +893,7 @@ export function FileExplorer({ workbenchId, workbenchName, canWrite, onOpenFile,
             const { entry } = dialog;
             if (entry.kind === "file") await api.renameFile(entry.id, name);
             else await api.renameFolder(entry.id, name);
+            filesChanged();
             setSelected({ ...entry, name, path: joinPath(entry.parent.path, name) });
             setNotice({ kind: "status", text: `Renamed ${entry.name} to ${name}.` });
             await refreshLoaded();
@@ -882,6 +914,7 @@ export function FileExplorer({ workbenchId, workbenchName, canWrite, onOpenFile,
           onSubmit={async (name) => {
             const { entry } = dialog;
             await api.copyFile(entry.id, workbenchId, joinPath(entry.parent.path, name));
+            filesChanged();
             setNotice({ kind: "status", text: `Copied ${entry.name} to ${name}.` });
             await refresh(entry.parent.key);
           }}
@@ -897,6 +930,7 @@ export function FileExplorer({ workbenchId, workbenchName, canWrite, onOpenFile,
             const { entry } = dialog;
             if (entry.kind === "file") await api.deleteFile(entry.id);
             else await api.deleteFolder(entry.id);
+            filesChanged();
             setSelected(null);
             setExpanded((prev) => new Set([...prev].filter((k) => k !== entry.id)));
             setNotice({ kind: "status", text: `Deleted ${entry.name}.` });
