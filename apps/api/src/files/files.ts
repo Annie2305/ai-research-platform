@@ -183,8 +183,9 @@ export class Files {
     let f = (await tx.query<{ id: string }>("SELECT id FROM files WHERE folder_id=$1 AND name=$2 AND deleted_at IS NULL", [parent, name])).rows[0];
     if (copy && f) throw conflict();
     if (!f) {
-      if (expected !== undefined && expected !== 0) throw versionConflict();
+      // A folder at the path is a name clash whatever expected_version says (contract 0.4.12), so check it first.
       await this.available(tx, parent, name);
+      if (expected !== undefined && expected !== 0) throw versionConflict();
       f = { id: uuidv7() };
       await tx.query("INSERT INTO files(id,workbench_id,folder_id,name) VALUES($1,$2,$3,$4)", [f.id, wb, parent, name]);
     }

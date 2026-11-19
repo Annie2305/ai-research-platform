@@ -39,7 +39,9 @@ export function snapshotResolver(options: SnapshotResolverOptions): RunResolver 
     const secrets: string[] = [];
     let model;
     if (entry.pi_model.api === DEVELOPMENT_API) {
-      model = createDevelopmentModel({ toolName: MOCK_TOOL_ID, delayMs: options.devStreamDelayMs ?? 25 });
+      // With read_file enabled, the script reads a message's first attachment instead (ticket 43).
+      const readToolName = tools.some((t) => t.name === "read_file") ? "read_file" : undefined;
+      model = createDevelopmentModel({ toolName: MOCK_TOOL_ID, delayMs: options.devStreamDelayMs ?? 25, ...(readToolName ? { readToolName } : {}) });
     } else {
       // Resolve once now so a missing secret fails the run up front; the provider call resolves it again per request.
       const refProblems = secretRefProblems(entry.secret_ref, entry.pi_model.provider);

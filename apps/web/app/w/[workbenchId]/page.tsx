@@ -57,6 +57,7 @@ export default function WorkbenchPage() {
     setConfirmLeave(null);
   };
   const [filesChanged, setFilesChanged] = useState(0);
+  const bumpFiles = useCallback(() => setFilesChanged((n) => n + 1), []);
   /** Counts files opened from the explorer; the compact layout then shows Results (HC-02). */
   const [viewerReveals, setViewerReveals] = useState(0);
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
@@ -178,7 +179,7 @@ export default function WorkbenchPage() {
         />
       }
       viewer={<ResultViewer workbenchId={current.id} canWrite={canWrite} tabs={viewerTabs} onSaved={() => setFilesChanged((n) => n + 1)} />}
-      chat={<ChatPanel workbenchId={current.id} sessionId={activeSessionId} canWrite={canWrite} refreshSignal={sessionsChanged} onCreate={() => void createChat()} onSessionChanged={bumpSessions} />}
+      chat={<ChatPanel workbenchId={current.id} workbenchName={current.name} onFilesChanged={bumpFiles} sessionId={activeSessionId} canWrite={canWrite} refreshSignal={sessionsChanged} onCreate={() => void createChat()} onSessionChanged={bumpSessions} />}
     />
   );
 }

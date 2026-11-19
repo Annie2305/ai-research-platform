@@ -436,7 +436,14 @@ export interface paths {
         /** @description [C] route. Lists one folder (root by default). */
         get: operations["listFolderContents"];
         put?: never;
-        /** @description [C] route. Creates a file, or a new version when `path` exists. Media type is assigned by the server (sniffed), never taken from the client. */
+        /**
+         * @description [C] route. Creates a file, or a new version when `path` exists. Media type is assigned by the server (sniffed), never
+         *     taken from the client. Missing folders along `path` are created. `expected_version` makes the write conditional on the
+         *     file's latest version number: `0` is **create-only** (the path must not hold a live file yet), `n ≥ 1` requires the
+         *     latest version to be `n`. Otherwise the answer is 409 `version_conflict` and nothing is written; concurrent create-only
+         *     uploads of one path therefore commit exactly one file. A folder at `path` (or a file blocking a folder on it) is 409
+         *     `conflict`.
+         */
         post: operations["uploadFile"];
         delete?: never;
         options?: never;
@@ -2745,6 +2752,7 @@ export interface operations {
             content: {
                 "multipart/form-data": {
                     path: components["schemas"]["Path"];
+                    /** @description 0 = create-only; n ≥ 1 = the latest version must be n */
                     expected_version?: number;
                     /** Format: binary */
                     file: string;
@@ -2761,7 +2769,15 @@ export interface operations {
                     "application/json": components["schemas"]["FileVersion"];
                 };
             };
-            409: components["responses"]["Error"];
+            /** @description `version_conflict` (the `expected_version` condition failed, including create-only on an existing file) or `conflict` (a folder occupies the path) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
             413: components["responses"]["Error"];
             /** @description `staging_capacity_exceeded` (retryable) */
             503: {

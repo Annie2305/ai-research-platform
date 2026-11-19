@@ -29,6 +29,12 @@ export const DEVELOPMENT_MODEL_LIMITS = Object.freeze({ contextWindow: developme
 export interface DevelopmentModelOptions {
   /** Name of the tool the script calls once per user message. */
   toolName: string;
+  /**
+   * When the run has a file-reading tool (`read_file`), a user message with attachments (the attachment note added by
+   * chat admission, ticket 18) makes the script read the first attachment with it instead, by file_id and version, and
+   * answer from what the read returned (ticket 43).
+   */
+  readToolName?: string;
   /** Milliseconds before each streamed event, so a browser sees tokens arrive. Default 25. */
   delayMs?: number;
   /** Characters per text delta. Default 6. */
@@ -45,10 +51,37 @@ const textOf = (message: Message | undefined): string => {
 /** Rough token estimate for scripted usage figures: UTF-8 bytes ÷ 3 (pi-integration §6.4). */
 const estimate = (value: unknown) => Math.ceil(Buffer.byteLength(JSON.stringify(value) ?? "", "utf8") / 3);
 
+const ATTACHMENT_NOTE = "Attached files (pinned versions; read them with read_file using file_id and version):\n";
+const ATTACHMENT_LINE = /^- (.+) — file_id (\S+), version (\d+) \(/m;
+/**
+ * The first attachment of a user message, from the note chat admission adds for the model (ticket 18): a text block of
+ * its own after the user's text, written from `message.attachments` (which is stripped before the model sees the
+ * transcript). The user's own text (the first block) is never read, so typing a lookalike note can't direct a read.
+ */
+export function firstAttachment(message: Message | undefined): { path: string; file_id: string; version: number } | null {
+  if (message?.role !== "user" || typeof message.content === "string") return null;
+  const note = message.content.slice(1).find((c) => c.type === "text" && c.text.startsWith(ATTACHMENT_NOTE));
+  const m = note && "text" in note ? ATTACHMENT_LINE.exec(note.text.slice(ATTACHMENT_NOTE.length)) : null;
+  return m ? { path: m[1]!, file_id: m[2]!, version: Number(m[3]) } : null;
+}
+
+/** What a read returned, for the reply: the file's text, or the error the tool reported. */
+function readOutcome(result: Message): { ok: boolean; text: string } {
+  const raw = textOf(result);
+  const isError = "isError" in result && !!result.isError;
+  try {
+    const parsed = JSON.parse(raw) as { content?: unknown; message?: unknown; code?: unknown };
+    if (isError) return { ok: false, text: `${String(parsed.code ?? "error")}: ${String(parsed.message ?? raw)}` };
+    return { ok: true, text: typeof parsed.content === "string" ? parsed.content : raw };
+  } catch {
+    return { ok: !isError, text: raw };
+  }
+}
+
 /**
  * The development model (local and CI only). For each user message it says one sentence, calls `toolName` with the
- * message as `query`, then answers using the tool result and the conversation so far, so a resumed session visibly
- * continues from its history.
+ * message as `query` (or reads its first attachment with `readToolName`), then answers using the tool result and the
+ * conversation so far, so a resumed session visibly continues from its history.
  */
 export function createDevelopmentModel(options: DevelopmentModelOptions): AgentModel {
   const model = scriptedModel({ id: "scripted-dev", name: "Scripted development model", reasoning: false, input: ["text"] });
@@ -57,6 +90,13 @@ export function createDevelopmentModel(options: DevelopmentModelOptions): AgentM
     const last = messages[messages.length - 1];
     const users = messages.filter((m) => m.role === "user");
     const input = estimate(messages);
+    if (last?.role === "toolResult" && options.readToolName && last.toolName === options.readToolName) {
+      const read = readOutcome(last);
+      const text = read.ok
+        ? `I read the attached file. It begins: "${read.text.slice(0, 160)}"`
+        : `I couldn't read the attached file (${read.text.slice(0, 200)}), so I haven't used its content. Attach a file you can access and ask again.`;
+      return { content: [{ type: "text", text }], usage: { input, output: estimate(text) } };
+    }
     if (last?.role === "toolResult") {
       const question = textOf(users[users.length - 1]);
       const first = textOf(users[0]);
@@ -66,6 +106,17 @@ export function createDevelopmentModel(options: DevelopmentModelOptions): AgentM
           : "This is the first message in this chat.";
       const text = `The mock tool answered: ${textOf(last)} You asked: "${question.slice(0, 120)}". ${history}`;
       return { content: [{ type: "text", text }], usage: { input, output: estimate(text) } };
+    }
+    const attachment = options.readToolName ? firstAttachment(last) : null;
+    if (attachment) {
+      const intro = `Let me read ${attachment.path} (version ${attachment.version}).`;
+      return {
+        content: [
+          { type: "text", text: intro },
+          { type: "toolCall", id: `call_${randomUUID().replace(/-/g, "").slice(0, 16)}`, name: options.readToolName!, arguments: { file_id: attachment.file_id, version: attachment.version } },
+        ],
+        usage: { input, output: estimate(intro) },
+      };
     }
     const query = textOf(last).trim().replace(/\s+/g, " ").slice(0, 200) || "(empty)";
     const intro = "Let me look that up with the mock tool.";

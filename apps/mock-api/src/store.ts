@@ -10,7 +10,7 @@ import type { File, FileVersion, Folder, FolderListing, Role, User, Workbench } 
 
 export { Conflict, Forbidden, NotFound, ValidationFailed } from "./errors.ts";
 import { Conflict, Forbidden, NotFound, ValidationFailed } from "./errors.ts";
-import { ChatService } from "./chat.ts";
+import { ChatService, type Attachment } from "./chat.ts";
 
 /** Contract `Name` schema: 1..255 characters, no slash, backslash or NUL. */
 export function validateName(name: string): string {
@@ -62,7 +62,12 @@ export class Store {
   readonly chat: ChatService;
 
   constructor(options: StoreOptions = {}) {
-    this.chat = new ChatService({ roleOf: (u, w) => this.roleOf(u, w), stepMs: options.runStepMs ?? 120 });
+    this.chat = new ChatService({
+      roleOf: (u, w) => this.roleOf(u, w),
+      stepMs: options.runStepMs ?? 120,
+      attachments: (w, refs) => this.attachments(w, refs),
+      readAttachment: (u, a) => this.readAttachment(u, a),
+    });
   }
 
   private users = new Map<string, StoredUser>();
@@ -292,9 +297,10 @@ export class Store {
       existingParent = this.childFolder(existingParent, segment)?.id;
     }
     const existing = existingParent ? this.childFile(existingParent, name) : undefined;
+    // A folder at the destination is a name clash whatever expected_version says (contract 0.4.12).
+    if (existingParent && this.childFolder(existingParent, name)) throw new Conflict("conflict", "a folder occupies the destination");
     if (expectedVersion !== undefined && (existing?.latest_version ?? 0) !== expectedVersion) throw new Conflict("version_conflict", "the file version changed");
     if (copying && existing) throw new Conflict("conflict", "the destination exists");
-    if (existingParent && this.childFolder(existingParent, name)) throw new Conflict("conflict", "a folder occupies the destination");
     const folderId = this.ensureFolderPath(workbenchId, segments.join("/"));
     if (this.childFolder(folderId, name)) throw new Conflict("conflict", `a folder named ${name} already exists here`);
     return { folderId, name };
@@ -456,6 +462,43 @@ export class Store {
       .sort((a, b) => a.name.localeCompare(b.name))
       .map((f) => this.toFile(f, shared));
     return { folders, files, next_cursor: null };
+  }
+
+  /** searchFiles: live files of one workbench whose path contains `query` (case-insensitive), by path, at most 200. */
+  searchFiles(userId: string, workbenchId: string, query: string): File[] {
+    if (!this.roleOf(userId, workbenchId)) throw new NotFound();
+    const q = query.toLowerCase();
+    return [...this.files.values()]
+      .filter((f) => f.workbench_id === workbenchId && !f.deleted && !this.inDeletedFolder(f))
+      .map((f) => this.toFile(f))
+      .filter((f) => f.path!.toLowerCase().includes(q))
+      .sort((a, b) => a.path!.localeCompare(b.path!))
+      .slice(0, 200);
+  }
+
+  private inDeletedFolder(f: StoredFile): boolean {
+    for (let folder = this.folders.get(f.folder_id); folder; folder = folder.parent_id ? this.folders.get(folder.parent_id) : undefined) {
+      if (folder.deleted) return true;
+    }
+    return false;
+  }
+
+  /** Chat attachments (file_refs, ticket 18 contract): versions of live files in the session's workbench, else 422. */
+  private attachments(workbenchId: string, refs: string[]): Attachment[] {
+    return [...new Set(refs)].map((id) => {
+      const v = this.versions.get(id);
+      const f = v && this.files.get(v.file_id);
+      if (!v || !f || f.deleted || f.workbench_id !== workbenchId) throw new ValidationFailed("file_refs must be versions of live files in this workbench", { field: "file_refs" });
+      return { version_id: v.id, file_id: f.id, version: v.version, name: f.name, path: this.toFile(f).path!, media_type: v.media_type, size: v.bytes.length, sha256: v.sha256 };
+    });
+  }
+
+  /** What the scripted agent's read_file returns for an attachment, re-authorised at read time (a removed member can't read). */
+  private readAttachment(userId: string, a: Attachment): string {
+    const { version } = this.readVersion(userId, a.file_id, a.version_id);
+    return version.media_type.startsWith("text/") || version.media_type === "application/json"
+      ? version.bytes.toString("utf8").slice(0, 4000)
+      : `${version.media_type}, ${version.bytes.length} bytes (binary)`;
   }
 
   getFile(userId: string, fileId: string): File {

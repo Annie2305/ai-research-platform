@@ -62,6 +62,30 @@ it("allocates consecutive immutable versions under concurrency and rejects a sta
   expect((await req("GET", `/api/v1/files/${id}/versions`, { as: w.as })).json).toHaveLength(9);
 });
 
+it("create-only uploads (expected_version=0) commit exactly one file per path, also concurrently (ticket 43)", async () => {
+  const w = await workbench();
+  const racers = await Promise.all(Array.from({ length: 6 }, (_, n) => upload(w, "/uploads/race.txt", `racer ${n}`, 0)));
+  expect(racers.map(r => r.status).sort()).toEqual([201, 409, 409, 409, 409, 409]);
+  const won = racers.find(r => r.status === 201)!;
+  expect(won.json.version).toBe(1);
+  for (const lost of racers.filter(r => r.status === 409)) expect(lost.json.code).toBe("version_conflict");
+  expect((await req("GET", `/api/v1/files/${won.json.file_id}/versions`, { as: w.as })).json).toHaveLength(1);
+  // Create-only on an existing file never adds a version; a deleted file's name is free again.
+  expect((await upload(w, "/uploads/race.txt", "again", 0)).json.code).toBe("version_conflict");
+  expect((await req("DELETE", `/api/v1/files/${won.json.file_id}`, { as: w.as })).status).toBe(204);
+  const fresh = await upload(w, "/uploads/race.txt", "fresh", 0);
+  expect(fresh.status).toBe(201);
+  expect(fresh.json.file_id).not.toBe(won.json.file_id);
+  // A folder at the path is a namespace conflict, not a version conflict; the conditional new version still works.
+  await upload(w, "/uploads/dir/inner.txt", "x", 0);
+  // …for any expected_version, and before any version check (contract 0.4.12).
+  for (const expected of [undefined, 0, 1, 7]) expect((await upload(w, "/uploads/dir", "x", expected)).json.code, String(expected)).toBe("conflict");
+  expect((await upload(w, "/uploads/race.txt", "v2", 1)).json.version).toBe(2);
+  expect((await upload(w, "/uploads/race.txt", "stale", 1)).json.code).toBe("version_conflict");
+  // Negative and non-integer values are still refused.
+  expect((await upload(w, "/uploads/neg.txt", "x", -1)).status).toBe(422);
+});
+
 it("rolls back folders, files, versions and blobs on failed writes and copies", async () => {
   const w = await workbench();
   const counts = async () => (await s.pool.query(`SELECT (SELECT count(*) FROM folders WHERE workbench_id=$1) AS folders,

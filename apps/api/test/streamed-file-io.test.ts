@@ -151,7 +151,7 @@ describe("streamed uploads (audit #2)", () => {
     for (const parts of [
       [["file", big], ["path", "/bad/../x.bin"]],
       [["file", big]],
-      [["file", big], ["path", "/x.bin"], ["expected_version", "0"]],
+      [["file", big], ["path", "/x.bin"], ["expected_version", "-1"]],
       [["file", big], ["path", "/x.bin"], ["path", "/y.bin"]],
       [["path", "/x.bin"], ["file", big], ["unexpected", "1"]],
     ] as [string, string | Buffer][][]) {

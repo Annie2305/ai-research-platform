@@ -43,7 +43,7 @@ async function streamedBody<T>(req: FastifyRequest, reply: FastifyReply, fn: () 
 }
 
 /**
- * Reads a multipart upload (path, file, optional expected_version) as it arrives: the file part streams straight into
+ * Reads a multipart upload (path, file, optional expected_version; 0 = create-only) as it arrives: the file part streams straight into
  * storage (audit #2), so the request is never buffered whole. `path` may come before or after the file; the placed
  * bytes are discarded if the fields turn out invalid.
  */
@@ -56,13 +56,14 @@ async function writeMultipart(files: Files, user: string, wb: string, contentTyp
       if ((part.kind === "file") !== (part.name === "file")) throw validationFailed("Provide a path and file");
       if (part.kind === "file") { upload = await files.upload(user, wb, part.content); continue; }
       if (part.name === "path") pathSegments(part.value); // fail before the file is stored when path comes first
-      if (part.name === "expected_version" && !/^\d+$/.test(part.value)) throw validationFailed("expected_version must be a positive integer");
+      if (part.name === "expected_version" && !/^\d+$/.test(part.value)) throw validationFailed("expected_version must be an integer >= 0");
       fields.set(part.name, part.value);
     }
     const path = fields.get("path"), rawExpected = fields.get("expected_version");
     if (path === undefined || !upload) throw validationFailed("Provide a path and file");
     const expected = rawExpected === undefined ? undefined : Number(rawExpected);
-    if (expected !== undefined && (!Number.isSafeInteger(expected) || expected < 1)) throw validationFailed("expected_version must be a positive integer");
+    // 0 is create-only: Files.writeAt refuses an existing file with version_conflict under the workbench lock.
+    if (expected !== undefined && (!Number.isSafeInteger(expected) || expected < 0)) throw validationFailed("expected_version must be an integer >= 0");
     const placed = upload;
     upload = undefined; // writeUpload abandons it on failure
     return await files.writeUpload(user, placed, path, expected);

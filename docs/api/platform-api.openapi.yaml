@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: AI Research Platform API
-  version: 0.4.11
+  version: 0.4.12
   summary: Public REST and SSE API of the AI Research Platform (v1 routes).
   description: |
     Phase 0 contract for spec v0.4. The frontend (Phase 1 mocks included) and all integration tests use only this API.
@@ -421,7 +421,13 @@ paths:
     post:
       tags: [files]
       operationId: uploadFile
-      description: "[C] route. Creates a file, or a new version when `path` exists. Media type is assigned by the server (sniffed), never taken from the client."
+      description: |
+        [C] route. Creates a file, or a new version when `path` exists. Media type is assigned by the server (sniffed), never
+        taken from the client. Missing folders along `path` are created. `expected_version` makes the write conditional on the
+        file's latest version number: `0` is **create-only** (the path must not hold a live file yet), `n ≥ 1` requires the
+        latest version to be `n`. Otherwise the answer is 409 `version_conflict` and nothing is written; concurrent create-only
+        uploads of one path therefore commit exactly one file. A folder at `path` (or a file blocking a folder on it) is 409
+        `conflict`.
       parameters: [ { $ref: "#/components/parameters/IdempotencyKey" } ]
       requestBody:
         required: true
@@ -432,11 +438,11 @@ paths:
               required: [path, file]
               properties:
                 path: { $ref: "#/components/schemas/Path" }
-                expected_version: { type: integer, minimum: 1 }
+                expected_version: { type: integer, minimum: 0, description: "0 = create-only; n ≥ 1 = the latest version must be n" }
                 file: { type: string, format: binary }
       responses:
         "201": { description: Committed version (durably recoverable), content: { application/json: { schema: { $ref: "#/components/schemas/FileVersion" } } } }
-        "409": { $ref: "#/components/responses/Error" }
+        "409": { description: "`version_conflict` (the `expected_version` condition failed, including create-only on an existing file) or `conflict` (a folder occupies the path)", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
         "413": { $ref: "#/components/responses/Error" }
         "503": { description: "`staging_capacity_exceeded` (retryable)", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
   /api/v1/workbenches/{workbenchId}/shared:

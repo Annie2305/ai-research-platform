@@ -369,3 +369,27 @@ describe("agent runs (AC-03)", () => {
     expect((await req("GET", `/api/v1/sessions/${sessionId}/transcript?limit=0`, { as: owner })).status).toBe(422);
   });
 });
+
+describe("file references after a downgrade (ticket 43)", () => {
+  it("refuses a message with file_refs from a member downgraded to viewer in an existing session, and file_refs: null", async () => {
+    const { owner, workbenchId } = await workbenchWithOwner();
+    const editor = unique("editor");
+    await addMember(workbenchId, editor, "editor");
+    const sessionId = await newSession(editor, workbenchId);
+    const form = new FormData();
+    form.set("path", "/uploads/ref.txt");
+    form.set("expected_version", "0");
+    form.set("file", new Blob(["ref"]), "ref.txt");
+    const up = await fetch(`${s.base}/api/v1/workbenches/${workbenchId}/files`, { method: "POST", headers: { "x-dev-user": editor }, body: form });
+    expect(up.status).toBe(201);
+    const version = (await up.json()) as { id: string };
+    const nullRefs = await req("POST", `/api/v1/sessions/${sessionId}/messages`, { as: editor, body: { text: "hi", file_refs: null } });
+    expect(nullRefs.status).toBe(422);
+    const me = await req("GET", "/api/v1/me", { as: editor });
+    await s.pool.query("UPDATE workbench_members SET role='viewer' WHERE workbench_id=$1 AND user_id=$2", [workbenchId, me.json.id]);
+    const res = await req("POST", `/api/v1/sessions/${sessionId}/messages`, { as: editor, body: { text: "read it", file_refs: [{ version_id: version.id }] } });
+    expect(res.status).toBe(403);
+    expect((await s.pool.query("SELECT count(*)::int AS n FROM agent_runs WHERE session_id=$1", [sessionId])).rows[0].n).toBe(0);
+    expect(owner).toBeTruthy();
+  });
+});

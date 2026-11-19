@@ -45,8 +45,8 @@ function sendJson(res: ServerResponse, status: number, body: unknown) {
   res.end(JSON.stringify(body));
 }
 
-function sendError(res: ServerResponse, status: number, code: ErrorCode, message: string, requestId: string) {
-  const body: ApiError = { code, message, request_id: requestId };
+function sendError(res: ServerResponse, status: number, code: ErrorCode, message: string, requestId: string, details?: Record<string, unknown>) {
+  const body: ApiError = { code, message, request_id: requestId, ...(details ? { details } : {}) };
   sendJson(res, status, body);
 }
 
@@ -123,7 +123,7 @@ function wrap(router: Router, store: Store, config: MockConfig) {
       if (e instanceof PayloadTooLarge) return sendError(res, 413, "payload_too_large", "File is too large", requestId);
       if (e instanceof ValidationFailed) {
         if (e.message === "unsupported_media_type") return sendError(res, 415, "unsupported_media_type", "Preview not supported for this type", requestId);
-        return sendError(res, 422, "validation_failed", e.message, requestId);
+        return sendError(res, 422, "validation_failed", e.message, requestId, e.details);
       }
       console.error(e);
       return sendError(res, 500, "internal", "Internal error", requestId);
@@ -138,7 +138,11 @@ export function createApiServer(store: Store, config: MockConfig): Server {
   type ConfigVersion = PlatformComponents["schemas"]["AgentConfigVersion"];
   const modelId = "01900000-0000-7000-8000-000000000040";
   const models = [{ id: modelId, provider_id: "development", model_id: "scripted", revision: 1, status: "approved", max_tokens: 4096 }];
-  const tools = [{ tool_id: "mock_tool", version: "1", description: "Development tool", status: "approved" }];
+  const tools = [
+    { tool_id: "mock_tool", version: "1", description: "Development tool", status: "approved" },
+    // Like the real catalogue's file tool: the scripted agent reads a message's attachment only when this is enabled.
+    { tool_id: "read_file", version: "1.0.0", description: "Read a file version in this workbench.", status: "approved" },
+  ];
   const versions = new Map<string, ConfigVersion[]>();
   const history = (workbenchId: string) => {
     let list = versions.get(workbenchId);
@@ -148,6 +152,8 @@ export function createApiServer(store: Store, config: MockConfig): Server {
     }
     return list;
   };
+  // The scripted agent sees the workbench's current snapshot tools (read_file enables attachment reads).
+  store.chat.enabledTools = (workbenchId) => ((history(workbenchId)[0]!.snapshot as { tools?: { tool_id: string }[] } | undefined)?.tools ?? []).map((t) => t.tool_id);
   r.on("GET", "/api/v1/catalog/models", ({ res }) => sendJson(res, 200, models));
   r.on("GET", "/api/v1/catalog/tools", ({ res }) => sendJson(res, 200, tools));
   r.on("GET", "/api/v1/catalog/skills", ({ res }) => sendJson(res, 200, []));
@@ -174,7 +180,7 @@ export function createApiServer(store: Store, config: MockConfig): Server {
     if (!body.parameters || typeof body.parameters !== "object") problems.push("parameters: required");
     const max = body.parameters?.max_output_tokens;
     if (max !== undefined && (!Number.isInteger(max) || max < 1 || max > 4096)) problems.push("parameters.max_output_tokens must be between 1 and 4096");
-    if (!Array.isArray(body.tools) || body.tools.some(t => t.tool_id !== "mock_tool" || t.version !== "1")) problems.push("tools: unknown tool version");
+    if (!Array.isArray(body.tools) || body.tools.some(t => !tools.some(k => k.tool_id === t.tool_id && k.version === t.version))) problems.push("tools: unknown tool version");
     if (!Array.isArray(body.skills) || body.skills.length) problems.push("skills: unknown skill version");
     if (problems.length) { sendJson(res, 422, { code: "config_invalid", message: "Check the configuration fields", details: { problems }, request_id: requestId }); return; }
     const saved: ConfigVersion = { id: randomUUID(), workbench_id: params.workbenchId!, version: list[0]!.version! + 1, created_at: new Date().toISOString(), created_by: userId, snapshot: { ...body } };
@@ -219,13 +225,19 @@ export function createApiServer(store: Store, config: MockConfig): Server {
     let expectedVersion: number | undefined;
     if (expected !== null) {
       expectedVersion = Number(expected);
-      if (typeof expected !== "string" || !Number.isInteger(expectedVersion) || expectedVersion < 1) {
-        throw new ValidationFailed("expected_version must be an integer >= 1");
+      // 0 is create-only: the store answers version_conflict when the path already holds a live file.
+      if (typeof expected !== "string" || !/^\d+$/.test(expected) || !Number.isSafeInteger(expectedVersion)) {
+        throw new ValidationFailed("expected_version must be an integer >= 0");
       }
     }
     // The part's Content-Type is ignored: the server assigns the media type (ADR-017).
     const bytes = Buffer.from(await file.arrayBuffer());
     sendJson(res, 201, store.writeFile(userId, params.workbenchId!, path, bytes, expectedVersion));
+  });
+  r.on("GET", "/api/v1/workbenches/{workbenchId}/search", ({ res, params, url, userId }) => {
+    const q = url.searchParams.get("q") ?? "";
+    if (q.length < 1 || q.length > 200) throw new ValidationFailed("q must be 1..200 characters");
+    sendJson(res, 200, store.searchFiles(userId, params.workbenchId!, q));
   });
   r.on("POST", "/api/v1/folders", async ({ req, res, userId }) => {
     const body = (await readJson(req)) as { workbench_id?: unknown; parent_id?: unknown; name?: unknown };
@@ -293,9 +305,17 @@ export function createApiServer(store: Store, config: MockConfig): Server {
     sendJson(res, 200, store.chat.transcript(userId, params.sessionId!)),
   );
   r.on("POST", "/api/v1/sessions/{sessionId}/messages", async ({ req, res, params, userId }) => {
-    const body = (await readJson(req)) as { text?: unknown };
+    const body = (await readJson(req)) as { text?: unknown; file_refs?: unknown };
     if (typeof body.text !== "string") throw new ValidationFailed("text is required");
-    sendJson(res, 202, store.chat.sendMessage(userId, params.sessionId!, body.text));
+    const refs = body.file_refs === undefined ? [] : body.file_refs; // null is refused, as by the real API's schema
+    // Shape errors are schema validation in the real API: "Request is invalid" with details.issues (not details.field).
+    const invalid = (problem: string) => new ValidationFailed("Request is invalid", { issues: [{ at: "/file_refs", problem }] });
+    if (!Array.isArray(refs)) throw invalid("must be array");
+    if (refs.length > 20) throw invalid("must NOT have more than 20 items");
+    if (refs.some((r) => typeof r !== "object" || r === null || typeof (r as { version_id?: unknown }).version_id !== "string" || Object.keys(r).length !== 1)) {
+      throw invalid("must be an object with only a string version_id");
+    }
+    sendJson(res, 202, store.chat.sendMessage(userId, params.sessionId!, body.text, (refs as { version_id: string }[]).map((r) => r.version_id)));
   });
   r.on("GET", "/api/v1/agent-runs/{runId}", ({ res, params, userId }) => sendJson(res, 200, store.chat.getRun(userId, params.runId!)));
   r.on("POST", "/api/v1/agent-runs/{runId}/cancel", ({ res, params, userId }) => sendJson(res, 202, store.chat.cancel(userId, params.runId!)));

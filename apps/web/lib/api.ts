@@ -81,6 +81,9 @@ export const api = {
       body: JSON.stringify({ destination_workbench_id: destinationWorkbenchId, path }),
     }),
   getFile: (fileId: string) => request<File>(`/api/v1/files/${encodeURIComponent(fileId)}`),
+  /** Files of one workbench whose path contains `query` (1–200 characters), ordered by path; at most 200. */
+  searchFiles: (workbenchId: string, query: string) =>
+    request<File[]>(`/api/v1/workbenches/${encodeURIComponent(workbenchId)}/search?q=${encodeURIComponent(query)}`),
   listVersions: (fileId: string) => request<FileVersion[]>(`/api/v1/files/${encodeURIComponent(fileId)}/versions`),
   restoreVersion: (fileId: string, versionId: string) =>
     request<FileVersion>(`/api/v1/files/${encodeURIComponent(fileId)}/versions/${encodeURIComponent(versionId)}/restore`, { method: "POST" }),
@@ -107,7 +110,7 @@ export const api = {
     }
   },
   /** Saves a new version; `baseVersion` goes in If-Match, so a stale base fails with `version_conflict` (PR-4.4). */
-  saveContent: (fileId: string, baseVersion: number, body: string) =>
+  saveContent: (fileId: string, baseVersion: number, body: string | Blob) =>
     request<FileVersion>(`/api/v1/files/${encodeURIComponent(fileId)}/content`, {
       method: "PUT",
       body,
@@ -135,16 +138,26 @@ export const api = {
     } while (cursor);
     return { items, next_cursor: null };
   },
-  /** Starts an agent run; `run_active` or `context_exceeded` when admission fails. */
-  sendMessage: (sessionId: string, text: string) =>
-    request<AgentRun>(`/api/v1/sessions/${encodeURIComponent(sessionId)}/messages`, { method: "POST", body: JSON.stringify({ text }) }),
+  /**
+   * Starts an agent run; `run_active` or `context_exceeded` when admission fails. `fileRefs` are committed version IDs
+   * (at most 20), stored as `message.attachments`; a version that isn't a live file of the session's workbench is 422.
+   */
+  sendMessage: (sessionId: string, text: string, fileRefs: readonly string[] = []) =>
+    request<AgentRun>(`/api/v1/sessions/${encodeURIComponent(sessionId)}/messages`, {
+      method: "POST",
+      body: JSON.stringify(fileRefs.length ? { text, file_refs: fileRefs.map((version_id) => ({ version_id })) } : { text }),
+    }),
   getRun: (runId: string) => request<AgentRun>(`/api/v1/agent-runs/${encodeURIComponent(runId)}`),
   cancelRun: (runId: string) => request<AgentRun>(`/api/v1/agent-runs/${encodeURIComponent(runId)}/cancel`, { method: "POST" }),
   runEventsUrl: (runId: string) => `/api/v1/agent-runs/${encodeURIComponent(runId)}/events`,
-  /** Creates the file at `path`, or a new version when it exists. The server assigns the media type (ADR-017). */
-  uploadFile: (workbenchId: string, path: string, file: Blob) => {
+  /**
+   * Creates the file at `path`, or a new version when it exists. The server assigns the media type (ADR-017).
+   * `expectedVersion` makes it conditional: 0 creates only (409 `version_conflict` when the path holds a file).
+   */
+  uploadFile: (workbenchId: string, path: string, file: Blob, expectedVersion?: number) => {
     const form = new FormData();
     form.set("path", path);
+    if (expectedVersion !== undefined) form.set("expected_version", String(expectedVersion));
     form.set("file", file);
     return request<FileVersion>(`/api/v1/workbenches/${encodeURIComponent(workbenchId)}/files`, { method: "POST", body: form });
   },

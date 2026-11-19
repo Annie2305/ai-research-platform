@@ -1,13 +1,30 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent, type ReactNode } from "react";
-import type { RunEvent, Session, TranscriptEntry } from "@arp/shared-types";
-import { CircleAlert, CircleCheck, CircleSlash, LoaderCircle, MessageSquare, Plus, Send, Square, Wrench } from "lucide-react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type DragEvent, type FormEvent, type KeyboardEvent, type ReactNode } from "react";
+import type { File as ApiFile, RunEvent, Session, TranscriptEntry } from "@arp/shared-types";
+import { CircleAlert, CircleCheck, CircleSlash, LoaderCircle, MessageSquare, Paperclip, Plus, Send, Square, Wrench } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { MarkdownView } from "@/components/viewer/markdown-view";
 import { ApiRequestError, api } from "@/lib/api";
+import {
+  addMention,
+  addUploads,
+  attachmentsKey,
+  clearSentAttachments,
+  markUnavailable,
+  mentionAt,
+  pendingReason,
+  removeChip,
+  resolveCollision,
+  retryChip,
+  sendableRefs,
+  subscribeUploads,
+  UPLOADS_FOLDER,
+  type Chip,
+} from "@/lib/chat-attachments";
 import { chatDraftKey, clearDraft, readDraft, writeDraft } from "@/lib/drafts";
 import { cn } from "@/lib/utils";
+import { AttachmentChips, AttachmentStatus, CollisionDialog, MentionList, SentAttachments, useAttachments, type SentAttachment } from "./composer-attachments";
 import { PromptPicker } from "./prompt-picker";
 
 /**
@@ -17,9 +34,17 @@ import { PromptPicker } from "./prompt-picker";
  *
  * Unsent composer text is a draft per workbench and session (HC-04), held in `lib/drafts.ts` rather than component state alone,
  * so it survives switching chats, workbench navigation and remounts, and only a successful send of that text clears it.
+ *
+ * File references (MVP 43): `@` searches the workbench's files; dropping desktop files on the composer, or **Attach files…**,
+ * uploads them to /uploads (`lib/chat-attachments.ts`). References are chips beside the text, never part of it, and Send
+ * waits until every one is pinned to a committed version, then sends them as `file_refs`.
  */
 interface Props {
   workbenchId: string;
+  /** Named in upload progress ("/uploads in CoWoS-AP6"). */
+  workbenchName?: string;
+  /** A chat upload committed a file: the Explorer refreshes. */
+  onFilesChanged?: () => void;
   sessionId: string | null;
   canWrite: boolean;
   onCreate: () => void;
@@ -39,7 +64,7 @@ interface LiveRun {
 
 const numberFormat = new Intl.NumberFormat();
 
-export function ChatPanel({ workbenchId, sessionId, canWrite, onCreate, onSessionChanged, refreshSignal = 0 }: Props) {
+export function ChatPanel({ workbenchId, workbenchName, onFilesChanged, sessionId, canWrite, onCreate, onSessionChanged, refreshSignal = 0 }: Props) {
   const [session, setSession] = useState<Session | null>(null);
   const [entries, setEntries] = useState<TranscriptEntry[]>([]);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -66,6 +91,44 @@ export function ChatPanel({ workbenchId, sessionId, canWrite, onCreate, onSessio
     if (text) writeDraft(draftKey, text);
     else clearDraft(draftKey);
   };
+  const attachments = useAttachments(sessionId ? attachmentsKey(workbenchId, sessionId) : null);
+  const [attachNotice, setAttachNotice] = useState<string | null>(null);
+  const [dropping, setDropping] = useState(false);
+  /** Collisions the user closed without choosing; their chips offer "Choose…" to reopen the dialog. */
+  const [deferred, setDeferred] = useState<ReadonlySet<number>>(new Set());
+  const composer = useRef<HTMLTextAreaElement>(null);
+  /** Whether the composer can be used: rendered with a size (not a hidden pane or a collapsed Chat) and not inert. */
+  const [composerForm, setComposerForm] = useState<HTMLFormElement | null>(null);
+  const [composerVisible, setComposerVisible] = useState(true);
+  useEffect(() => {
+    if (!composerForm) return;
+    // Usable means a non-zero box and no inert ancestor (the fullscreen viewer makes the rest of the app inert).
+    // Not aria-hidden: the collision dialog itself hides the app that way while it's open.
+    const check = () => {
+      const box = composerForm.getBoundingClientRect();
+      setComposerVisible(box.width > 0 && box.height > 0 && !composerForm.closest("[inert]"));
+    };
+    check();
+    const resized = new ResizeObserver(check);
+    resized.observe(composerForm);
+    const inert = new MutationObserver(check);
+    inert.observe(document.body, { attributes: true, attributeFilter: ["inert"], subtree: true });
+    return () => {
+      resized.disconnect();
+      inert.disconnect();
+    };
+  }, [composerForm]);
+  const fileInput = useRef<HTMLInputElement>(null);
+  const listId = useId();
+  /** The `@` reference being typed, its search results, and the highlighted option. */
+  const [mention, setMention] = useState<{ start: number; query: string } | null>(null);
+  /** Results belong to the query they answered: while a newer query is pending they're stale and can't be picked. */
+  const [found, setFound] = useState<{ query: string; files: ApiFile[] }>({ query: "", files: [] });
+  const [searchState, setSearchState] = useState<"idle" | "loading" | "ready" | "error">("idle");
+  const [active, setActive] = useState(0);
+  /** An `@` closed with Escape stays closed until the caret leaves it. */
+  const dismissedMention = useRef<number | null>(null);
+  const searchSeq = useRef(0);
   const bottom = useRef<HTMLDivElement>(null);
   const scroller = useRef<HTMLDivElement>(null);
   /** Follow new output only while the reader is at the bottom, so scrolling up to read isn't interrupted. */
@@ -188,6 +251,85 @@ export function ChatPanel({ workbenchId, sessionId, canWrite, onCreate, onSessio
     return stopStream;
   }, [workbenchId, sessionId, refresh, follow, isCurrent]);
 
+  // A chat upload committed a file in this workbench: the Explorer re-lists (it has no event stream yet).
+  useEffect(() => subscribeUploads((wb) => { if (wb === workbenchId) onFilesChanged?.(); }), [workbenchId, onFilesChanged]);
+
+  // Each chat has its own `@` state; a search answer for another chat or an older query is dropped.
+  useEffect(() => {
+    setMention(null);
+    setFound({ query: "", files: [] });
+    setSearchState("idle");
+    setAttachNotice(null);
+    setDeferred(new Set());
+    dismissedMention.current = null;
+    searchSeq.current++;
+  }, [workbenchId, sessionId]);
+
+  const query = mention?.query ?? "";
+  useEffect(() => {
+    const seq = ++searchSeq.current;
+    setActive(0);
+    if (!query) {
+      setFound({ query: "", files: [] });
+      setSearchState("idle");
+      return;
+    }
+    setSearchState("loading");
+    const timer = setTimeout(() => {
+      api.searchFiles(workbenchId, query).then(
+        (files) => {
+          if (seq !== searchSeq.current) return;
+          setFound({ query, files: files.filter((f) => !f.deleted).slice(0, 50) });
+          setActive(0);
+          setSearchState("ready");
+        },
+        () => seq === searchSeq.current && (setFound({ query, files: [] }), setSearchState("error")),
+      );
+    }, 150);
+    return () => clearTimeout(timer);
+  }, [query, workbenchId]);
+
+  /** Only results for exactly the query typed now, once its search has answered. */
+  const answered = found.query === query && (searchState === "ready" || searchState === "error");
+  const pendingSearch = !!query && !answered;
+  const results = answered ? found.files : [];
+
+  /** Re-reads the `@` reference at the caret after typing or moving the caret. */
+  const trackMention = (el: HTMLTextAreaElement) => {
+    const found = el.selectionStart === el.selectionEnd ? mentionAt(el.value, el.selectionStart) : null;
+    if (!found || found.start !== dismissedMention.current) dismissedMention.current = null;
+    setMention(found && found.start !== dismissedMention.current ? found : null);
+  };
+
+  /** Replaces the typed `@query` with a chip: the reference never stays in the text. */
+  const pickMention = (file: ApiFile) => {
+    if (!sessionId || !mention) return;
+    const el = composer.current;
+    const refused = addMention(workbenchId, sessionId, file);
+    setAttachNotice(refused);
+    setMention(null);
+    if (refused) {
+      // Nothing was added (already referenced, or the 20-file limit): the typed text stays, and the alert says why.
+      dismissedMention.current = mention.start;
+      return;
+    }
+    const end = mention.start + 1 + mention.query.length;
+    changeDraft(draft.slice(0, mention.start) + draft.slice(end));
+    requestAnimationFrame(() => {
+      el?.focus();
+      el?.setSelectionRange(mention.start, mention.start);
+    });
+  };
+
+  const attachFiles = (files: readonly globalThis.File[]) => {
+    if (fileInput.current) fileInput.current.value = "";
+    if (!sessionId || files.length === 0) return;
+    setAttachNotice(addUploads(workbenchId, workbenchName, sessionId, files));
+  };
+
+  /** Only desktop files: the Explorer's own drags carry a tree item, not "Files". */
+  const carriesFiles = (e: DragEvent) => Array.from(e.dataTransfer.types).includes("Files");
+
   // Pick up a new title after a rename in Threads.
   useEffect(() => {
     if (sessionId && refreshSignal) void api.getSession(sessionId).then((s) => { if (isCurrent()) setSession(s); }, () => undefined);
@@ -203,14 +345,19 @@ export function ChatPanel({ workbenchId, sessionId, canWrite, onCreate, onSessio
   async function submit(e?: FormEvent) {
     e?.preventDefault();
     const text = draft.trim();
-    if (!sessionId || !draftKey || !text || sending) return;
+    // Never while a reference is still uploading, failed or undecided: sending stays an explicit action on ready files.
+    const refs = sendableRefs(attachments);
+    if (!sessionId || !draftKey || !text || sending || !refs) return;
     // The submitted session's own draft, as sent: a late response clears only that, and only if it wasn't edited meanwhile.
     const sentKey = draftKey;
     const sentDraft = draft;
+    const sentChips = attachments.chips;
+    const sentSession = sessionId;
     setSending(true);
     setSendError(null);
     try {
-      const run = await api.sendMessage(sessionId, text);
+      const run = await api.sendMessage(sessionId, text, refs);
+      clearSentAttachments(workbenchId, sentSession, sentChips);
       if (readDraft<string>(sentKey) === sentDraft) clearDraft(sentKey);
       // Also when the reader left and came back to this chat while the send was pending (a newer opening of it).
       if (openDraftKey.current === sentKey) setDraft((current) => (current === sentDraft ? "" : current));
@@ -220,7 +367,20 @@ export function ChatPanel({ workbenchId, sessionId, canWrite, onCreate, onSessio
       onSessionChanged();
       follow(run.id!);
     } catch (err) {
-      if (isCurrent()) setSendError(admissionMessage(err, session));
+      // A reference the server refused (deleted, or no longer accessible): find which by ID, so the chip says so.
+      // Only the reference-specific refusal (422 validation_failed on file_refs); config_invalid and others keep their own message.
+      const refused = err instanceof ApiRequestError && err.status === 422 && err.error.code === "validation_failed" && refs.length > 0
+        && (err.error.details as { field?: string } | undefined)?.field === "file_refs";
+      const gone = refused ? await markUnavailable(workbenchId, sentSession) : 0;
+      if (isCurrent()) {
+        setSendError(
+          refused
+            ? gone
+              ? `${gone === 1 ? "A referenced file is" : `${gone} referenced files are`} no longer available: deleted, or you no longer have access. Remove ${gone === 1 ? "it" : "them"}, then send again.`
+              : `The server refused a file reference: ${err.message}. Remove the reference, then send again.`
+            : admissionMessage(err, session),
+        );
+      }
     } finally {
       if (isCurrent()) setSending(false);
     }
@@ -240,6 +400,29 @@ export function ChatPanel({ workbenchId, sessionId, canWrite, onCreate, onSessio
   }
 
   const onComposerKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (mention && !e.nativeEvent.isComposing) {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        dismissedMention.current = mention.start;
+        setMention(null);
+        return;
+      }
+      if (results.length && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
+        e.preventDefault();
+        setActive((i) => (i + (e.key === "ArrowDown" ? 1 : results.length - 1)) % results.length);
+        return;
+      }
+      if (results.length && (e.key === "Enter" || e.key === "Tab") && !e.shiftKey) {
+        e.preventDefault();
+        pickMention(results[Math.min(active, results.length - 1)]!);
+        return;
+      }
+      // The list is open but its answer is still pending: Enter neither picks a stale file nor sends the message.
+      if (pendingSearch && e.key === "Enter" && !e.shiftKey) {
+        e.preventDefault();
+        return;
+      }
+    }
     if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
       e.preventDefault();
       void submit();
@@ -273,6 +456,19 @@ export function ChatPanel({ workbenchId, sessionId, canWrite, onCreate, onSessio
   }
 
   const usage = session?.context;
+  const waitingFor = pendingReason(attachments);
+  const collisions = attachments.chips.filter((c) => c.status === "collision");
+  // Only over a visible composer: with another pane showing (compact layout, Chat hidden) the chip waits behind "Choose…"
+  // and the attachment status announces it; the dialog opens once Chat is showing again.
+  const asking = composerVisible ? (collisions.find((c) => !deferred.has(c.key)) ?? null) : null;
+  const mentionOpen = !!mention;
+  const activeOption = mentionOpen && results.length ? `${listId}-${Math.min(active, results.length - 1)}` : undefined;
+  const chipAction = (fn: (wb: string, s: string, k: number) => void) => (c: Chip) => {
+    if (!sessionId) return;
+    fn(workbenchId, sessionId, c.key);
+    // The chip's button disappears with the change: keep focus on the composer.
+    requestAnimationFrame(() => composer.current?.focus());
+  };
   const usedShare = usage?.context_window ? Math.min(1, (usage.last_input_tokens ?? 0) / usage.context_window) : 0;
 
   return (
@@ -314,8 +510,43 @@ export function ChatPanel({ workbenchId, sessionId, canWrite, onCreate, onSessio
       </p>
 
       {canWrite ? (
-        <form onSubmit={submit} className="shrink-0 border-t border-border/60 bg-card/50 p-3">
+        <form
+          ref={setComposerForm}
+          onSubmit={submit}
+          aria-label="Message composer"
+          className={cn("relative shrink-0 border-t border-border/60 bg-card/50 p-3", dropping && "ring-2 ring-inset ring-primary/60")}
+          onDragEnter={(e) => { if (carriesFiles(e)) { e.preventDefault(); setDropping(true); } }}
+          onDragOver={(e) => { if (carriesFiles(e)) { e.preventDefault(); e.dataTransfer.dropEffect = "copy"; } }}
+          onDragLeave={(e) => { if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setDropping(false); }}
+          onDrop={(e) => {
+            if (!carriesFiles(e)) return;
+            e.preventDefault();
+            setDropping(false);
+            attachFiles(Array.from(e.dataTransfer.files));
+          }}
+        >
+          {dropping && (
+            <p className="pointer-events-none absolute inset-0 z-10 grid place-content-center bg-card/90 text-sm font-medium" aria-hidden>
+              Drop files to upload them to {UPLOADS_FOLDER} and reference them
+            </p>
+          )}
           <PromptPicker key={workbenchId} workbenchId={workbenchId} onInsert={text => changeDraft(draft ? `${draft}\n${text}` : text)} />
+          <AttachmentChips
+            chips={attachments.chips}
+            onRemove={chipAction(removeChip)}
+            onRetry={chipAction(retryChip)}
+            onDecide={(c) => setDeferred((d) => { const next = new Set(d); next.delete(c.key); return next; })}
+          />
+          <AttachmentStatus attachments={attachments} />
+          {attachNotice && (
+            <p role="alert" className="mb-1.5 flex items-start gap-1.5 text-xs text-destructive">
+              <CircleAlert className="mt-px size-3.5 shrink-0" aria-hidden />
+              {attachNotice}
+            </p>
+          )}
+          {mentionOpen && (
+            <MentionList id={listId} query={mention.query} results={results} state={pendingSearch ? "loading" : searchState} active={active} onPick={pickMention} onHover={setActive} />
+          )}
           {sendError && (
             <p role="alert" className="mb-1.5 flex items-start gap-1.5 text-xs text-destructive">
               <CircleAlert className="mt-px size-3.5 shrink-0" aria-hidden />
@@ -326,12 +557,23 @@ export function ChatPanel({ workbenchId, sessionId, canWrite, onCreate, onSessio
             <label htmlFor="chat-composer" className="sr-only">
               Message
             </label>
+            <Button type="button" variant="ghost" size="icon-sm" aria-label="Attach files…" title={`Upload files to ${UPLOADS_FOLDER} and reference them`} onClick={() => fileInput.current?.click()}>
+              <Paperclip aria-hidden />
+            </Button>
+            <input ref={fileInput} type="file" multiple hidden tabIndex={-1} aria-hidden onChange={(e) => e.target.files?.length && attachFiles(Array.from(e.target.files))} />
             <textarea
+              ref={composer}
               id="chat-composer"
               name="message"
               value={draft}
-              onChange={(e) => changeDraft(e.target.value)}
+              onChange={(e) => { changeDraft(e.target.value); trackMention(e.target); }}
+              onSelect={(e) => trackMention(e.currentTarget)}
+              onBlur={() => setMention(null)}
               onKeyDown={onComposerKeyDown}
+              aria-autocomplete="list"
+              aria-controls={mentionOpen && results.length ? listId : undefined}
+              aria-activedescendant={activeOption}
+              aria-describedby="chat-composer-hint"
               rows={2}
               autoComplete="off"
               placeholder="Ask about this workbench…"
@@ -343,11 +585,23 @@ export function ChatPanel({ workbenchId, sessionId, canWrite, onCreate, onSessio
                 {live.state === "cancelling" ? "Cancelling…" : "Cancel"}
               </Button>
             ) : null}
-            <Button type="submit" size="sm" disabled={!draft.trim() || sending}>
+            <Button type="submit" size="sm" disabled={!draft.trim() || sending || !!waitingFor} aria-describedby="chat-send-state">
               <Send aria-hidden /> Send
             </Button>
           </div>
-          <p className="mt-1 text-[0.7rem] text-muted-foreground">Enter sends; Shift+Enter adds a line.</p>
+          <p id="chat-composer-hint" className="mt-1 text-[0.7rem] text-muted-foreground">
+            Enter sends; Shift+Enter adds a line. Type @ to reference a file, or drop files here.
+          </p>
+          <p id="chat-send-state" className={cn("text-[0.7rem]", waitingFor ? "text-muted-foreground" : "sr-only")}>
+            {waitingFor ?? ""}
+          </p>
+          <CollisionDialog
+            chip={asking}
+            remaining={collisions.filter((c) => !deferred.has(c.key)).length}
+            onChoose={(c, choice) => sessionId && resolveCollision(workbenchId, sessionId, c.key, choice)}
+            onDismiss={() => asking && setDeferred((d) => new Set(d).add(asking.key))}
+            onClosed={() => composer.current?.focus()}
+          />
         </form>
       ) : null}
     </div>
@@ -400,9 +654,13 @@ function Transcript({ entries }: { entries: TranscriptEntry[] }) {
       {entries.map((e) => {
         const message = e.message as Record<string, unknown> | undefined;
         if (e.entry_kind === "user") {
+          // The first text block is what the user typed; the attachment note for the model is shown as chips instead.
+          const typed = blocksOf(message).find((b) => b.type === "text")?.text ?? "";
+          const attached = Array.isArray(message?.attachments) ? (message.attachments as SentAttachment[]) : [];
           return (
             <Entry key={e.seq} who="You" testId="entry-user">
-              <p className="whitespace-pre-wrap break-words">{textOf(message)}</p>
+              <p className="whitespace-pre-wrap break-words">{attached.length ? typed : textOf(message)}</p>
+              <SentAttachments attachments={attached} />
             </Entry>
           );
         }

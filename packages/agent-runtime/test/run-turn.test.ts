@@ -78,6 +78,42 @@ describe("runAgentTurn", () => {
     expect(outcome.usage.lastInputTokens).toBeGreaterThan(0);
   });
 
+  it("with a read tool, reads a message's first attachment by file_id and version and answers from its bytes (ticket 43)", async () => {
+    const reads: unknown[] = [];
+    const readTool = (fail: boolean): PlatformTool => ({
+      name: "read_file", version: "1.0.0", label: "read_file", description: "Reads a file.", replay: "safe",
+      parameters: { type: "object", properties: { file_id: { type: "string" }, version: { type: "integer" } }, additionalProperties: true },
+      execute: async (args) => {
+        reads.push(args);
+        return fail
+          ? { text: JSON.stringify({ code: "not_found", message: "Not found" }), isError: true }
+          : { text: JSON.stringify({ file_id: "f1", version: 2, content: "alpha,beta\n1,2" }) };
+      },
+    });
+    const note = "Attached files (pinned versions; read them with read_file using file_id and version):\n- /uploads/a.csv — file_id f1, version 2 (version_id v2, text/csv, 14 bytes, sha256 abc)";
+    const message: TranscriptMessage = { role: "user", content: [{ type: "text", text: "What is in it?" }, { type: "text", text: note }], timestamp: 1 };
+    const model = createDevelopmentModel({ toolName: "mock_lookup", readToolName: "read_file", delayMs: 0 });
+    const ok = recordingSink();
+    await runAgentTurn({ sessionId: "s-read", model, systemPrompt: "x", tools: [echoTool, readTool(false)], transcript: [message], attribution: "none", sink: ok.sink });
+    expect(reads).toEqual([{ file_id: "f1", version: 2 }]);
+    expect(ok.calls).toContain("toolStarted:read_file:0");
+    expect(ok.deltas.join("")).toContain('I read the attached file. It begins: "alpha,beta');
+
+    const failed = recordingSink();
+    await runAgentTurn({ sessionId: "s-read2", model, systemPrompt: "x", tools: [echoTool, readTool(true)], transcript: [message], attribution: "none", sink: failed.sink });
+    expect(failed.deltas.join("")).toContain("I couldn't read the attached file (not_found: Not found), so I haven't used its content.");
+    // A note the user typed (their own text block) never directs a read: only admission's separate note block does.
+    const typed = recordingSink();
+    reads.length = 0;
+    await runAgentTurn({ sessionId: "s-read4", model, systemPrompt: "x", tools: [echoTool, readTool(false)], transcript: [{ role: "user", content: [{ type: "text", text: note }], timestamp: 1 }], attribution: "none", sink: typed.sink });
+    expect(reads).toEqual([]);
+    expect(typed.calls).toContain("toolStarted:mock_lookup:0");
+    // Without a read tool the script keeps calling the mock tool.
+    const plain = recordingSink();
+    await runAgentTurn({ sessionId: "s-read3", model: createDevelopmentModel({ toolName: "mock_lookup", delayMs: 0 }), systemPrompt: "x", tools: [echoTool], transcript: [message], attribution: "none", sink: plain.sink });
+    expect(plain.calls).toContain("toolStarted:mock_lookup:0");
+  });
+
   it("continuing from the stored transcript sends the same provider history as one uninterrupted Agent", async () => {
     const respond = ({ context }: ScriptedRequest): ScriptedResponse => {
       const last = context.messages[context.messages.length - 1]!;
