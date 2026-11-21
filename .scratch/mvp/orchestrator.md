@@ -16,10 +16,10 @@ Work strictly in this order, one ticket at a time. Before starting one, check th
 | 2 | `48-file-query-scale.md` | **Done** (`1b4c4ba`). |
 | 3 | `.scratch/ui-healthcheck/issues/05-upload-feedback.md` (HC-05) | **Done** (`0074f91`). |
 | 4 | `43-chat-file-mentions-and-drop.md` | **Done** (`d71a331`). Product Owner decisions in its Comments. |
-| 5 | `.scratch/ui-healthcheck/issues/07-scoped-file-search.md` (HC-07) | **Done** (2026-11-20). |
-| 6 | `38-idempotency-keys.md` | Status codes decided 2026-11-18. Also closes HC-05's retry gap (upload route). |
+| 5 | `.scratch/ui-healthcheck/issues/07-scoped-file-search.md` (HC-07) | **Done** (`1ffec2e`). |
+| 6 | `38-idempotency-keys.md` | **Done** (2026-11-21). Closed HC-05's and 43's retry gap. |
 | 7 | `44-deployment-readiness.md` | Web image, compose `web` service, `deployment.md`. No OIDC/Helm. |
-| — | `21`, `22`, `34` | **Paused** (Product Owner, 2026-11-19): the vendor already builds the Simulator Service, so the contract may need to follow the vendor's API. Waiting for the vendor's API document. Partial ticket 21 work is in `git stash` ("WIP ticket 21 mock simulator…", without its `.venv`). Fixtures from ticket 35's Comments. |
+| 8 | ADR-005/018 amendment, then `21` (resume from stash), `22`, `34`, plus the punderfill adapter handoff doc | **Decided** (Product Owner, 2026-11-21): our interface stays, punderfill connects later through an adapter (see ticket 21's Comments). Start after 38 and 44. Fixtures from ticket 35's Comments. |
 | — | HC-06 | **Left as is** (Product Owner, 2026-11-19): recovery and purge policy undecided (F-07). |
 
 MVP tickets are in `.scratch/mvp/issues/` (`**Status:**` line); HC tickets in `.scratch/ui-healthcheck/issues/` (`Status:` line, plus the table in `.scratch/ui-healthcheck/tickets.md`). When the queue changes, update this table.
