@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Simulator Service API
-  version: 1.0.1
+  version: 1.0.2
   summary: Platform-owned HTTP contract implemented by the Mock Simulator.
   description: |
     Source of truth for the platform Simulator Service contract (ADR-024, amending ADR-005 and ADR-018).
@@ -124,7 +124,9 @@ paths:
       operationId: deleteRun
       description: Delete simulator-side temporary data for a terminal run. Idempotent.
       responses:
-        "204": { description: Deleted (or already absent). }
+        "204":
+          description: Deleted (or already absent).
+          headers: { X-Simulator-Version: { $ref: "#/components/headers/SimulatorVersion" } }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "409": { $ref: "#/components/responses/Error" }
 
@@ -180,7 +182,7 @@ paths:
           description: Artefact bytes. The platform verifies `sha256` against the manifest.
           headers:
             X-Simulator-Version: { $ref: "#/components/headers/SimulatorVersion" }
-            Digest-SHA256: { schema: { type: string, pattern: "^[a-f0-9]{64}$" } }
+            Digest-SHA256: { required: true, schema: { type: string, pattern: "^[a-f0-9]{64}$" } }
           content:
             application/octet-stream:
               schema: { type: string, format: binary }
@@ -226,6 +228,9 @@ components:
           schema: { $ref: "#/components/schemas/Error" }
     Unauthorized:
       description: Missing or invalid service credential.
+      headers:
+        X-Simulator-Version: { $ref: "#/components/headers/SimulatorVersion" }
+        WWW-Authenticate: { required: true, schema: { type: string } }
       content:
         application/json:
           schema: { $ref: "#/components/schemas/Error" }
@@ -306,6 +311,7 @@ components:
         started_at: { type: [string, "null"], format: date-time }
         ended_at: { type: [string, "null"], format: date-time }
         cancel_requested: { type: boolean }
+        platform_ref: { $ref: "#/components/schemas/RunManifest/properties/platform_ref" }
         error:
           oneOf:
             - { type: "null" }

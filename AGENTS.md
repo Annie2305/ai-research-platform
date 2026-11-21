@@ -18,6 +18,10 @@ Five triage roles (`needs-triage`, `needs-info`, `ready-for-agent`, `ready-for-h
 
 Single-context: the glossary is in spec v0.4 § Glossary, and the ADRs are in `docs/decisions/initial-adrs.md`. See `docs/agents/domain.md`.
 
+### Simulator contract
+
+Read ADR-024 before changing simulator integration. Use `docs/api/simulator-service.openapi.yaml` for the platform HTTP contract, regenerate the TypeScript client with `npm run generate`, and run the AC-14 suite documented in the README. Keep the Mock Simulator on the internal Compose `sim` network with the job-worker as its only client. The mock holds the token's SHA-256 verifier. The production punderfill adapter follows ADR-024.
+
 ### Code navigation: Trail-Code (`trail` / graft)
 
 This repo has a code map. Use it before reading or grepping broadly, whichever agent you are (Claude Code, Codex, other). It works from the repository root; if `trail` isn't on PATH, skip this and use normal search.

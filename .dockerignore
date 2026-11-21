@@ -9,7 +9,9 @@
 .scratch
 .trail
 .claude
-docs
+docs/**
+!docs/api/
+!docs/api/simulator-service.openapi.yaml
 # Local secrets (the gitignored model key file; any .env).
 *.rtf
 **/.env*

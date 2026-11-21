@@ -1,0 +1,10 @@
+{
+  "synthetic": true,
+  "note": "Synthetic Mock Simulator fixture (ticket 21, content from ticket 35). Not real material data.",
+  "kind": "material",
+  "name": "Material M1",
+  "version": 1,
+  "viscosity_pa_s": 12.0,
+  "contact_angle_deg": 30.0,
+  "dispense_temperature_c": 110
+}

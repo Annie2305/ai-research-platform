@@ -1,0 +1,10 @@
+{
+  "synthetic": true,
+  "note": "Synthetic Mock Simulator fixture (ticket 21, content from ticket 35). M1 test pair, Test 2: different centre-to-edge (C/E) ratio.",
+  "kind": "recipe",
+  "name": "M1 test pair, Test 2",
+  "passes": [
+    { "pass": 1, "volume_mg": 11.0, "dispense_s": 3.0, "dwell_s": 3.0 },
+    { "pass": 2, "volume_mg": 6.0, "dispense_s": 5.0, "dwell_s": 1.0 }
+  ]
+}

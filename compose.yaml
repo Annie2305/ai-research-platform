@@ -2,7 +2,7 @@
 #   docker compose up --build        # web app on http://localhost:3000 (API :8080, content origin :8081)
 # Host ports: ARP_WEB_PORT, ARP_API_PORT, ARP_CONTENT_PORT. Deployment notes: docs/architecture/deployment.md.
 # Synthetic data only. Credentials here are for local use and are not secrets.
-# Later tickets add sandbox-manager and mock-simulator. The S3-compatible store is SeaweedFS (ticket 16).
+# Later tickets add sandbox-manager. The S3-compatible store is SeaweedFS (ticket 16).
 name: arp
 
 # BASE_IMAGE and NPM_REGISTRY default to the public node image and npm registry (company CI overrides them).
@@ -146,12 +146,30 @@ services:
       DATABASE_URL: *db-url
       DEPLOYMENT_ENV: local
       STORAGE_PACK_INTERVAL_MS: "10000"
+      SIMULATOR_URL: http://mock-simulator:8080
+      SIMULATOR_TOKEN: ${SIMULATOR_TOKEN:-arp-local-mock-simulator-only-21}
       <<: *storage-env
     depends_on:
       postgres: { condition: service_healthy }
       migrate: { condition: service_completed_successfully }
       s3-init: { condition: service_completed_successfully }
-    networks: [app]
+    networks: [app, sim]
+
+  # Development-only simulator. Only the job-worker joins sim with it. The mock gets the verifier, never the token.
+  mock-simulator:
+    build:
+      context: .
+      dockerfile: apps/mock-simulator/Dockerfile
+    init: true
+    environment:
+      MOCK_SIMULATOR_HOST: 0.0.0.0
+      SIMULATOR_TOKEN_SHA256: ${SIMULATOR_TOKEN_SHA256:-6748c8f7c43c36e6a9a1f5caa49f3281b88cbc31f94f976b24ea6117a9237e90}
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8080/v1/health', timeout=2).close()"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    networks: [sim]
 
   # The web app (Next.js standalone). Wired by runtime environment only: the same image runs in every environment.
   # Its same-origin /api proxy forwards to the API over the edge network; browsers load previews straight from the
@@ -180,6 +198,8 @@ services:
 networks:
   edge: {}
   app:
+    internal: true
+  sim:
     internal: true
 
 volumes:

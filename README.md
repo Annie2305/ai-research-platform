@@ -74,6 +74,26 @@ binaries, or the server at `TEST_DATABASE_URL` (a URL without a database name). 
 database. `npm run test:e2e` runs the E2E suite on the mock alone; `E2E_DATABASE_URL=<url> npm run test:e2e:real`
 runs the switcher tests against the real API (that database is wiped and re-seeded).
 
+### Mock Simulator contract tests (AC-14)
+
+Compose starts the deterministic Python Mock Simulator on its internal `sim` network with the job-worker.
+The simulator publishes no host port. `GET /v1/health` needs no token. Every other operation requires the
+job-worker bearer token. Compose has a synthetic local token and its SHA-256 verifier. To override them, set
+`SIMULATOR_TOKEN` and its matching hex SHA-256 in `SIMULATOR_TOKEN_SHA256`. The server receives the verifier.
+
+Run the HTTP contract suite from the repository root with Python 3.11 or newer:
+
+```sh
+python3 -m venv apps/mock-simulator/.venv
+apps/mock-simulator/.venv/bin/python -m pip install -r tests/simulator-contract/requirements.txt
+PYTHONPATH=apps/mock-simulator apps/mock-simulator/.venv/bin/python -m unittest discover -s tests/simulator-contract -v
+```
+
+The suite starts its own loopback mock and checks every declared response status against
+[`simulator-service.openapi.yaml`](docs/api/simulator-service.openapi.yaml). Regenerate TypeScript client types
+with `npm run generate` after changing that contract. The mock returns synthetic fixtures and keeps runs in
+memory until deletion, expiry, or restart.
+
 ### Models and agent configuration (ticket 13)
 
 Every run uses its workbench's saved **agent configuration snapshot** (model, tools, skills, parameters). The dev seed

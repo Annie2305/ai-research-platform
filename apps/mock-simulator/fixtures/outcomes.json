@@ -1,0 +1,33 @@
+{
+  "synthetic": true,
+  "note": "Mock Simulator outcome fixtures (ticket 21; ticket 35 asks for cancelled, timed-out and failed jobs). Each entry is expressed through the existing contract: RunManifest.timeout_s plus the mock's test-only parameters. The contract has no separate timed-out status: a timed-out run is status failed with error.category timeout. Any inputs work; the case inputs in cases.json are fine.",
+  "outcomes": {
+    "succeeded": {
+      "parameters": { "detail": "summary", "mock_duration_s": 1 },
+      "expect": { "status": "succeeded", "error": null }
+    },
+    "cancelled": {
+      "parameters": { "mock_duration_s": 600 },
+      "action": "POST /v1/runs/{run_id}/cancel while running (202), then poll",
+      "expect": { "status": "cancelled", "error": { "category": "cancelled", "code": "cancelled", "retryable": false } }
+    },
+    "timed_out": {
+      "timeout_s": 1,
+      "parameters": { "mock_duration_s": 600 },
+      "expect": { "status": "failed", "error": { "category": "timeout", "code": "timeout", "retryable": false } }
+    },
+    "failed": {
+      "parameters": { "mock_duration_s": 1, "mock_failure": "solver_diverged" },
+      "expect": { "status": "failed", "error": { "category": "simulator_failure", "code": "solver_diverged", "retryable": false } }
+    },
+    "infrastructure_failure": {
+      "parameters": { "mock_duration_s": 1, "mock_failure": "worker_lost" },
+      "expect": { "status": "failed", "error": { "category": "infrastructure", "code": "worker_lost", "retryable": true } }
+    },
+    "not_cancellable": {
+      "parameters": { "mock_duration_s": 600, "mock_ignore_cancel": true },
+      "action": "POST /v1/runs/{run_id}/cancel while running",
+      "expect": { "cancel_http_status": 409, "cancel_error": { "category": "conflict", "code": "not_cancellable" }, "status": "running" }
+    }
+  }
+}

@@ -1,0 +1,10 @@
+{
+  "synthetic": true,
+  "note": "Synthetic Mock Simulator fixture (ticket 21, content from ticket 35). Not real process data.",
+  "kind": "layout",
+  "name": "Layout L1",
+  "version": 2,
+  "die_mm": { "width": 20.0, "length": 20.0 },
+  "gap_um": 50,
+  "dispense_edge": "west"
+}

@@ -1,0 +1,36 @@
+{
+  "synthetic": true,
+  "note": "Mock Simulator fixture cases (ticket 21). Content from the Product Owner (ticket 35 Comments, 2026-11-18); not confidential. ALL NUMBERS ARE SYNTHETIC. The C/E calculation and the observation-point convention (after the dwell that follows each pass) await engineering confirmation. A submit whose layout, recipe and material bytes equal a case's input files (by SHA-256) returns that case's per-pass results; any other inputs get generic deterministic results.",
+  "cases": {
+    "m1_test_1": {
+      "label": "M1 test pair, Test 1",
+      "note": "Same layout and material as Test 2. More balanced flow front.",
+      "inputs": { "layout": "inputs/layout-L1-v2.json", "recipe": "inputs/recipe-test-1.json", "material": "inputs/material-M1-v1.json" },
+      "passes": [
+        { "pass": 1, "dispense_s": 4.0, "dwell_s": 2.0, "fill_percent": 45.0, "front_distance_mm": { "center": 8.4, "edge": 8.0 }, "ce_ratio": 1.05, "void_indicators": [] },
+        { "pass": 2, "dispense_s": 4.0, "dwell_s": 2.0, "fill_percent": 96.0, "front_distance_mm": { "center": 18.7, "edge": 17.0 }, "ce_ratio": 1.10, "void_indicators": [] }
+      ]
+    },
+    "m1_test_2": {
+      "label": "M1 test pair, Test 2",
+      "note": "Same layout and material as Test 1. Different C/E ratio; the largest difference from Test 1 is after Pass 1 (1.35 vs 1.05). Carries a void indicator, to be reported separately.",
+      "inputs": { "layout": "inputs/layout-L1-v2.json", "recipe": "inputs/recipe-test-2.json", "material": "inputs/material-M1-v1.json" },
+      "passes": [
+        { "pass": 1, "dispense_s": 3.0, "dwell_s": 3.0, "fill_percent": 47.0, "front_distance_mm": { "center": 10.8, "edge": 8.0 }, "ce_ratio": 1.35,
+          "void_indicators": [ { "id": "V1", "region": "east edge, near the centre line", "indicator": "trapped_air_risk", "level": "medium" } ] },
+        { "pass": 2, "dispense_s": 5.0, "dwell_s": 1.0, "fill_percent": 93.0, "front_distance_mm": { "center": 19.2, "edge": 16.0 }, "ce_ratio": 1.20,
+          "void_indicators": [ { "id": "V1", "region": "east edge, near the centre line", "indicator": "trapped_air_risk", "level": "low" } ] }
+      ]
+    },
+    "recipe_a_v3": {
+      "label": "Recipe A v3 (Layout L1 v2, Material M1 v1)",
+      "note": "Simulation vs static inspection: 94% simulated fill at the matched observation point after_pass_2_dwell. The measured 96% belongs to the experiment file, which tickets 22/34 supply; it is not a simulator output.",
+      "matched_observation_point": "after_pass_2_dwell",
+      "inputs": { "layout": "inputs/layout-L1-v2.json", "recipe": "inputs/recipe-A-v3.json", "material": "inputs/material-M1-v1.json" },
+      "passes": [
+        { "pass": 1, "dispense_s": 4.0, "dwell_s": 2.0, "fill_percent": 46.0, "front_distance_mm": { "center": 8.8, "edge": 8.0 }, "ce_ratio": 1.10, "void_indicators": [] },
+        { "pass": 2, "dispense_s": 4.0, "dwell_s": 2.0, "fill_percent": 94.0, "front_distance_mm": { "center": 18.36, "edge": 17.0 }, "ce_ratio": 1.08, "void_indicators": [] }
+      ]
+    }
+  }
+}

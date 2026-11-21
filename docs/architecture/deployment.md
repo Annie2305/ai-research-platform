@@ -7,14 +7,15 @@ are Phase 6. This page lists what they will need.
 
 ## Images
 
-Two Dockerfiles. Build both from the repository root, with the committed lockfile (`npm ci`).
+Build images from the repository root. The API and web use the committed npm lockfile.
 
 | Image | Dockerfile | Runs |
 |---|---|---|
 | **api** | `apps/api/Dockerfile` | One image, four commands. TypeScript runs through `tsx`, with no build step. The working directory is `/app/apps/api`; give commands with the absolute `tsx` path, because `node_modules/.bin` isn't on `PATH`:<br>• **api** (default `CMD`): `["/app/node_modules/.bin/tsx", "src/main.ts"]`. The platform API on 8080 and the content origin on 8081, as two listeners in one process.<br>• **agent-worker**: `["/app/node_modules/.bin/tsx", "src/agent-worker/main.ts"]`. Agent runs from the Redis queue.<br>• **job-worker**: `["/app/node_modules/.bin/tsx", "src/job-worker/main.ts"]`. Storage packing, cleanup and orphan GC, plus purging expired tokens and idempotency keys. The punderfill adapter will live here too.<br>• **migrate**: `["/app/node_modules/.bin/tsx", "src/cli/migrate.ts", "up"]`. A one-shot job (see [Migrations](#migrations)). |
 | **web** | `apps/web/Dockerfile` | `node apps/web/server.js`: the Next.js `output: "standalone"` server on 3000. It serves the UI and proxies same-origin `/api` requests to the API. |
+| **mock-simulator** | `apps/mock-simulator/Dockerfile` | `python -m mock_simulator`: development and CI only. Uses the pinned Python requirements and the platform OpenAPI document. Runs as `1000:1000` on the internal Compose `sim` network. |
 
-Both images:
+The API and web images:
 - use `node:22.22.0-bookworm-slim`, pinned;
 - run as the image's `node` user, by number (`USER 1000:1000`), so Kubernetes `runAsNonRoot` can verify it;
 - make no network calls at runtime, other than to the services configured below.
@@ -27,6 +28,7 @@ The web build uses the network only for `npm ci` (AP-06). There is no `next/font
 ```sh
 docker build -f apps/api/Dockerfile -t arp-api .
 docker build -f apps/web/Dockerfile -t arp-web .
+docker build -f apps/mock-simulator/Dockerfile -t arp-mock-simulator .  # development and CI only
 # Company CI: its internal base image and npm mirror (the defaults are the public ones).
 docker build -f apps/web/Dockerfile \
   --build-arg BASE_IMAGE=<registry>/node:22.22.0-bookworm-slim \
@@ -47,6 +49,7 @@ per request by `app/api/[...path]/route.ts` and `proxy.ts` (`lib/api-backend.ts`
 | Service | Port | Exposure | Health check | Replicas |
 |---|---|---|---|---|
 | web | 3000 | Ingress, the **app origin** (for example `https://arp.<company>`) | `GET /healthz` → 200 (this process only) | Stateless; any number |
+| mock-simulator | 8080 | Internal Compose `sim` network with the job-worker | `GET /v1/health` → 200 | 1, with an in-memory run store |
 | api | 8080 | Cluster-internal, reached by web only. The browser uses web's `/api` proxy. | `GET /healthz` → 200, or 503 when PostgreSQL is unreachable | Stateless; any number |
 | api, content origin | 8081 | Ingress, the **content origin**: a separate registrable domain (ADR-017, security-boundaries §5.1) | `GET /healthz` on 8081 → 200 | The same pods as api |
 | agent-worker | none | No inbound traffic | No HTTP endpoint. It logs `agent-worker started`; use process liveness. Runs hold leases, so a lost worker's runs fail as `worker_lost`. | Any number (`AGENT_WORKER_CONCURRENCY` runs each) |
@@ -99,7 +102,15 @@ local/ci.
 |---|---|---|
 | `DEPLOYMENT_ENV`, `DATABASE_URL` (**secret**) | yes | |
 | `STORAGE_PACK_INTERVAL_MS` | no | Default 10000. |
+| `SIMULATOR_URL`, `SIMULATOR_TOKEN` (**secret** outside the synthetic Compose setup) | with Mock Simulator client | Compose supplies the mock URL and token. Ticket 22 implements the platform client. |
 | Storage | see below | |
+
+### mock-simulator (development and CI)
+
+The mock receives `SIMULATOR_TOKEN_SHA256` (a verifier). When overriding the synthetic Compose token, supply the
+matching SHA-256 value. `MOCK_SIMULATOR_HOST` defaults to loopback and is set to `0.0.0.0` inside the isolated
+Compose container. `MOCK_SIMULATOR_PORT` defaults to 8080. The image sets `SIMULATOR_OPENAPI_PATH` to the copied
+contract file.
 
 ### migrate
 

@@ -1,0 +1,5 @@
+# AC-14 uses the same OpenAPI parsing and JSON Schema dependencies as the simulator.
+-r ../../apps/mock-simulator/requirements.txt
+# Enable jsonschema's RFC 3339 date-time format validator.
+rfc3339-validator==0.1.4
+six==1.17.0

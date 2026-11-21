@@ -1,0 +1,31 @@
+name: Simulator contract
+
+on:
+  push:
+    paths:
+      - .github/workflows/simulator-contract.yml
+      - apps/mock-simulator/**
+      - docs/api/simulator-service.openapi.yaml
+      - tests/simulator-contract/**
+  pull_request:
+    paths:
+      - .github/workflows/simulator-contract.yml
+      - apps/mock-simulator/**
+      - docs/api/simulator-service.openapi.yaml
+      - tests/simulator-contract/**
+
+permissions:
+  contents: read
+
+jobs:
+  ac-14:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install -r tests/simulator-contract/requirements.txt
+      - run: python -m unittest discover -s tests/simulator-contract -v
+        env:
+          PYTHONPATH: apps/mock-simulator

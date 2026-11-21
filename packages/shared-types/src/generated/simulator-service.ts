@@ -197,6 +197,7 @@ export interface components {
             /** Format: date-time */
             ended_at?: string | null;
             cancel_requested?: boolean;
+            platform_ref?: components["schemas"]["RunManifest"]["platform_ref"];
             error?: null | components["schemas"]["Error"];
         };
         ResultManifest: {
@@ -237,6 +238,8 @@ export interface components {
         /** @description Missing or invalid service credential. */
         Unauthorized: {
             headers: {
+                "X-Simulator-Version": components["headers"]["SimulatorVersion"];
+                "WWW-Authenticate": string;
                 [name: string]: unknown;
             };
             content: {
@@ -391,6 +394,7 @@ export interface operations {
             /** @description Deleted (or already absent). */
             204: {
                 headers: {
+                    "X-Simulator-Version": components["headers"]["SimulatorVersion"];
                     [name: string]: unknown;
                 };
                 content?: never;
@@ -467,7 +471,7 @@ export interface operations {
             200: {
                 headers: {
                     "X-Simulator-Version": components["headers"]["SimulatorVersion"];
-                    "Digest-SHA256"?: string;
+                    "Digest-SHA256": string;
                     [name: string]: unknown;
                 };
                 content: {

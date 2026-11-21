@@ -1,15 +1,15 @@
 # 21: Mock Simulator and OpenAPI contract suite with service auth
 
-**What to build:** A deterministic Python Mock Simulator implements the Simulator Service contract with mandatory service-token authentication on a restricted network, and a contract suite validates every response against the OpenAPI document (ADR-005, ADR-018, AC-14 mock run).
+**What to build:** A deterministic Python Mock Simulator implements the Simulator Service contract with mandatory service-token authentication on a restricted network, and a contract suite validates every response against the OpenAPI document (ADR-024, AC-14 mock run).
 
 **Blocked by:** 19 Phase 3 exit
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] Outputs are a pure function of input hashes and parameters; test parameters control duration, failure, timeout and ignoring cancel
-- [ ] Requests without a valid service token are rejected; only the job worker can reach the service
-- [ ] The contract suite validates submit (including idempotent replay and key reuse), status, cancel cases, results, artefact checksums, error categories and the version header
-- [ ] Platform client types are generated from the OpenAPI document
+- [x] Outputs are a pure function of input hashes and parameters; test parameters control duration, failure, timeout and ignoring cancel
+- [x] Requests without a valid service token are rejected; only the job worker can reach the service
+- [x] The contract suite validates submit (including idempotent replay and key reuse), status, cancel cases, results, artefact checksums, error categories and the version header
+- [x] Platform client types are generated from the OpenAPI document
 
 ## Comments
 
@@ -54,4 +54,14 @@ The platform keeps its own Simulator Service interface (our contract), and the v
 ### 2026-11-21: ADR amendment recorded
 
 [ADR-024](../../../docs/decisions/initial-adrs.md#adr-024--platform-owned-simulator-contract-with-a-punderfill-adapter) supersedes ADR-005 and ADR-018 in part. The spec, architecture notes and OpenAPI description now distinguish the mock's contract suite and bearer-token requirement from the production adapter's verification and NetworkPolicy. The OpenAPI changes are descriptive. Regenerating the simulator client with the pinned `openapi-typescript` version produced byte-identical output. Resume this ticket from the stash.
+
+### 2026-11-22 — implementation and verification
+
+- Resumed the original Mock Simulator from the stash. The synthetic M1 pair and Recipe A fixtures come from ticket 35. Repeated successful runs produce identical artefact bytes. Detailed mode adds a CSV time series. Test controls exercise queueing, running, failure, timeout, cancellation and a running job that refuses cancellation.
+- Contract **1.0.2** specifies the version on error and deletion responses, the authentication challenge and artefact digest, and the echoed optional platform reference. `npm run generate` regenerated the simulator client. The platform API types are byte-identical.
+- `PYTHONPATH=apps/mock-simulator python -m unittest discover -s tests/simulator-contract -v` passed 11 tests on Python 3.11 and 3.12. The suite validates all 28 declared operation/status combinations, including response schemas and required headers. The GitHub Actions workflow runs AC-14 on simulator changes.
+- `docker compose up --build -d --wait` passed in an isolated project. Only the job-worker and mock were attached to the internal `sim` network. The API could reach neither the mock hostname nor its container IP. The built mock ran as `1000:1000`, published no host port and received only the token verifier. A Node client inside the job-worker verified token rejection, streamed multipart submission, SHA-256 on download and successful deletion. The isolated Compose project and volumes were removed.
+- Typecheck, lint and workspace tests passed (API 267 passed and 2 opt-in skips, mock 64, web 59, agent-runtime 38). Mock Playwright passed 155/155. Real-backend Playwright passed 88/88 in an isolated checkout and database after the Desktop checkout run stalled. Compose storage SIGKILL passed with all 40 versions verified.
+- Three independent, read-only reviews by `gpt-6.2-astra`. Round 1 fixed cancellation/read clock consistency, monotonic progression, chunked uploads, CI coverage, RFC 3339 validation and `204` framing. Round 2 fixed expiry during replay, idle cleanup, multipart delimiter padding, chunk framing limits and zero progress for a queued cancellation. Round 3 found no blocking issues. Idle expiry under no HTTP traffic was reviewed in code. Its automatic cleanup is not independently exercised by the contract suite.
+- Simulator runs and idempotency keys are in memory and are lost on restart. Ticket 22 owns platform job persistence, cancellation propagation and result commit. Production adapter verification follows ADR-024.
 
