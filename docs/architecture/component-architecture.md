@@ -156,15 +156,17 @@ From the agent's point of view, `run_python` is a single synchronous call:
 2. waits for its terminal state (DB status plus a Redis notification, with a polling fallback), and
 3. returns output, log and artefact references.
 
-### 4.4 Simulation (asynchronous; ADR-005, ADR-018)
+### 4.4 Simulation (asynchronous; ADR-024)
 
 1. `run_simulation` creates a `simulation` job and returns the simulation ID immediately.
-2. The job-worker's simulator-adapter calls the Simulator Service (with the bearer token, over the `sim` network):
+2. In the MVP the job-worker calls the Mock Simulator (with a bearer token, over the `sim` network):
    - `POST /v1/runs` (multipart: manifest and pinned input bytes),
    - polls `GET /v1/runs/{id}`,
    - fetches the results manifest and artefacts,
    - commits outputs and lineage.
 3. The agent polls `get_simulation_status` and then calls `get_simulation_results`.
+
+In production the job-worker's punderfill adapter uses the same platform simulator interface. It transfers pinned inputs and outputs via S3 and translates the vendor's submit, poll and manifest endpoints. Output commit and lineage remain the job-worker's responsibility.
 
 ### 4.5 Preview (ADR-017)
 

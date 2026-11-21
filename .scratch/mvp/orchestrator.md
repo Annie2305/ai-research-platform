@@ -19,7 +19,7 @@ Work strictly in this order, one ticket at a time. Before starting one, check th
 | 5 | `.scratch/ui-healthcheck/issues/07-scoped-file-search.md` (HC-07) | **Done** (`1ffec2e`). |
 | 6 | `38-idempotency-keys.md` | **Done** (`ef3bc3d`). Closed HC-05's and 43's retry gap. |
 | 7 | `44-deployment-readiness.md` | **Done** (2026-11-21). |
-| 8 | ADR-005/018 amendment, then `21` (resume from stash), `22`, `34`, plus the punderfill adapter handoff doc | **Decided** (Product Owner, 2026-11-21): our interface stays, punderfill connects later through an adapter (see ticket 21's Comments). Start after 38 and 44. Fixtures from ticket 35's Comments. |
+| 8 | `21` (resume from stash), `22`, `34`, plus the punderfill adapter handoff doc | **ADR-024 recorded** the 2026-11-21 decision and supersedes ADR-005/018 in part. Resume 21 next. Fixtures from ticket 35's Comments. |
 | — | HC-06 | **Left as is** (Product Owner, 2026-11-19): recovery and purge policy undecided (F-07). |
 
 MVP tickets are in `.scratch/mvp/issues/` (`**Status:**` line); HC tickets in `.scratch/ui-healthcheck/issues/` (`Status:` line, plus the table in `.scratch/ui-healthcheck/tickets.md`). When the queue changes, update this table.

@@ -4,6 +4,7 @@ These ADRs record the decisions the owner approved on 2026-11-13:
 - **ADR-001 to ADR-011:** decided during the review of *Architecture & Technical Specification v0.2*.
 - **ADR-012 to ADR-022:** decided during the resolution of the [v0.3 architecture review](../architecture/architecture-review.md), recorded in spec v0.4.
 - **ADR-023:** decided by the owner on 2026-11-14, after sign-off. It amends spec v0.4.
+- **ADR-024:** decided by the owner on 2026-11-21. It amends the simulator integration in spec v0.4.
 
 The confirmed v0.2 principles AP-01 to AP-07 are not repeated here; see the [spec](../specs/ai-research-platform-spec.md).
 
@@ -15,7 +16,7 @@ The confirmed v0.2 principles AP-01 to AP-07 are not repeated here; see the [spe
 | 002 | Sandboxed `run_code` tool in the MVP | **Superseded in part by ADR-015 and ADR-016** | F-02 |
 | 003 | PostgreSQL BYTEA staging; large files go straight to S3 | Accepted | F-03, F-24, F-46 |
 | 004 | Packs are isolated per workbench | Accepted | F-06 |
-| 005 | A Simulator Service contract shared by the mock and real simulators | Accepted | F-28 |
+| 005 | A Simulator Service contract shared by the mock and real simulators | **Superseded in part by ADR-024** | F-28 |
 | 006 | Three primary test seams plus simulator contract tests | Accepted | — |
 | 007 | Owner, editor and viewer roles enforced on the server | Accepted | F-10 |
 | 008 | Agent event transport: Redis Streams and SSE | **Superseded in part by ADR-013** (what PostgreSQL persists). The transport decision stands. | F-12 |
@@ -28,12 +29,13 @@ The confirmed v0.2 principles AP-01 to AP-07 are not repeated here; see the [spe
 | 015 | `run_python`: synchronous-await tool over an asynchronous job | Accepted. Supersedes ADR-002 in part. | R-04 |
 | 016 | CPU sandbox isolation and trusted file staging | Accepted, with risk acceptance RA-01 | R-16 |
 | 017 | Content-origin isolation for active content and safe downloads | Accepted. Extends ADR-010. | R-14 |
-| 018 | Simulator Service OpenAPI contract and service authentication | Accepted. Extends ADR-005. | R-17, R-20 |
+| 018 | Simulator Service OpenAPI contract and service authentication | **Superseded in part by ADR-024** | R-17, R-20 |
 | 019 | Fail-fast context-window policy | Accepted | R-06 |
 | 020 | Redacted cross-workbench lineage references | Accepted | R-10 |
 | 021 | Platform-rendered skills | Accepted. Extended by ADR-023. | R-03 |
 | 022 | Cancellation propagation and one active run per session | Accepted | R-05 |
 | 023 | Library: scoped skills, tools and prompts, and Domain Bundles | Accepted. Extends ADR-014 and ADR-021. | Owner requirement, 2026-11-14 |
+| 024 | Platform-owned simulator contract with a punderfill adapter | Accepted. Supersedes ADR-005 and ADR-018 in part. | Owner decision, 2026-11-21 |
 
 ---
 
@@ -81,6 +83,8 @@ The confirmed v0.2 principles AP-01 to AP-07 are not repeated here; see the [spe
 **Consequences.** Low-volume workbenches reach the pack threshold more slowly or never, so the retention-SLA fallback (ADR-003) becomes a routine path (F-51). "Security boundary" needs a definition; until there is one, it means the workbench (F-50). Per-workbench purge and residency become straightforward later.
 
 ## ADR-005 — A Simulator Service contract shared by the mock and real simulators
+
+> **Status: Superseded in part by ADR-024 (2026-11-21).** The contract remains platform-owned and the mock implements it. Production may connect through an adapter with its own upstream protocol and verification.
 
 **Context.** The real Underfill Simulator is Python, JAX and CUDA, with a Simulator Service (API) and a separate GPU Simulator Worker. The platform is TypeScript and built on Pi.
 
@@ -300,7 +304,7 @@ Simulator contract tests sit alongside these. Unit tests cover only pure logic i
 
 ## ADR-018 — Simulator Service OpenAPI contract and service authentication
 
-> Extends ADR-005.
+> **Status: Superseded in part by ADR-024 (2026-11-21).** Extends ADR-005. OpenAPI and token authentication continue to apply to the Mock Simulator. Upstream authentication and production verification follow ADR-024.
 
 **Context.**
 - R-20: TypeScript types can't be the source of truth for Python implementations.
@@ -432,3 +436,19 @@ Letting users register arbitrary tool handlers would break security invariant I-
 - Script tools depend on the CPU sandbox, so they're delivered in Phase 5. Presets over simulation tools are delivered in Phase 4. Skills, prompts, bundles and the Library UI are delivered in Phase 2.
 - A workbench owner can disable `run_python` (no model-written code) and still enable a reviewed `script` tool, where the model controls only the arguments.
 - New acceptance criteria AC-19 (Library and Domain Bundles) and AC-20 (custom tools). The MVP exit becomes AC-01 to AC-20.
+
+## ADR-024 — Platform-owned simulator contract with a punderfill adapter
+
+> **Status: Accepted (2026-11-21).** Supersedes ADR-005 and ADR-018 in part. Amends spec v0.4 AR-12 and the Phase 6 verification for AC-14. Product Owner decision recorded in [ticket 21](../../.scratch/mvp/issues/21-mock-simulator-contract.md).
+
+**Context.** The company will operate the vendor's punderfill service. Its frontend accepts jobs over HTTP and moves simulation inputs and outputs through S3. It uses a Kubernetes NetworkPolicy for access control. Its frontend keeps job state in memory, and cancellation, submit deduplication and version metadata still need confirmation.
+
+**Decision.**
+
+- **Platform contract.** Keep [Simulator Service OpenAPI](../api/simulator-service.openapi.yaml) as the platform-owned contract and source of the generated TypeScript HTTP client. The deterministic Mock Simulator implements it for the MVP. Simulation jobs stay asynchronous, outside the CPU sandbox.
+- **Production adapter.** The job-worker integrates punderfill behind the platform's simulator interface. It uploads pinned input versions to the vendor's S3 input location, submits the job, polls status, retrieves its results manifest, then downloads and verifies the outputs. It computes SHA-256 while downloading for the platform's artefact metadata. It supplies the parameter schema from configuration. A known job lost after a punderfill frontend restart is reported as failed with the message “simulation service restarted; job lost”.
+- **Cancellation capability.** The interface declares whether a backend supports cancellation. Under D-06, if the user chooses to stop simulations and the backend can't cancel, the platform says the simulation will continue. Treat punderfill cancellation as unsupported until the vendor confirms it.
+- **Transport and access control.** The mock requires a job-worker bearer token for every operation except health and is reachable only over the internal `sim` network. Authentication on a vendor hop depends on that service's capabilities. For punderfill, use ClusterIP and a Kubernetes NetworkPolicy that allows the job-worker as the only platform caller, with no public ingress. The vendor receives no platform credentials or direct access to platform data stores.
+- **Verification.** Run the OpenAPI contract suite against the Mock Simulator in CI, including token rejection. For Phase 6, verify the adapter against recorded punderfill responses in the company environment, using company-approved tools for responses and S3 paths. Keep GPU and numerical validation separate.
+
+**Consequences.** Tickets 21, 22 and 34 proceed against the mock and platform contract. The production adapter and its verification come later. The adapter handoff will track vendor questions about submit deduplication, status mapping, checksums, version metadata and S3 access.

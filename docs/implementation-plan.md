@@ -190,7 +190,7 @@ These gates must close before production:
 - a production sandbox runtime ADR and IT approval;
 - a Kubernetes no-network staging mechanism;
 - re-running AC-13 and the sandbox parts of AC-15 and AC-16 on the production runtime (**RA-01 closure**);
-- the real Simulator Service AC-14 run;
+- punderfill adapter verification against recorded vendor responses in the company environment (AC-14, ADR-024);
 - the content-origin domain (D-08);
 - the attribution policy (D-01);
 - SSO (F-29);

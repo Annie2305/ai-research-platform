@@ -51,3 +51,7 @@ The platform keeps its own Simulator Service interface (our contract), and the v
   2. Write an adapter handoff document (our interface, punderfill facts, mapping table, questions for the vendor, acceptance tests) for whoever builds the adapter at the company (Kimi K3 or an engineer).
   3. Handle punderfill responses and S3 paths only in company-approved tools.
 
+### 2026-11-21: ADR amendment recorded
+
+[ADR-024](../../../docs/decisions/initial-adrs.md#adr-024--platform-owned-simulator-contract-with-a-punderfill-adapter) supersedes ADR-005 and ADR-018 in part. The spec, architecture notes and OpenAPI description now distinguish the mock's contract suite and bearer-token requirement from the production adapter's verification and NetworkPolicy. The OpenAPI changes are descriptive. Regenerating the simulator client with the pinned `openapi-typescript` version produced byte-identical output. Resume this ticket from the stash.
+

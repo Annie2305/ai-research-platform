@@ -2,21 +2,18 @@ openapi: 3.1.0
 info:
   title: Simulator Service API
   version: 1.0.1
-  summary: Contract between the AI Research Platform (job-worker / simulator-adapter) and any simulator implementation.
+  summary: Platform-owned HTTP contract implemented by the Mock Simulator.
   description: |
-    Source of truth for the Simulator Service contract (ADR-005, ADR-018; review findings R-17, R-20).
+    Source of truth for the platform Simulator Service contract (ADR-024, amending ADR-005 and ADR-018).
 
-    - Implemented by the deterministic **Mock Simulator** (MVP) and the real **Underfill Simulator Service**
-      (Python, JAX, CUDA), which delegates execution to its own GPU Simulator Worker. The platform never addresses
-      the Simulator Worker.
-    - The platform's TypeScript client types are **generated** from this file. Python implementations validate
-      requests and responses against this file. The contract test suite (AC-14) validates every response against
-      these schemas, for both implementations.
+    - The deterministic **Mock Simulator** implements this API for the MVP. The production punderfill adapter
+      translates the vendor's own HTTP and S3 protocol into the platform's simulator interface.
+    - The platform's TypeScript HTTP client types are **generated** from this file. The contract test suite
+      (AC-14) validates every Mock Simulator response against these schemas.
     - Every response carries the `X-Simulator-Version` header. Every run resource also carries `simulator_version`.
-    - **Authentication is mandatory on every operation except `/v1/health`.** A bearer token is issued to the
-      platform job-worker; in production, mTLS may replace or supplement it subject to IT approval. The Mock
-      Simulator enforces the same check.
-    - **Network:** reachable only from the platform job-worker (Compose `sim` network; Kubernetes NetworkPolicy).
+    - **Authentication is mandatory on every operation except `/v1/health`.** The Mock Simulator verifies a bearer
+      token issued to the platform job-worker.
+    - **Network:** the Mock Simulator is reachable only from the platform job-worker over the Compose `sim` network.
     - The simulator holds **no platform credentials**. Inputs are pushed in the submit request, outputs are pulled
       by the platform, and simulator-side storage is temporary (deleted by `DELETE /v1/runs/{run_id}` or after
       `retention_s`).
