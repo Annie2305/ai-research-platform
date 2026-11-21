@@ -23,26 +23,35 @@ npm run typecheck
 npm test
 
 npm run dev:mock      # mock API on :8080, mock content origin on :8081
-npm run dev:web       # web app on :3000 (proxies /api to the mock)
+npm run dev:web -- -H 127.0.0.1   # web app on 127.0.0.1:3000 (proxies /api to the mock)
 ```
 
 ### Real API (identity and workbenches)
 
-The web app proxies `/api`. Routes the real API implements (`REAL_API_ROUTES` in `apps/web/next.config.ts`) go to
-`PLATFORM_API_URL` when it's set; the rest go to the mock at `MOCK_API_URL`. Both backends seed the same users and
+The web app proxies `/api`. Routes the real API implements (`REAL_API_ROUTES` in `apps/web/lib/api-backend.ts`) go to
+`PLATFORM_API_URL` when it's set; the rest go to the mock at `MOCK_API_URL`. Both are read per request, not at build time. Both backends seed the same users and
 workbenches with the same IDs (`DEV_SEED` in `@arp/shared-types`). Real workbenches start with an empty file tree;
 mock fixture files are separate. File metadata, bytes, preview tokens and download links always go to the same backend.
 With `PLATFORM_API_URL` set, point `NEXT_PUBLIC_CONTENT_ORIGIN` at the real API's content origin (below) so the app's
 CSP allows its preview frames.
 
-**With Docker:** `docker compose up --build` starts PostgreSQL, Redis, an S3-compatible store (SeaweedFS) with a
-one-shot bucket job, a one-shot migrate-and-seed job, the job-worker and the API on `:8080` (`ARP_API_PORT` changes
-the host port). Then run the mock on another port and point the web app at both:
+**With Docker:** `docker compose up --build` runs the whole app: the web app on http://localhost:3000 (dev auth as
+`researcher`), the API on `:8080` with its content origin on `:8081`, the agent-worker and job-worker, PostgreSQL,
+Redis and an S3-compatible store (SeaweedFS), plus one-shot jobs for the bucket and for migrations and the seed.
+`ARP_WEB_PORT`, `ARP_API_PORT` and `ARP_CONTENT_PORT` change the host ports. `docker compose down -v` removes it and
+its data. Images, environment variables and Kubernetes notes: [docs/architecture/deployment.md](docs/architecture/deployment.md).
+To work on the web app against the Compose API instead, stop the `web` service, run the mock on another port and
+point `next dev` at both:
 
 ```sh
-MOCK_API_PORT=8090 npm run dev:mock
-MOCK_API_URL=http://localhost:8090 PLATFORM_API_URL=http://localhost:8080 npm run dev:web
+docker compose stop web
+MOCK_API_PORT=8090 MOCK_CONTENT_PORT=8092 CONTENT_ORIGIN=http://localhost:8092 npm run dev:mock   # 8081 is the API's content origin
+MOCK_API_URL=http://localhost:8090 PLATFORM_API_URL=http://localhost:8080 NEXT_PUBLIC_CONTENT_ORIGIN=http://localhost:8081 npm run dev:web -- -H 127.0.0.1
 ```
+
+Dev auth and the mock act as the default user for any request without an identity header, so keep every
+listener loopback-only. The mock has no host option and listens on all interfaces; run it only on a trusted machine
+or behind a firewall.
 
 **Without Docker** (needs the PostgreSQL 17 server binaries, for example `brew install postgresql@17`; set `PG_BIN` if they aren't found):
 

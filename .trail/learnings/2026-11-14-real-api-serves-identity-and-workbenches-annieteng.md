@@ -9,13 +9,13 @@ scope: repo
 status: active
 src: agent
 touches:
-  - apps/web/next.config.ts
+  - apps/web/lib/api-backend.ts
   - apps/mock-api/src/seed.ts
 ---
 
 ## Decided
 - The migration runner lives in the repo (apps/api/src/db/migrate.ts): ordered NNNN_*.sql files, one transaction each, checksums in schema_migrations, an advisory lock, forward-only. Never edit an applied migration; add a new file.
-- The web app picks a backend per route: REAL_API_ROUTES in apps/web/next.config.ts go to PLATFORM_API_URL, and everything else goes to the mock. This works because the mock seed and the real dev seed share fixed user and workbench IDs (DEV_SEED in @arp/shared-types). When a route moves to the real API, add it to REAL_API_ROUTES.
+- The web app picks a backend per route: REAL_API_ROUTES in apps/web/lib/api-backend.ts go to PLATFORM_API_URL when configured, and everything else goes to the mock. This works because the mock seed and the real dev seed share fixed user and workbench IDs (DEV_SEED in @arp/shared-types). When a route moves to the real API, add it to REAL_API_ROUTES.
 - Fastify's ajv is configured with removeAdditional false and coerceTypes false. With Fastify's defaults, unknown body properties are dropped silently, which hides contract `additionalProperties: false` violations, and types are coerced.
 
 ## Tried and ruled out

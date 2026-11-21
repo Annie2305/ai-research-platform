@@ -1,6 +1,8 @@
-# Keep the build context small and free of local state.
+# Keep the build context small and free of local state and secrets.
 **/node_modules
-**/.next
+# Every Next.js build directory (.next, .next-e2e, …; NEXT_DIST_DIR) and TypeScript build state.
+**/.next*
+**/*.tsbuildinfo
 **/test-results
 **/playwright-report
 .git
@@ -8,3 +10,6 @@
 .trail
 .claude
 docs
+# Local secrets (the gitignored model key file; any .env).
+*.rtf
+**/.env*

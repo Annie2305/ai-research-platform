@@ -1,9 +1,11 @@
-# Backend services for local development (component-architecture §3, ticket 09).
-#   docker compose up --build        # API on http://localhost:8080, then: npm run dev:web with PLATFORM_API_URL
+# The whole app for local development (component-architecture §3, tickets 09 and 44).
+#   docker compose up --build        # web app on http://localhost:3000 (API :8080, content origin :8081)
+# Host ports: ARP_WEB_PORT, ARP_API_PORT, ARP_CONTENT_PORT. Deployment notes: docs/architecture/deployment.md.
 # Synthetic data only. Credentials here are for local use and are not secrets.
 # Later tickets add sandbox-manager and mock-simulator. The S3-compatible store is SeaweedFS (ticket 16).
 name: arp
 
+# BASE_IMAGE and NPM_REGISTRY default to the public node image and npm registry (company CI overrides them).
 x-api-build: &api-build
   context: .
   dockerfile: apps/api/Dockerfile
@@ -94,7 +96,7 @@ services:
       # Content origin (ADR-017): a second listener of this container on another port = another origin locally.
       CONTENT_PORT: "8081"
       CONTENT_ORIGIN: http://localhost:${ARP_CONTENT_PORT:-8081}
-      APP_ORIGIN: ${ARP_APP_ORIGIN:-http://localhost:3000}
+      APP_ORIGIN: ${ARP_APP_ORIGIN:-http://localhost:${ARP_WEB_PORT:-3000}}
       # Agent-run queue and run event streams (ticket 10).
       REDIS_URL: redis://redis:6379
       <<: *storage-env
@@ -150,6 +152,30 @@ services:
       migrate: { condition: service_completed_successfully }
       s3-init: { condition: service_completed_successfully }
     networks: [app]
+
+  # The web app (Next.js standalone). Wired by runtime environment only: the same image runs in every environment.
+  # Its same-origin /api proxy forwards to the API over the edge network; browsers load previews straight from the
+  # content origin, which the app CSP allows. No mock in this stack: routes the real API doesn't implement get its 404.
+  web:
+    build:
+      context: .
+      dockerfile: apps/web/Dockerfile
+    init: true
+    environment:
+      PLATFORM_API_URL: http://api:8080
+      MOCK_API_URL: http://api:8080
+      NEXT_PUBLIC_CONTENT_ORIGIN: http://localhost:${ARP_CONTENT_PORT:-8081}
+    ports:
+      - "127.0.0.1:${ARP_WEB_PORT:-3000}:3000"
+    depends_on:
+      api: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/healthz').then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 5s
+    networks: [edge]
 
 networks:
   edge: {}
