@@ -114,12 +114,15 @@ export const api = {
       throw new InvalidTextEncodingError();
     }
   },
-  /** Saves a new version; `baseVersion` goes in If-Match, so a stale base fails with `version_conflict` (PR-4.4). */
-  saveContent: (fileId: string, baseVersion: number, body: string | Blob) =>
+  /**
+   * Saves a new version; `baseVersion` goes in If-Match, so a stale base fails with `version_conflict` (PR-4.4).
+   * With `idempotencyKey`, a retry of the same save returns the version first saved instead of adding one (ticket 38).
+   */
+  saveContent: (fileId: string, baseVersion: number, body: string | Blob, idempotencyKey?: string) =>
     request<FileVersion>(`/api/v1/files/${encodeURIComponent(fileId)}/content`, {
       method: "PUT",
       body,
-      headers: { "content-type": "application/octet-stream", "if-match": String(baseVersion) },
+      headers: { "content-type": "application/octet-stream", "if-match": String(baseVersion), ...(idempotencyKey ? { "idempotency-key": idempotencyKey } : {}) },
     }),
   // ---------------------------------------------------------------- chat (PR-3.x)
   listSessions: (workbenchId: string) => request<Session[]>(`/api/v1/workbenches/${encodeURIComponent(workbenchId)}/sessions`),
@@ -158,12 +161,13 @@ export const api = {
   /**
    * Creates the file at `path`, or a new version when it exists. The server assigns the media type (ADR-017).
    * `expectedVersion` makes it conditional: 0 creates only (409 `version_conflict` when the path holds a file).
+   * With `idempotencyKey`, a retry of the same upload returns the version first committed instead of adding one (ticket 38).
    */
-  uploadFile: (workbenchId: string, path: string, file: Blob, expectedVersion?: number) => {
+  uploadFile: (workbenchId: string, path: string, file: Blob, expectedVersion?: number, idempotencyKey?: string) => {
     const form = new FormData();
     form.set("path", path);
     if (expectedVersion !== undefined) form.set("expected_version", String(expectedVersion));
     form.set("file", file);
-    return request<FileVersion>(`/api/v1/workbenches/${encodeURIComponent(workbenchId)}/files`, { method: "POST", body: form });
+    return request<FileVersion>(`/api/v1/workbenches/${encodeURIComponent(workbenchId)}/files`, { method: "POST", body: form, headers: idempotencyKey ? { "idempotency-key": idempotencyKey } : undefined });
   },
 };

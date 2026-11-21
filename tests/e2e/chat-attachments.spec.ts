@@ -242,6 +242,35 @@ test("a failed upload offers Retry, blocks Send until it succeeds, and keeps foc
   await expect(send(page)).toBeEnabled();
 });
 
+test("after a lost answer, Retry gets the file's own version back (same Idempotency-Key), not a same-name question", async ({ page }) => {
+  await openWorkbench(page, "CoWoS-AP6");
+  await newChat(page);
+  const name = `${unique("lost")}.txt`;
+  let dropAnswer = true;
+  const keys: (string | undefined)[] = [];
+  await page.route(FILES_ROUTE, async (route: Route) => {
+    if (route.request().method() !== "POST") return route.fallback();
+    keys.push(route.request().headers()["idempotency-key"]);
+    if (!dropAnswer) return route.fallback();
+    dropAnswer = false;
+    await route.fetch(); // the server commits the create-only upload...
+    await route.abort("connectionreset"); // ...but the answer is lost
+  });
+  await composer(page).fill("With a lost answer");
+  await dropFiles(page, form(page), [{ name, text: "saved once" }]);
+  await expect(chip(page, name, "/uploads")).toContainText(
+    "Failed: The connection was lost before the server answered. Retry: if the file was already saved, the server returns that version instead of adding another.",
+  );
+  await chat(page).getByRole("button", { name: `Retry ${name}`, exact: true }).click();
+  // Without the key, the create-only retry would have hit its own file (409) and asked about a same-named file.
+  await expect(chip(page, name, "/uploads")).toContainText("v1");
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  expect(keys).toHaveLength(2);
+  expect(keys[0]).toMatch(/^[0-9a-f]{32}$/);
+  expect(keys[1]).toBe(keys[0]);
+  await expect(send(page)).toBeEnabled();
+});
+
 test("a same-named file in /uploads asks every time: keep both, new version, cancel or decide later", async ({ page }) => {
   await openWorkbench(page, "CoWoS-AP6");
   const name = `${unique("same")}.txt`;

@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: AI Research Platform API
-  version: 0.4.12
+  version: 0.4.13
   summary: Public REST and SSE API of the AI Research Platform (v1 routes).
   description: |
     Phase 0 contract for spec v0.4. The frontend (Phase 1 mocks included) and all integration tests use only this API.
@@ -12,7 +12,14 @@ info:
     - Every response carries `X-Request-Id`. Errors use the `Error` envelope (AR-11.3).
     - Inaccessible resources return **404 `not_found`**, never 403, unless the caller can read the resource and only
       the action is denied. That case returns **403 `forbidden`** (for example writing to a shared file; ADR-009).
-    - Creating operations accept `Idempotency-Key` (AR-11.4).
+    - Creating operations accept `Idempotency-Key` (AR-11.4; ticket 38, 0.4.13). A key is scoped to the caller and the
+      operation and kept for 24 hours. Repeating a **successful** request with the same key and the same request (path
+      parameters, fields and file bytes) returns the original status and body and repeats nothing, provided the caller still
+      passes the operation's access check (otherwise 404/403 as the operation would answer). The same key with a
+      different request is 422 `idempotency_key_reused`; the message and `details.fields` name what differed. While the
+      first request is still running, the same key is 409 `idempotency_request_in_progress` (`retryable`). A request that
+      failed before its effect keeps no result, so retrying it with the same key runs it again; one that failed after its
+      effect committed (for example `sendMessage` when the run can't be queued, 503) keeps that failure as its result.
     - **File bytes from this origin are always downloads.** They're served with `Content-Disposition: attachment`,
       `X-Content-Type-Options: nosniff` and `Content-Security-Policy: sandbox; default-src 'none'`. Active types are
       served as `application/octet-stream` (ADR-017). Previews come only from the content origin (`/p/{token}`).
@@ -76,7 +83,8 @@ paths:
         content: { application/json: { schema: { type: object, required: [name], additionalProperties: false, properties: { name: { $ref: "#/components/schemas/DisplayName" } } } } }
       responses:
         "201": { description: Created; the caller becomes owner, content: { application/json: { schema: { $ref: "#/components/schemas/Workbench" } } } }
-        "422": { $ref: "#/components/responses/Error" }
+        "409": { $ref: "#/components/responses/IdempotencyInProgress" }
+        "422": { description: "`validation_failed`, or `idempotency_key_reused`", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
 
   /api/v1/workbenches/{workbenchId}:
     parameters: [ { $ref: "#/components/parameters/WorkbenchId" } ]
@@ -177,7 +185,8 @@ paths:
       responses:
         "201": { description: Granted, content: { application/json: { schema: { $ref: "#/components/schemas/ResourceGrant" } } } }
         "403": { $ref: "#/components/responses/Error" }
-        "422": { $ref: "#/components/responses/Error" }
+        "409": { $ref: "#/components/responses/IdempotencyInProgress" }
+        "422": { description: "`validation_failed`, or `idempotency_key_reused`", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
   /api/v1/resource-grants/{grantId}:
     parameters: [ { name: grantId, in: path, required: true, schema: { $ref: "#/components/schemas/Uuid" } } ]
     delete:
@@ -442,8 +451,9 @@ paths:
                 file: { type: string, format: binary }
       responses:
         "201": { description: Committed version (durably recoverable), content: { application/json: { schema: { $ref: "#/components/schemas/FileVersion" } } } }
-        "409": { description: "`version_conflict` (the `expected_version` condition failed, including create-only on an existing file) or `conflict` (a folder occupies the path)", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+        "409": { description: "`version_conflict` (the `expected_version` condition failed, including create-only on an existing file), `conflict` (a folder occupies the path) or `idempotency_request_in_progress`", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
         "413": { $ref: "#/components/responses/Error" }
+        "422": { description: "`validation_failed`, or `idempotency_key_reused` (compared fields: `workbenchId`, `path`, `expected_version`, `file` by SHA-256)", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
         "503": { description: "`staging_capacity_exceeded` (retryable)", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
   /api/v1/workbenches/{workbenchId}/shared:
     parameters: [ { $ref: "#/components/parameters/WorkbenchId" } ]
@@ -542,7 +552,8 @@ paths:
       responses:
         "201": { description: New version, content: { application/json: { schema: { $ref: "#/components/schemas/FileVersion" } } } }
         "403": { $ref: "#/components/responses/Error" }
-        "409": { description: "`version_conflict`", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+        "409": { description: "`version_conflict` or `idempotency_request_in_progress`", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+        "422": { description: "`validation_failed`, or `idempotency_key_reused` (compared fields: `fileId`, `If-Match`, `body` by SHA-256)", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
         "503": { description: "`staging_capacity_exceeded` (retryable)", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
   /api/v1/files/{fileId}/copy:
     parameters: [ { $ref: "#/components/parameters/FileId" } ]
@@ -556,6 +567,8 @@ paths:
         content: { application/json: { schema: { type: object, required: [destination_workbench_id, path], properties: { destination_workbench_id: { $ref: "#/components/schemas/Uuid" }, path: { $ref: "#/components/schemas/Path" }, version: { type: integer, minimum: 1 } } } } }
       responses:
         "201": { description: New file, version 1, content: { application/json: { schema: { $ref: "#/components/schemas/FileVersion" } } } }
+        "409": { description: "`conflict`, `version_conflict` or `idempotency_request_in_progress`", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+        "422": { description: "`validation_failed`, or `idempotency_key_reused`", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
         "503": { description: "`staging_capacity_exceeded` (retryable)", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
   /api/v1/files/{fileId}/versions:
     parameters: [ { $ref: "#/components/parameters/FileId" } ]
@@ -591,6 +604,8 @@ paths:
       responses:
         "201": { description: New version with a `restored_from` edge, content: { application/json: { schema: { $ref: "#/components/schemas/FileVersion" } } } }
         "403": { $ref: "#/components/responses/Error" }
+        "409": { $ref: "#/components/responses/IdempotencyInProgress" }
+        "422": { description: "`idempotency_key_reused`", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
         "503": { description: "`staging_capacity_exceeded` (retryable)", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
   /api/v1/files/{fileId}/versions/{versionId}/preview-token:
     parameters: [ { $ref: "#/components/parameters/FileId" }, { $ref: "#/components/parameters/VersionId" } ]
@@ -653,13 +668,16 @@ paths:
     post:
       tags: [sessions]
       operationId: createSession
-      description: "[C] route. Editor or owner."
+      description: "[C] route. Editor or owner. Accepts `Idempotency-Key` since 0.4.13 (a creating operation, AR-11.4)."
+      parameters: [ { $ref: "#/components/parameters/IdempotencyKey" } ]
       requestBody:
         required: true
         content: { application/json: { schema: { type: object, required: [workbench_id], properties: { workbench_id: { $ref: "#/components/schemas/Uuid" }, title: { type: string, maxLength: 200 } } } } }
       responses:
         "201": { description: Created, content: { application/json: { schema: { $ref: "#/components/schemas/Session" } } } }
         "403": { $ref: "#/components/responses/Error" }
+        "409": { $ref: "#/components/responses/IdempotencyInProgress" }
+        "422": { description: "`validation_failed`, or `idempotency_key_reused`", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
   /api/v1/sessions/{sessionId}:
     parameters: [ { $ref: "#/components/parameters/SessionId" } ]
     get:
@@ -724,8 +742,8 @@ paths:
       responses:
         "202": { description: Run created, content: { application/json: { schema: { $ref: "#/components/schemas/AgentRun" } } } }
         "403": { $ref: "#/components/responses/Error" }
-        "409": { description: "`run_active` or `context_exceeded`", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
-        "422": { description: "`config_invalid`, or `validation_failed` for an invalid `file_refs` entry", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+        "409": { description: "`run_active`, `context_exceeded` or `idempotency_request_in_progress`", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+        "422": { description: "`config_invalid`, `validation_failed` for an invalid `file_refs` entry, or `idempotency_key_reused`", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
   /api/v1/agent-runs/{runId}:
     parameters: [ { $ref: "#/components/parameters/RunId" } ]
     get:
@@ -802,6 +820,8 @@ paths:
                 output_folder: { $ref: "#/components/schemas/Path" }
       responses:
         "202": { description: Queued, content: { application/json: { schema: { $ref: "#/components/schemas/Simulation" } } } }
+        "409": { $ref: "#/components/responses/IdempotencyInProgress" }
+        "422": { description: "`validation_failed`, or `idempotency_key_reused`", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
   /api/v1/simulations/{simulationId}:
     parameters: [ { $ref: "#/components/parameters/SimulationId" } ]
     get:
@@ -904,11 +924,19 @@ components:
     Cursor: { name: cursor, in: query, schema: { type: string } }
     Limit: { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 200, default: 50 } }
     Depth: { name: depth, in: query, schema: { type: integer, minimum: 1, maximum: 10, default: 3 } }
-    IdempotencyKey: { name: Idempotency-Key, in: header, required: false, schema: { type: string, minLength: 8, maxLength: 128 } }
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: false
+      description: "Retry safety (AR-11.4): see the conventions in `info.description`. One key per logical request; reuse it only to retry that request."
+      schema: { type: string, minLength: 8, maxLength: 128 }
 
   responses:
     Error:
       description: Structured error
+      content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+    IdempotencyInProgress:
+      description: "`idempotency_request_in_progress` (retryable): the first request with this `Idempotency-Key` is still running"
       content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
     FileBytes:
       description: File bytes, served as an attachment.
@@ -950,7 +978,7 @@ components:
         code:
           type: string
           enum: [unauthenticated, forbidden, not_found, validation_failed, conflict, version_conflict, run_active, run_terminal,
-                 not_cancellable, context_exceeded, config_invalid, idempotency_key_reused, staging_capacity_exceeded,
+                 not_cancellable, context_exceeded, config_invalid, idempotency_key_reused, idempotency_request_in_progress, staging_capacity_exceeded,
                  access_revoked, unsupported_media_type, payload_too_large, range_not_satisfiable, last_owner, simulator_unavailable, internal]
         message: { type: string }
         request_id: { type: string }

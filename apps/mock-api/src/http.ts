@@ -1,8 +1,9 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { Readable } from "node:stream";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { PlatformComponents, ApiError, ErrorCode } from "@arp/shared-types";
 import { Conflict, Forbidden, NotFound, Store, ValidationFailed } from "./store.ts";
+import { IdempotencyInProgress, IdempotencyKeyReused, MockIdempotency, type MockOperation } from "./idempotency.ts";
 
 export interface MockConfig {
   /** Origin of the web app, allowed to frame content-origin previews. */
@@ -44,6 +45,36 @@ function sendJson(res: ServerResponse, status: number, body: unknown) {
   res.writeHead(status, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
   res.end(JSON.stringify(body));
 }
+
+/** A JSON body already serialised (an idempotent result, replayed as the exact text first sent). */
+function sendText(res: ServerResponse, result: { status: number; text: string }) {
+  res.writeHead(result.status, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
+  res.end(result.text);
+}
+
+/** An idempotent operation whose request is read by `read` (once, by whichever of run/fields is called). */
+function operation<T>(
+  name: string, status: number, read: () => Promise<T>, fieldsOf: (input: T) => Record<string, unknown>,
+  /** What the request acts on, stored with its result (from the request, or from the created resource). */
+  targetOf: (input: T, body: unknown) => Record<string, unknown>,
+  authorize: (target: Record<string, unknown>) => void, effect: (input: T) => unknown,
+): MockOperation {
+  let once: Promise<T> | undefined;
+  const input = () => (once ??= read()); // the body can be read only once
+  return {
+    operation: name,
+    status,
+    authorize,
+    run: async () => {
+      const value = await input();
+      const body = effect(value);
+      return { body, fields: fieldsOf(value), target: targetOf(value, body) };
+    },
+    fields: async () => fieldsOf(await input()),
+  };
+}
+
+const sha256 = (bytes: Buffer) => createHash("sha256").update(bytes).digest("hex");
 
 function sendError(res: ServerResponse, status: number, code: ErrorCode, message: string, requestId: string, details?: Record<string, unknown>) {
   const body: ApiError = { code, message, request_id: requestId, ...(details ? { details } : {}) };
@@ -120,6 +151,8 @@ function wrap(router: Router, store: Store, config: MockConfig) {
       if (e instanceof Forbidden) return sendError(res, 403, "forbidden", "Not allowed", requestId);
       if (res.headersSent) return void res.end();
       if (e instanceof Conflict) return sendError(res, 409, e.code, e.message, requestId);
+      if (e instanceof IdempotencyInProgress) return sendJson(res, 409, { code: "idempotency_request_in_progress", message: e.message, request_id: requestId, retryable: true });
+      if (e instanceof IdempotencyKeyReused) return sendError(res, 422, "idempotency_key_reused", e.message, requestId, { fields: e.fields });
       if (e instanceof PayloadTooLarge) return sendError(res, 413, "payload_too_large", "File is too large", requestId);
       if (e instanceof ValidationFailed) {
         if (e.message === "unsupported_media_type") return sendError(res, 415, "unsupported_media_type", "Preview not supported for this type", requestId);
@@ -133,6 +166,7 @@ function wrap(router: Router, store: Store, config: MockConfig) {
 
 export function createApiServer(store: Store, config: MockConfig): Server {
   const r = new Router();
+  const idempotency = new MockIdempotency();
 
   type ConfigInput = PlatformComponents["schemas"]["AgentConfigSnapshotInput"];
   type ConfigVersion = PlatformComponents["schemas"]["AgentConfigVersion"];
@@ -194,9 +228,13 @@ export function createApiServer(store: Store, config: MockConfig): Server {
     sendJson(res, 200, { items: store.listWorkbenches(userId), next_cursor: null }),
   );
   r.on("POST", "/api/v1/workbenches", async ({ req, res, userId }) => {
-    const body = (await readJson(req)) as { name?: unknown };
-    if (typeof body.name !== "string") throw new ValidationFailed("name is required");
-    sendJson(res, 201, store.createWorkbench(userId, body.name));
+    const read = async () => {
+      const body = (await readJson(req)) as { name?: unknown };
+      if (typeof body.name !== "string") throw new ValidationFailed("name is required");
+      return body.name;
+    };
+    sendText(res, await idempotency.run(req, userId, operation("createWorkbench", 201, read, (name) => ({ name }), (_, body) => ({ workbenchId: (body as { id: string }).id }),
+      (t) => void store.getWorkbench(userId, String(t.workbenchId)), (name) => store.createWorkbench(userId, name))));
   });
   r.on("GET", "/api/v1/workbenches/{workbenchId}", ({ res, params, userId }) =>
     sendJson(res, 200, store.getWorkbench(userId, params.workbenchId!)),
@@ -215,7 +253,21 @@ export function createApiServer(store: Store, config: MockConfig): Server {
     sendJson(res, 200, store.listFolder(userId, params.workbenchId!, url.searchParams.get("folder_id") ?? undefined)),
   );
   r.on("POST", "/api/v1/workbenches/{workbenchId}/files", async ({ req, res, params, userId }) => {
+    const workbenchId = params.workbenchId!;
+    sendText(res, await idempotency.run(req, userId, operation(
+      "uploadFile", 201, () => readUpload(req),
+      (u) => ({ workbenchId, path: u.path, expected_version: u.expectedVersion, file: sha256(u.bytes) }),
+      () => ({ workbenchId }), (t) => store.assertWorkbenchWrite(userId, String(t.workbenchId)),
+      (u) => store.writeFile(userId, workbenchId, u.path, u.bytes, u.expectedVersion),
+    )));
+  });
+  /** An upload's fields and bytes. */
+  async function readUpload(req: IncomingMessage) {
     const form = await readMultipart(req);
+    // Like the real API's streamed parser: only path, file and expected_version, each at most once.
+    for (const name of new Set(form.keys())) {
+      if (!["path", "file", "expected_version"].includes(name) || form.getAll(name).length > 1) throw new ValidationFailed("Invalid upload fields");
+    }
     const path = form.get("path");
     const file = form.get("file");
     const expected = form.get("expected_version");
@@ -231,9 +283,8 @@ export function createApiServer(store: Store, config: MockConfig): Server {
       }
     }
     // The part's Content-Type is ignored: the server assigns the media type (ADR-017).
-    const bytes = Buffer.from(await file.arrayBuffer());
-    sendJson(res, 201, store.writeFile(userId, params.workbenchId!, path, bytes, expectedVersion));
-  });
+    return { path, expectedVersion, bytes: Buffer.from(await file.arrayBuffer()) };
+  }
   r.on("GET", "/api/v1/workbenches/{workbenchId}/search", ({ res, params, url, userId }) => {
     const q = url.searchParams.get("q") ?? "";
     if (q.length < 1 || q.length > 200) throw new ValidationFailed("q must be 1..200 characters");
@@ -269,31 +320,50 @@ export function createApiServer(store: Store, config: MockConfig): Server {
     res.writeHead(204).end();
   });
   r.on("POST", "/api/v1/files/{fileId}/copy", async ({ req, res, params, userId }) => {
-    const body = (await readJson(req)) as { destination_workbench_id?: unknown; path?: unknown; version?: unknown };
-    if (typeof body.destination_workbench_id !== "string") throw new ValidationFailed("destination_workbench_id is required");
-    if (typeof body.path !== "string") throw new ValidationFailed("path is required");
-    if (body.version !== undefined && (!Number.isInteger(body.version) || (body.version as number) < 1)) {
-      throw new ValidationFailed("version must be an integer >= 1");
-    }
-    sendJson(res, 201, store.copyFile(userId, params.fileId!, body.destination_workbench_id, body.path, body.version as number | undefined));
+    const fileId = params.fileId!;
+    const read = async () => {
+      const body = (await readJson(req)) as { destination_workbench_id?: unknown; path?: unknown; version?: unknown };
+      if (typeof body.destination_workbench_id !== "string") throw new ValidationFailed("destination_workbench_id is required");
+      if (typeof body.path !== "string") throw new ValidationFailed("path is required");
+      if (body.version !== undefined && (!Number.isInteger(body.version) || (body.version as number) < 1)) {
+        throw new ValidationFailed("version must be an integer >= 1");
+      }
+      return { destination_workbench_id: body.destination_workbench_id, path: body.path, version: body.version as number | undefined };
+    };
+    sendText(res, await idempotency.run(req, userId, operation("copyFile", 201, read, (b) => ({ fileId, ...b }), (b) => ({ fileId, destination_workbench_id: b.destination_workbench_id }),
+      (t) => store.assertCopy(userId, String(t.fileId), String(t.destination_workbench_id)),
+      (b) => store.copyFile(userId, fileId, b.destination_workbench_id, b.path, b.version))));
   });
-  r.on("POST", "/api/v1/files/{fileId}/versions/{versionId}/restore", ({ res, params, userId }) =>
-    sendJson(res, 201, store.restoreVersion(userId, params.fileId!, params.versionId!)),
-  );
-  r.on("PUT", "/api/v1/files/{fileId}/content", async ({ req, res, params, userId }) => {
-    const ifMatch = String(req.headers["if-match"] ?? "").replace(/^W\//, "").replace(/"/g, "");
-    const base = Number(ifMatch);
-    if (!ifMatch || !Number.isInteger(base) || base < 1) throw new ValidationFailed("If-Match must carry the base version number");
-    sendJson(res, 201, store.saveContent(userId, params.fileId!, base, await readBytes(req)));
+  r.on("POST", "/api/v1/files/{fileId}/versions/{versionId}/restore", async ({ req, res, params, userId }) => {
+    const { fileId, versionId } = params as { fileId: string; versionId: string };
+    sendText(res, await idempotency.run(req, userId, operation("restoreVersion", 201, async () => undefined, () => ({ fileId, versionId }), () => ({ fileId }), (t) => store.assertFileWrite(userId, String(t.fileId)),
+      () => store.restoreVersion(userId, fileId, versionId))));
+  });
+  r.on("PUT", "/api/v1/files/{fileId}/content", async ({ req, res, params, userId, requestId }) => {
+    // Like the real route: If-Match exactly `n` or `"n"` (n ≥ 1; no weak tags; its header schema runs first), then raw bytes only.
+    const header = req.headers["if-match"];
+    if (typeof header !== "string" || !/^(?:[1-9][0-9]*|"[1-9][0-9]*")$/.test(header)) throw new ValidationFailed("If-Match must carry the base version number");
+    if (!/^application\/octet-stream\s*(;|$)/i.test(req.headers["content-type"] ?? "")) {
+      return sendError(res, 415, "unsupported_media_type", "Send application/octet-stream", requestId);
+    }
+    const base = Number(header.replaceAll('"', ""));
+    if (!Number.isSafeInteger(base)) throw new ValidationFailed("Invalid If-Match");
+    const fileId = params.fileId!;
+    sendText(res, await idempotency.run(req, userId, operation("saveContent", 201, () => readBytes(req),
+      (bytes) => ({ fileId, "If-Match": base, body: sha256(bytes) }), () => ({ fileId }), (t) => store.assertFileWrite(userId, String(t.fileId)), (bytes) => store.saveContent(userId, fileId, base, bytes))));
   });
   // ---------------------------------------------------------------- sessions and agent runs (ticket 05)
   r.on("GET", "/api/v1/workbenches/{workbenchId}/sessions", ({ res, params, userId }) =>
     sendJson(res, 200, store.chat.listSessions(userId, params.workbenchId!)),
   );
   r.on("POST", "/api/v1/sessions", async ({ req, res, userId }) => {
-    const body = (await readJson(req)) as { workbench_id?: unknown; title?: unknown };
-    if (typeof body.workbench_id !== "string") throw new ValidationFailed("workbench_id is required");
-    sendJson(res, 201, store.chat.createSession(userId, body.workbench_id, optionalString(body, "title")));
+    const read = async () => {
+      const body = (await readJson(req)) as { workbench_id?: unknown; title?: unknown };
+      if (typeof body.workbench_id !== "string") throw new ValidationFailed("workbench_id is required");
+      return { workbench_id: body.workbench_id, title: optionalString(body, "title") };
+    };
+    sendText(res, await idempotency.run(req, userId, operation("createSession", 201, read, (b) => b,
+      (b) => ({ workbench_id: b.workbench_id }), (t) => store.chat.assertCanCreate(userId, String(t.workbench_id)), (b) => store.chat.createSession(userId, b.workbench_id, b.title))));
   });
   r.on("GET", "/api/v1/sessions/{sessionId}", ({ res, params, userId }) => sendJson(res, 200, store.chat.getSession(userId, params.sessionId!)));
   r.on("PATCH", "/api/v1/sessions/{sessionId}", async ({ req, res, params, userId }) => {
@@ -309,6 +379,12 @@ export function createApiServer(store: Store, config: MockConfig): Server {
     sendJson(res, 200, store.chat.transcript(userId, params.sessionId!)),
   );
   r.on("POST", "/api/v1/sessions/{sessionId}/messages", async ({ req, res, params, userId }) => {
+    const sessionId = params.sessionId!;
+    sendText(res, await idempotency.run(req, userId, operation("sendMessage", 202, () => readMessage(req),
+      (m) => ({ sessionId, text: m.text, file_refs: m.fileRefs }), () => ({ sessionId }), (t) => store.chat.assertCanSend(userId, String(t.sessionId)), (m) => store.chat.sendMessage(userId, sessionId, m.text, m.fileRefs))));
+  });
+  /** A message's text and file_refs, validated like the real API's schema. */
+  async function readMessage(req: IncomingMessage) {
     const body = (await readJson(req)) as { text?: unknown; file_refs?: unknown };
     if (typeof body.text !== "string") throw new ValidationFailed("text is required");
     const refs = body.file_refs === undefined ? [] : body.file_refs; // null is refused, as by the real API's schema
@@ -319,8 +395,8 @@ export function createApiServer(store: Store, config: MockConfig): Server {
     if (refs.some((r) => typeof r !== "object" || r === null || typeof (r as { version_id?: unknown }).version_id !== "string" || Object.keys(r).length !== 1)) {
       throw invalid("must be an object with only a string version_id");
     }
-    sendJson(res, 202, store.chat.sendMessage(userId, params.sessionId!, body.text, (refs as { version_id: string }[]).map((r) => r.version_id)));
-  });
+    return { text: body.text, fileRefs: (refs as { version_id: string }[]).map((r) => r.version_id) };
+  }
   r.on("GET", "/api/v1/agent-runs/{runId}", ({ res, params, userId }) => sendJson(res, 200, store.chat.getRun(userId, params.runId!)));
   r.on("POST", "/api/v1/agent-runs/{runId}/cancel", ({ res, params, userId }) => sendJson(res, 202, store.chat.cancel(userId, params.runId!)));
   r.on("GET", "/api/v1/agent-runs/{runId}/events", ({ req, res, params, url, userId }) => {
@@ -388,7 +464,9 @@ export function createApiServer(store: Store, config: MockConfig): Server {
     sendJson(res, 201, { url: `${config.contentOrigin}/p/${token}`, expires_at });
   });
 
-  return createServer(wrap(r, store, config));
+  const handle = wrap(r, store, config);
+  // Expired Idempotency-Key results go on every request, keyed or not.
+  return createServer((req, res) => { idempotency.purge(); return handle(req, res); });
 }
 
 /**

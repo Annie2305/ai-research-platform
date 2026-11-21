@@ -153,7 +153,7 @@ test("partial failures stay listed with their reasons, and a retry sends only th
   await expect(button(page, "Retry 2 failed uploads")).toHaveCount(0);
 });
 
-test("a lost connection warns that the file may be saved, and Retry re-sends it", async ({ page }) => {
+test("after a lost connection, Retry re-sends with the same Idempotency-Key and gets the version first saved", async ({ page }) => {
   const { dir } = await freshFolder(page);
   let dropAnswer = true;
   await page.route(FILES_ROUTE, async (route: Route) => {
@@ -163,17 +163,25 @@ test("a lost connection warns that the file may be saved, and Retry re-sends it"
     await route.abort("connectionreset"); // ...but the answer never reaches the browser
   });
   const posts = countPosts(page);
+  const keys: (string | undefined)[] = [];
+  page.on("request", (r) => r.method() === "POST" && r.url().endsWith("/files") && keys.push(r.headers()["idempotency-key"]));
 
   await choose(page, [{ name: "lost.txt" }]);
   await expectStatus(
     page,
-    `Couldn't upload lost.txt to /${dir} in CoWoS-AP6. The connection was lost before the server answered. The file may already have been saved: retrying can add another version, so check its version history first.`,
+    `Couldn't upload lost.txt to /${dir} in CoWoS-AP6. The connection was lost before the server answered. Retry: if the file was already saved, the server returns that version instead of adding another.`,
   );
-  // Until uploads take an Idempotency-Key (ticket 38), Retry simply re-sends; the message warned about a second version.
   await button(page, "Retry failed upload").click();
-  await expectStatus(page, `Uploaded lost.txt (v2) to /${dir} in CoWoS-AP6.`);
+  // Ticket 38: the server recognises the key and answers with the version the lost request committed.
+  await expectStatus(page, `Uploaded lost.txt (v1) to /${dir} in CoWoS-AP6.`);
   expect(posts).toEqual(["lost.txt", "lost.txt"]);
-  await expect(item(page, "lost.txt")).toContainText(/v2$/);
+  expect(keys[0]).toMatch(/^[0-9a-f]{32}$/);
+  expect(keys[1]).toBe(keys[0]);
+  await expect(item(page, "lost.txt")).toContainText(/v1$/);
+  // A new upload of the same file is a new request (new key): it adds v2.
+  await choose(page, [{ name: "lost.txt" }]);
+  await expectStatus(page, `Uploaded lost.txt (v2) to /${dir} in CoWoS-AP6.`);
+  expect(keys[2]).not.toBe(keys[0]);
 });
 
 test("refusals the user can't retry say why, and offer no retry", async ({ page }) => {

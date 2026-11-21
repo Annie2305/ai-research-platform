@@ -170,16 +170,33 @@ export class Chat {
     return rows.map(toSession);
   }
 
-  async createSession(userId: string, workbenchId: string, title: string | undefined): Promise<Session> {
+  /**
+   * Idempotency-Key hooks (ticket 38): `guard` inside the insert's transaction; `committed` once it has committed, so a
+   * failing follow-up read is stored as the key's result instead of letting a retry create a second session.
+   */
+  async createSession(
+    userId: string, workbenchId: string, title: string | undefined,
+    hooks: { guard?: (tx: Queryable) => Promise<void>; committed?: () => void } = {},
+  ): Promise<Session> {
     await authorize(this.pool, userId, workbenchId, "session.create");
     const id = uuidv7();
-    await this.pool.query("INSERT INTO chat_sessions (id, workbench_id, user_id, title) VALUES ($1, $2, $3, $4)", [
-      id,
-      workbenchId,
-      userId,
-      sessionTitle(title),
-    ]);
+    await inTransaction(this.pool, async (tx) => {
+      await hooks.guard?.(tx);
+      await tx.query("INSERT INTO chat_sessions (id, workbench_id, user_id, title) VALUES ($1, $2, $3, $4)", [id, workbenchId, userId, sessionTitle(title)]);
+    });
+    hooks.committed?.();
     return this.getSession(userId, id);
+  }
+
+  /** The access check createSession makes (for replays). */
+  async authorizeCreateSession(userId: string, workbenchId: string): Promise<void> {
+    await authorize(this.pool, userId, workbenchId, "session.create");
+  }
+
+  /** The access checks sendMessage makes before admission (the caller's live session, `agent.run`); for replays. */
+  async authorizeSend(userId: string, sessionId: string): Promise<void> {
+    const s = await this.ownSession(this.pool, userId, sessionId);
+    await authorize(this.pool, userId, s.workbench_id, "agent.run");
   }
 
   async getSession(userId: string, sessionId: string): Promise<Session> {
@@ -242,12 +259,17 @@ export class Chat {
    * committed transcript entry; then the run goes onto the agent queue. If the queue can't be reached, the run is
    * failed (`internal`) so the session isn't left blocked, and the caller gets a retryable error.
    */
-  async sendMessage(userId: string, sessionId: string, text: string, requestId: string, fileRefs: string[] = []): Promise<AgentRun> {
+  async sendMessage(
+    userId: string, sessionId: string, text: string, requestId: string, fileRefs: string[] = [],
+    /** Idempotency-Key hooks (ticket 38): `guard` inside the transaction; `committed` once the run and message are durable. */
+    hooks: { guard?: (tx: Queryable) => Promise<void>; committed?: () => void } = {},
+  ): Promise<AgentRun> {
     if (!text.trim()) throw validationFailed("text must not be blank", { field: "text" });
     const refs = [...new Set(fileRefs)];
     if (refs.some((r) => !isUuid(r))) throw validationFailed("file_refs must be file version IDs", { field: "file_refs" });
     const run = await inTransaction(this.pool, async (tx) => {
       const s = await this.ownSession(tx, userId, sessionId, true);
+      await hooks.guard?.(tx);
       await tx.query("SELECT id FROM workbenches WHERE id=$1 FOR UPDATE", [s.workbench_id]);
       await authorize(tx, userId, s.workbench_id, "agent.run");
       const active = await tx.query("SELECT 1 FROM agent_runs WHERE session_id = $1 AND status IN ('queued', 'running')", [sessionId]);
@@ -336,6 +358,7 @@ export class Chat {
       }
       return this.readRun(tx, runId);
     });
+    hooks.committed?.();
     try {
       await enqueueAgentRun(this.queue, run.id);
     } catch (e) {

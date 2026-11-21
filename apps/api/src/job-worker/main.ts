@@ -4,9 +4,11 @@ import { faultFromEnv, storageSetupFromEnv } from "../storage/default.ts";
 import { Storage } from "../storage/storage.ts";
 import { runStorageCycle, type Log } from "./cycle.ts";
 import { purgeExpiredTokens } from "../files/content.ts";
+import { purgeExpiredIdempotencyKeys } from "../idempotency/idempotency.ts";
 
 /**
- * job-worker entry point (component-architecture §1): storage packing, cleanup, orphan detection and GC.
+ * job-worker entry point (component-architecture §1): storage packing, cleanup, orphan detection and GC, plus purging
+ * expired access tokens and idempotency keys.
  * Same image as the API: `tsx src/job-worker/main.ts`. Simulation and Python jobs join it in Phases 4 and 5.
  */
 const log: Log = (level, msg, fields = {}) => console.log(JSON.stringify({ level, msg, ...fields }));
@@ -48,6 +50,8 @@ while (!stopping) {
     await runStorageCycle(storage, log, () => stopping);
     const purged = await purgeExpiredTokens(pool);
     if (purged) log("info", "expired access tokens purged", { count: purged });
+    const keys = await purgeExpiredIdempotencyKeys(pool);
+    if (keys) log("info", "expired idempotency keys purged", { count: keys });
   } catch (e) {
     log("error", "storage pass failed", { error: (e as Error).message });
   }

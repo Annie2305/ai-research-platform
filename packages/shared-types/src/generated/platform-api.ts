@@ -758,7 +758,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** @description [C] route. Editor or owner. */
+        /** @description [C] route. Editor or owner. Accepts `Idempotency-Key` since 0.4.13 (a creating operation, AR-11.4). */
         post: operations["createSession"];
         delete?: never;
         options?: never;
@@ -1171,7 +1171,7 @@ export interface components {
         JobStatus: "queued" | "running" | "succeeded" | "failed" | "cancelled";
         Error: {
             /** @enum {string} */
-            code: "unauthenticated" | "forbidden" | "not_found" | "validation_failed" | "conflict" | "version_conflict" | "run_active" | "run_terminal" | "not_cancellable" | "context_exceeded" | "config_invalid" | "idempotency_key_reused" | "staging_capacity_exceeded" | "access_revoked" | "unsupported_media_type" | "payload_too_large" | "range_not_satisfiable" | "last_owner" | "simulator_unavailable" | "internal";
+            code: "unauthenticated" | "forbidden" | "not_found" | "validation_failed" | "conflict" | "version_conflict" | "run_active" | "run_terminal" | "not_cancellable" | "context_exceeded" | "config_invalid" | "idempotency_key_reused" | "idempotency_request_in_progress" | "staging_capacity_exceeded" | "access_revoked" | "unsupported_media_type" | "payload_too_large" | "range_not_satisfiable" | "last_owner" | "simulator_unavailable" | "internal";
             message: string;
             request_id: string;
             retryable?: boolean;
@@ -1744,6 +1744,15 @@ export interface components {
                 "application/json": components["schemas"]["Error"];
             };
         };
+        /** @description `idempotency_request_in_progress` (retryable): the first request with this `Idempotency-Key` is still running */
+        IdempotencyInProgress: {
+            headers: {
+                [name: string]: unknown;
+            };
+            content: {
+                "application/json": components["schemas"]["Error"];
+            };
+        };
         /** @description File bytes, served as an attachment. */
         FileBytes: {
             headers: {
@@ -1786,6 +1795,7 @@ export interface components {
         Cursor: string;
         Limit: number;
         Depth: number;
+        /** @description Retry safety (AR-11.4): see the conventions in `info.description`. One key per logical request; reuse it only to retry that request. */
         IdempotencyKey: string;
     };
     requestBodies: never;
@@ -1860,6 +1870,7 @@ export interface operations {
         parameters: {
             query?: never;
             header?: {
+                /** @description Retry safety (AR-11.4): see the conventions in `info.description`. One key per logical request; reuse it only to retry that request. */
                 "Idempotency-Key"?: components["parameters"]["IdempotencyKey"];
             };
             path?: never;
@@ -1882,7 +1893,16 @@ export interface operations {
                     "application/json": components["schemas"]["Workbench"];
                 };
             };
-            422: components["responses"]["Error"];
+            409: components["responses"]["IdempotencyInProgress"];
+            /** @description `validation_failed`, or `idempotency_key_reused` */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
         };
     };
     getWorkbench: {
@@ -2105,6 +2125,7 @@ export interface operations {
         parameters: {
             query?: never;
             header?: {
+                /** @description Retry safety (AR-11.4): see the conventions in `info.description`. One key per logical request; reuse it only to retry that request. */
                 "Idempotency-Key"?: components["parameters"]["IdempotencyKey"];
             };
             path?: never;
@@ -2135,7 +2156,16 @@ export interface operations {
                 };
             };
             403: components["responses"]["Error"];
-            422: components["responses"]["Error"];
+            409: components["responses"]["IdempotencyInProgress"];
+            /** @description `validation_failed`, or `idempotency_key_reused` */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
         };
     };
     revokeGrant: {
@@ -2741,6 +2771,7 @@ export interface operations {
         parameters: {
             query?: never;
             header?: {
+                /** @description Retry safety (AR-11.4): see the conventions in `info.description`. One key per logical request; reuse it only to retry that request. */
                 "Idempotency-Key"?: components["parameters"]["IdempotencyKey"];
             };
             path: {
@@ -2769,7 +2800,7 @@ export interface operations {
                     "application/json": components["schemas"]["FileVersion"];
                 };
             };
-            /** @description `version_conflict` (the `expected_version` condition failed, including create-only on an existing file) or `conflict` (a folder occupies the path) */
+            /** @description `version_conflict` (the `expected_version` condition failed, including create-only on an existing file), `conflict` (a folder occupies the path) or `idempotency_request_in_progress` */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -2779,6 +2810,15 @@ export interface operations {
                 };
             };
             413: components["responses"]["Error"];
+            /** @description `validation_failed`, or `idempotency_key_reused` (compared fields: `workbenchId`, `path`, `expected_version`, `file` by SHA-256) */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
             /** @description `staging_capacity_exceeded` (retryable) */
             503: {
                 headers: {
@@ -3011,6 +3051,7 @@ export interface operations {
         parameters: {
             query?: never;
             header: {
+                /** @description Retry safety (AR-11.4): see the conventions in `info.description`. One key per logical request; reuse it only to retry that request. */
                 "Idempotency-Key"?: components["parameters"]["IdempotencyKey"];
                 "If-Match": string;
             };
@@ -3035,8 +3076,17 @@ export interface operations {
                 };
             };
             403: components["responses"]["Error"];
-            /** @description `version_conflict` */
+            /** @description `version_conflict` or `idempotency_request_in_progress` */
             409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description `validation_failed`, or `idempotency_key_reused` (compared fields: `fileId`, `If-Match`, `body` by SHA-256) */
+            422: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -3059,6 +3109,7 @@ export interface operations {
         parameters: {
             query?: never;
             header?: {
+                /** @description Retry safety (AR-11.4): see the conventions in `info.description`. One key per logical request; reuse it only to retry that request. */
                 "Idempotency-Key"?: components["parameters"]["IdempotencyKey"];
             };
             path: {
@@ -3083,6 +3134,24 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["FileVersion"];
+                };
+            };
+            /** @description `conflict`, `version_conflict` or `idempotency_request_in_progress` */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description `validation_failed`, or `idempotency_key_reused` */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
                 };
             };
             /** @description `staging_capacity_exceeded` (retryable) */
@@ -3151,6 +3220,7 @@ export interface operations {
         parameters: {
             query?: never;
             header?: {
+                /** @description Retry safety (AR-11.4): see the conventions in `info.description`. One key per logical request; reuse it only to retry that request. */
                 "Idempotency-Key"?: components["parameters"]["IdempotencyKey"];
             };
             path: {
@@ -3171,6 +3241,16 @@ export interface operations {
                 };
             };
             403: components["responses"]["Error"];
+            409: components["responses"]["IdempotencyInProgress"];
+            /** @description `idempotency_key_reused` */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
             /** @description `staging_capacity_exceeded` (retryable) */
             503: {
                 headers: {
@@ -3306,7 +3386,10 @@ export interface operations {
     createSession: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Retry safety (AR-11.4): see the conventions in `info.description`. One key per logical request; reuse it only to retry that request. */
+                "Idempotency-Key"?: components["parameters"]["IdempotencyKey"];
+            };
             path?: never;
             cookie?: never;
         };
@@ -3329,6 +3412,16 @@ export interface operations {
                 };
             };
             403: components["responses"]["Error"];
+            409: components["responses"]["IdempotencyInProgress"];
+            /** @description `validation_failed`, or `idempotency_key_reused` */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
         };
     };
     getSession: {
@@ -3443,6 +3536,7 @@ export interface operations {
         parameters: {
             query?: never;
             header?: {
+                /** @description Retry safety (AR-11.4): see the conventions in `info.description`. One key per logical request; reuse it only to retry that request. */
                 "Idempotency-Key"?: components["parameters"]["IdempotencyKey"];
             };
             path: {
@@ -3471,7 +3565,7 @@ export interface operations {
                 };
             };
             403: components["responses"]["Error"];
-            /** @description `run_active` or `context_exceeded` */
+            /** @description `run_active`, `context_exceeded` or `idempotency_request_in_progress` */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -3480,7 +3574,7 @@ export interface operations {
                     "application/json": components["schemas"]["Error"];
                 };
             };
-            /** @description `config_invalid`, or `validation_failed` for an invalid `file_refs` entry */
+            /** @description `config_invalid`, `validation_failed` for an invalid `file_refs` entry, or `idempotency_key_reused` */
             422: {
                 headers: {
                     [name: string]: unknown;
@@ -3651,6 +3745,7 @@ export interface operations {
         parameters: {
             query?: never;
             header?: {
+                /** @description Retry safety (AR-11.4): see the conventions in `info.description`. One key per logical request; reuse it only to retry that request. */
                 "Idempotency-Key"?: components["parameters"]["IdempotencyKey"];
             };
             path?: never;
@@ -3679,6 +3774,16 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["Simulation"];
+                };
+            };
+            409: components["responses"]["IdempotencyInProgress"];
+            /** @description `validation_failed`, or `idempotency_key_reused` */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
                 };
             };
         };

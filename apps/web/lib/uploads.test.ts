@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { ApiRequestError } from "./api";
 import { formatBytes } from "./format";
-import { tooLarge, uploadFailure, uploadItemText, uploadStatusText, uploadSummaryText, type UploadItem } from "./uploads";
+import { attemptKey, failedError, newIdempotencyKey, retryNeedsWarning, REPLAY_WINDOW_MS, replayable, tooLarge, uploadFailure, uploadItemText, uploadStatusText, uploadSummaryText, type UploadItem } from "./uploads";
 
 const apiError = (status: number, code: ApiRequestError["error"]["code"], message = "") => new ApiRequestError(status, { code, message, request_id: "r" });
 const item = (key: number, name: string, change: Partial<UploadItem> = {}): UploadItem => ({ key, name, file: new Blob(["x"]), status: "waiting", ...change });
@@ -32,17 +32,70 @@ describe("uploadFailure", () => {
   it("treats staging capacity, other 5xx and lost connections as retryable", () => {
     expect(fail(apiError(503, "staging_capacity_exceeded", "Staging is full"))).toEqual({ message: "Storage is busy with other uploads. Wait a moment, then retry.", retryable: true });
     expect(fail(apiError(503, "internal", "HTTP 503")).retryable).toBe(true);
-    // 500/502/504 may come after the commit: they carry the same "may already have been saved" warning.
+    // 500/502/504 may come after the commit: the retry reuses the upload's Idempotency-Key (ticket 38), so it's exact.
     for (const code of [500, 502, 504]) {
       expect(fail(apiError(code, "internal", "x"))).toEqual({
-        message: `The server failed while answering (HTTP ${code}). The file may already have been saved: retrying can add another version, so check its version history first.`,
+        message: `The server failed while answering (HTTP ${code}). Retry: if the file was already saved, the server returns that version instead of adding another.`,
         retryable: true,
+        stale: `The server failed while answering (HTTP ${code}). The file may already have been saved: retrying can add another version, so check its version history first.`,
       });
     }
     const lost = fail(new TypeError("Failed to fetch"));
     expect(lost.retryable).toBe(true);
-    // No Idempotency-Key yet (ticket 38): the message warns that a retry can add a version.
-    expect(lost.message).toBe("The connection was lost before the server answered. The file may already have been saved: retrying can add another version, so check its version history first.");
+    expect(lost.message).toBe("The connection was lost before the server answered. Retry: if the file was already saved, the server returns that version instead of adding another.");
+  });
+
+  it("explains the Idempotency-Key answers: still running (retry later) and reused for another place (look there)", () => {
+    expect(fail(apiError(409, "idempotency_request_in_progress", "The first request with this Idempotency-Key is still running."))).toEqual({
+      message: "The server is still saving an earlier attempt of this upload. Wait a moment, then retry to get its result.",
+      retryable: true,
+    });
+    expect(fail(apiError(422, "idempotency_key_reused", "… (path differs) …"))).toEqual({
+      message: "An earlier attempt of this upload went to another place, and may have saved the file there. Check /data and its files' history, then upload the file again if it's missing.",
+      retryable: false,
+    });
+  });
+
+  it("reuses a key within the replay window; past 23 hours it sends a fresh key and stops promising an exact retry", () => {
+    expect(REPLAY_WINDOW_MS).toBe(23 * 3600 * 1000);
+    const t0 = 1_000_000;
+    const first = attemptKey(undefined, t0);
+    expect(first).toEqual({ key: expect.stringMatching(/^[0-9a-f]{32}$/), keyAt: t0, firstAt: t0 });
+    expect(attemptKey(first, t0 + REPLAY_WINDOW_MS - 1)).toBe(first);
+    expect(replayable(first, t0 + REPLAY_WINDOW_MS - 1)).toBe(true);
+    const late = attemptKey(first, t0 + REPLAY_WINDOW_MS);
+    expect(late.key).not.toBe(first.key);
+    expect(late).toMatchObject({ keyAt: t0 + REPLAY_WINDOW_MS, firstAt: t0 });
+    // The first attempt may have been saved and won't be recognised any more: never exact again for this file.
+    expect(replayable(late, t0 + REPLAY_WINDOW_MS + 1)).toBe(false);
+    expect(replayable(undefined)).toBe(false);
+    expect(uploadFailure(new TypeError("Failed to fetch"), "a.csv", 10, "/data", false).message).toBe(
+      "The connection was lost before the server answered. The file may already have been saved: retrying can add another version, so check its version history first.",
+    );
+    expect(uploadFailure(apiError(502, "internal", "x"), "a.csv", 10, "/data", false).message).toMatch(/HTTP 502\). The file may already have been saved/);
+  });
+
+  it("decides at render and at Retry: past the window the promise turns into the warning, shown before anything is sent", () => {
+    const t0 = 5_000_000;
+    const k = attemptKey(undefined, t0);
+    const f = uploadFailure(new TypeError("Failed to fetch"), "a.csv", 10, "/data");
+    expect(f.stale).toMatch(/may already have been saved/);
+    const failed = { error: f.message, staleError: f.stale, attemptKey: k, warned: false };
+    expect(failedError(failed, t0 + 1000)).toBe(f.message);
+    expect(retryNeedsWarning(failed, t0 + 1000)).toBe(false);
+    const late = t0 + REPLAY_WINDOW_MS + 1;
+    expect(failedError(failed, late)).toBe(f.stale);
+    expect(retryNeedsWarning(failed, late)).toBe(true);
+    expect(retryNeedsWarning({ ...failed, warned: true }, late)).toBe(false);
+    // Failures with a known outcome carry no stale variant.
+    expect(uploadFailure(apiError(403, "forbidden"), "a.csv", 10, "/data").stale).toBeUndefined();
+    expect(uploadFailure(new TypeError("x"), "a.csv", 10, "/data", false).stale).toBeUndefined();
+  });
+
+  it("makes a fresh 32-hex-character Idempotency-Key each time", () => {
+    const a = newIdempotencyKey(), b = newIdempotencyKey();
+    expect(a).toMatch(/^[0-9a-f]{32}$/);
+    expect(a).not.toBe(b);
   });
 
   it("reports permission and missing-destination failures without a retry", () => {

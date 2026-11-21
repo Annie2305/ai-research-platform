@@ -98,6 +98,14 @@ export class Store {
     return this.members.get(workbenchId)?.get(userId);
   }
 
+  /** Access checks of the write routes, for Idempotency-Key replays (ticket 38): NotFound or Forbidden as the route. */
+  assertWorkbenchWrite(userId: string, workbenchId: string): void { this.requireRole(userId, workbenchId, ["owner", "editor"]); }
+  assertFileWrite(userId: string, fileId: string): void { this.requireFileWrite(userId, this.liveFile(fileId)); }
+  assertCopy(userId: string, fileId: string, destinationWorkbenchId: string): void {
+    this.fileReadAccess(userId, this.liveFile(fileId));
+    this.requireRole(userId, destinationWorkbenchId, ["owner", "editor"]);
+  }
+
   private requireRole(userId: string, workbenchId: string, allowed: readonly Role[]): Role {
     const role = this.roleOf(userId, workbenchId);
     if (!role) throw new NotFound(); // non-members never learn the workbench exists

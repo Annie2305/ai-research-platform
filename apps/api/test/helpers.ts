@@ -61,7 +61,7 @@ export interface TestServer {
 }
 
 /** The real app on a real port against the run's PostgreSQL database and Redis. No default dev user. */
-export async function startServer(options: Pick<AppDeps, "libraryCaps" | "storage" | "logger"> = {}): Promise<TestServer> {
+export async function startServer(options: Pick<AppDeps, "libraryCaps" | "storage" | "logger" | "idempotency"> = {}): Promise<TestServer> {
   const pool = createPool(inject("databaseUrl"));
   const redis = createRedis(inject("redisUrl"), "test-api");
   const queueConnection = createRedis(inject("redisUrl"), "test-api-queue");

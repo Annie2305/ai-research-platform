@@ -487,10 +487,10 @@ describe("File Explorer: rename, copy, delete, history, restore, shared (ticket 
 
   it("saves content with If-Match; a stale base version is a version_conflict", async () => {
     const v1 = await put("/save/doc.txt", "one");
-    const ok = await fetch(apiBase + `/api/v1/files/${v1.file_id}/content`, { method: "PUT", body: "two", headers: { "if-match": "1" } });
+    const ok = await fetch(apiBase + `/api/v1/files/${v1.file_id}/content`, { method: "PUT", body: "two", headers: { "if-match": "1", "content-type": "application/octet-stream" } });
     expect(ok.status).toBe(201);
     expect(((await ok.json()) as FileVersion).version).toBe(2);
-    const stale = await fetch(apiBase + `/api/v1/files/${v1.file_id}/content`, { method: "PUT", body: "three", headers: { "if-match": "1" } });
+    const stale = await fetch(apiBase + `/api/v1/files/${v1.file_id}/content`, { method: "PUT", body: "three", headers: { "if-match": "1", "content-type": "application/octet-stream" } });
     expect(stale.status).toBe(409);
     expect(((await stale.json()) as ApiError).code).toBe("version_conflict");
     const missing = await fetch(apiBase + `/api/v1/files/${v1.file_id}/content`, { method: "PUT", body: "x" });
@@ -512,7 +512,7 @@ describe("File Explorer: rename, copy, delete, history, restore, shared (ticket 
     for (const res of [
       await send("PATCH", `/api/v1/files/${file.id}`, { name: "mine.csv" }),
       await send("DELETE", `/api/v1/files/${file.id}`),
-      await fetch(apiBase + `/api/v1/files/${file.id}/content`, { method: "PUT", body: "x", headers: { "if-match": "1" } }),
+      await fetch(apiBase + `/api/v1/files/${file.id}/content`, { method: "PUT", body: "x", headers: { "if-match": "1", "content-type": "application/octet-stream" } }),
     ]) {
       expect(res.status).toBe(403);
     }
@@ -877,5 +877,153 @@ describe("scripted run with an attachment that can't be read (ticket 43)", () =>
     const items = chat.transcript("u", s.id!).items;
     expect(items.find((e) => e.entry_kind === "tool_result")!.message).toMatchObject({ toolName: "read_file", isError: true });
     expect(JSON.stringify(items.at(-1)!.message)).toContain("I couldn't read /uploads/a.txt (version 2)");
+  });
+});
+
+describe("Idempotency-Key, like the real API (ticket 38)", () => {
+  const send = async (method: string, path: string, key: string, body: RequestInit["body"] | object, extra: Record<string, string> = {}, user?: string) => {
+    const json = typeof body === "object" && !(body instanceof FormData) && !(body instanceof ReadableStream);
+    const res = await fetch(apiBase + path, {
+      method,
+      headers: { "idempotency-key": key, ...(json ? { "content-type": "application/json" } : {}), ...(user ? { "x-mock-user": user } : {}), ...extra },
+      body: json ? JSON.stringify(body) : (body as RequestInit["body"]),
+      duplex: "half",
+    } as RequestInit);
+    return { status: res.status, text: await res.text() };
+  };
+  const key = () => `mock-${Math.random().toString(36).slice(2)}-${Date.now()}`;
+  const form = (path: string, bytes: string) => {
+    const f = new FormData();
+    f.set("path", path);
+    f.set("file", new Blob([bytes]), "x.txt");
+    return f;
+  };
+
+  it("replays a created workbench; another name is 422 naming it; keys are per user", async () => {
+    const k = key();
+    const first = await send("POST", "/api/v1/workbenches", k, { name: "Idempotent study" });
+    expect(first.status).toBe(201);
+    expect(await send("POST", "/api/v1/workbenches", k, { name: "Idempotent study" })).toEqual(first);
+    expect(store.listWorkbenches(ids.researcher).filter((w) => w.name === "Idempotent study")).toHaveLength(1);
+    const reused = await send("POST", "/api/v1/workbenches", k, { name: "Another study" });
+    expect(reused.status).toBe(422);
+    expect(JSON.parse(reused.text)).toMatchObject({
+      code: "idempotency_key_reused",
+      message: "This Idempotency-Key was already used for a different createWorkbench request (name differs). Use a new key for a new request.",
+      details: { fields: ["name"] },
+    });
+    const other = await send("POST", "/api/v1/workbenches", k, { name: "Idempotent study" }, {}, ids.outsider);
+    expect(other.status).toBe(201);
+    expect(JSON.parse(other.text).id).not.toBe(JSON.parse(first.text).id);
+    expect((await send("POST", "/api/v1/workbenches", "short", { name: "x" })).status).toBe(422);
+  });
+
+  it("replays an upload's version instead of adding one; other bytes are 422 (file differs)", async () => {
+    const k = key(), path = `/idem/${Date.now()}.txt`;
+    const first = await send("POST", `/api/v1/workbenches/${ids.ap6}/files`, k, form(path, "one"));
+    expect(first.status).toBe(201);
+    expect(await send("POST", `/api/v1/workbenches/${ids.ap6}/files`, k, form(path, "one"))).toEqual(first);
+    const versions = (await (await get(`/api/v1/files/${JSON.parse(first.text).file_id}/versions`)).json()) as unknown[];
+    expect(versions).toHaveLength(1);
+    const reused = await send("POST", `/api/v1/workbenches/${ids.ap6}/files`, k, form(path, "two"));
+    expect(JSON.parse(reused.text)).toMatchObject({ code: "idempotency_key_reused", details: { fields: ["file"] } });
+  });
+
+  it("answers 409 idempotency_request_in_progress while the first request with the key runs; a failure keeps nothing", async () => {
+    const path = `/idem/slow-${Date.now()}.txt`;
+    const v1 = JSON.parse((await send("POST", `/api/v1/workbenches/${ids.ap6}/files`, key(), form(path, "v1"))).text) as FileVersion;
+    const k = key();
+    let finish!: () => void;
+    const held = new Promise<void>((resolve) => (finish = resolve));
+    const slow = new ReadableStream<Uint8Array>({ async start(c) { c.enqueue(new TextEncoder().encode("v2 ")); await held; c.enqueue(new TextEncoder().encode("bytes")); c.close(); } });
+    const headers = { "content-type": "application/octet-stream", "if-match": "1" };
+    const first = send("PUT", `/api/v1/files/${v1.file_id}/content`, k, slow, headers);
+    await new Promise((ok) => setTimeout(ok, 50));
+    const during = await send("PUT", `/api/v1/files/${v1.file_id}/content`, k, "v2 bytes", headers);
+    expect(during.status).toBe(409);
+    expect(JSON.parse(during.text)).toMatchObject({ code: "idempotency_request_in_progress", retryable: true, message: "The first request with this Idempotency-Key is still running. Retry later to get its result." });
+    finish();
+    const saved = await first;
+    expect(saved.status).toBe(201);
+    expect(await send("PUT", `/api/v1/files/${v1.file_id}/content`, k, "v2 bytes", headers)).toEqual(saved);
+
+    // A stale If-Match fails, so the key stays free and the corrected request runs.
+    const k2 = key();
+    expect((await send("PUT", `/api/v1/files/${v1.file_id}/content`, k2, "v3", headers)).status).toBe(409);
+    expect((await send("PUT", `/api/v1/files/${v1.file_id}/content`, k2, "v3", { ...headers, "if-match": "2" })).status).toBe(201);
+  });
+
+  it("a replay re-checks access: after losing membership the session replay is 404, after demotion an upload replay is 403", async () => {
+    const wb = store.createWorkbench(ids.researcher, `Replay access ${Date.now()}`);
+    store.addMember(wb.id!, ids.outsider, "editor");
+    const sk = key(), uk = key();
+    expect((await send("POST", "/api/v1/sessions", sk, { workbench_id: wb.id }, {}, ids.outsider)).status).toBe(201);
+    expect((await send("POST", `/api/v1/workbenches/${wb.id}/files`, uk, form("/r.txt", "r"), {}, ids.outsider)).status).toBe(201);
+    store.addMember(wb.id!, ids.outsider, "viewer");
+    expect(JSON.parse((await send("POST", `/api/v1/workbenches/${wb.id}/files`, uk, form("/r.txt", "r"), {}, ids.outsider)).text).code).toBe("forbidden");
+    store.deleteWorkbench(ids.researcher, wb.id!);
+    const gone = await send("POST", "/api/v1/sessions", sk, { workbench_id: wb.id }, {}, ids.outsider);
+    expect([gone.status, JSON.parse(gone.text).code]).toEqual([404, "not_found"]);
+  });
+
+  it("refuses unknown or repeated upload parts, like the real API", async () => {
+    const f = form(`/idem/parts-${Date.now()}.txt`, "p");
+    f.append("path", "/elsewhere.txt");
+    expect(JSON.parse((await send("POST", `/api/v1/workbenches/${ids.ap6}/files`, key(), f)).text)).toMatchObject({ code: "validation_failed", message: "Invalid upload fields" });
+    const g = form(`/idem/parts-${Date.now()}.txt`, "p");
+    g.set("extra", "x");
+    expect((await send("POST", `/api/v1/workbenches/${ids.ap6}/files`, key(), g)).status).toBe(422);
+  });
+
+  it("after losing access to the stored target, a repeat naming another workbench is 404 before any comparison", async () => {
+    const a = store.createWorkbench(ids.researcher, `Target A ${Date.now()}`);
+    const b = store.createWorkbench(ids.outsider, `Target B ${Date.now()}`);
+    store.addMember(a.id!, ids.outsider, "editor");
+    const sk = key(), uk = key();
+    expect((await send("POST", "/api/v1/sessions", sk, { workbench_id: a.id }, {}, ids.outsider)).status).toBe(201);
+    expect((await send("POST", `/api/v1/workbenches/${a.id}/files`, uk, form("/t.txt", "t"), {}, ids.outsider)).status).toBe(201);
+    store.deleteWorkbench(ids.researcher, a.id!);
+    const session = await send("POST", "/api/v1/sessions", sk, { workbench_id: b.id }, {}, ids.outsider);
+    expect([session.status, JSON.parse(session.text).code, JSON.parse(session.text).details]).toEqual([404, "not_found", undefined]);
+    const upload = await send("POST", `/api/v1/workbenches/${b.id}/files`, uk, form("/other.txt", "x"), {}, ids.outsider);
+    expect([upload.status, JSON.parse(upload.text).code, JSON.parse(upload.text).details]).toEqual([404, "not_found", undefined]);
+  });
+
+  it("saveContent takes only application/octet-stream and If-Match n or \"n\", like the real route", async () => {
+    const v1 = JSON.parse((await send("POST", `/api/v1/workbenches/${ids.ap6}/files`, key(), form(`/idem/save-${Date.now()}.txt`, "1"))).text) as FileVersion;
+    const put = (headers: Record<string, string>) => fetch(apiBase + `/api/v1/files/${v1.file_id}/content`, { method: "PUT", body: "2", headers });
+    expect((await put({ "if-match": "1", "content-type": "text/plain" })).status).toBe(415);
+    for (const bad of ['W/"1"', "0", "01", '"1', "1.0"]) expect((await put({ "if-match": bad, "content-type": "application/octet-stream" })).status).toBe(422);
+    expect((await put({ "if-match": '"1"', "content-type": "application/octet-stream" })).status).toBe(201);
+  });
+
+  it("purges expired results on every idempotent request, not only when a key is reused", async () => {
+    const { MockIdempotency } = await import("../src/idempotency.ts");
+    const idem = new MockIdempotency();
+    const req = (k: string) => ({ headers: { "idempotency-key": k } }) as unknown as import("node:http").IncomingMessage;
+    const op = { operation: "createWorkbench", status: 201, run: async () => ({ body: {}, fields: {}, target: {} }), fields: async () => ({}), authorize: () => {} };
+    await idem.run(req("first-key-1"), "u", op);
+    expect(idem.size).toBe(1);
+    idem.purge(Date.now() + 25 * 3600 * 1000);
+    expect(idem.size).toBe(0);
+    await idem.run(req("first-key-2"), "u", op);
+    const now = Date.now;
+    Date.now = () => now() + 25 * 3600 * 1000;
+    try {
+      await idem.run(req("other-key-3"), "u", op); // a different key: the expired entry still goes
+      expect(idem.size).toBe(1);
+    } finally {
+      Date.now = now;
+    }
+  });
+
+  it("replays a sent message's run, so admission never sees the retry", async () => {
+    const session = (await (await fetch(apiBase + "/api/v1/sessions", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ workbench_id: ids.ap6 }) })).json()) as Session;
+    const k = key();
+    const first = await send("POST", `/api/v1/sessions/${session.id}/messages`, k, { text: "hello" });
+    expect(first.status).toBe(202);
+    expect(await send("POST", `/api/v1/sessions/${session.id}/messages`, k, { text: "hello" })).toEqual(first);
+    expect(JSON.parse((await send("POST", `/api/v1/sessions/${session.id}/messages`, k, { text: "bye" })).text).details.fields).toEqual(["text"]);
+    for (let i = 0; i < 400 && store.chat.getRun(ids.researcher, JSON.parse(first.text).id).status === "running"; i++) await new Promise((ok) => setTimeout(ok, 5));
   });
 });

@@ -126,6 +126,19 @@ export class ChatService {
     return { items: [...this.transcripts.get(sessionId)!], next_cursor: null };
   }
 
+  /** createSession's access check (Idempotency-Key replays). */
+  assertCanCreate(userId: string, workbenchId: string): void {
+    const role = this.deps.roleOf(userId, workbenchId);
+    if (!role) throw new NotFound();
+    if (role === "viewer") throw new Forbidden();
+  }
+
+  /** sendMessage's access checks (Idempotency-Key replays). */
+  assertCanSend(userId: string, sessionId: string): void {
+    const s = this.ownSession(userId, sessionId);
+    if (this.deps.roleOf(userId, s.workbench_id) === "viewer") throw new Forbidden();
+  }
+
   /** Sessions are private: anyone but the creator (still a member) gets not_found. */
   private ownSession(userId: string, sessionId: string): StoredSession {
     const s = this.sessions.get(sessionId);

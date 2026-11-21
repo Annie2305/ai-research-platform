@@ -1,9 +1,11 @@
+import { createHash } from "node:crypto";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { attachmentHeaders, parseByteRange, sendFileBytesAsAttachment } from "@arp/shared-types/file-serving";
 import { ApiProblem, envelope, validationFailed } from "../errors.ts";
-import { Files, MAX_FILE_BYTES, pathSegments, type Upload } from "./files.ts";
+import { Files, MAX_FILE_BYTES, pathSegments, type Guard, type Upload } from "./files.ts";
 import type { ContentTokens } from "./content.ts";
 import { MAX_NON_FILE_BYTES, multipartBoundary, multipartParts } from "./multipart.ts";
+import { idempotencyHeaders, idempotencyKeyHeader, jsonOperation, runIdempotent, sendIdempotent, sendResult, type Idempotency } from "../idempotency/idempotency.ts";
 
 const name = { type: "string", minLength: 1, maxLength: 255 };
 const id = { type: "string" };
@@ -47,7 +49,14 @@ async function streamedBody<T>(req: FastifyRequest, reply: FastifyReply, fn: () 
  * storage (audit #2), so the request is never buffered whole. `path` may come before or after the file; the placed
  * bytes are discarded if the fields turn out invalid.
  */
-async function writeMultipart(files: Files, user: string, wb: string, contentType: string | undefined, body: AsyncIterable<Uint8Array>) {
+async function writeMultipart(files: Files, user: string, wb: string, contentType: string | undefined, body: AsyncIterable<Uint8Array>, guard?: Guard) {
+  const { path, expected, upload } = await readMultipart(files, user, wb, contentType, body);
+  const version = await files.writeUpload(user, upload, path, expected, undefined, guard);
+  return { version, path, expected };
+}
+
+/** The upload's fields with the file placed in storage (not yet a version); the placed bytes are discarded on any failure. */
+async function readMultipart(files: Files, user: string, wb: string, contentType: string | undefined, body: AsyncIterable<Uint8Array>) {
   const fields = new Map<string, string>();
   let upload: Upload | undefined;
   try {
@@ -56,24 +65,63 @@ async function writeMultipart(files: Files, user: string, wb: string, contentTyp
       if ((part.kind === "file") !== (part.name === "file")) throw validationFailed("Provide a path and file");
       if (part.kind === "file") { upload = await files.upload(user, wb, part.content); continue; }
       if (part.name === "path") pathSegments(part.value); // fail before the file is stored when path comes first
-      if (part.name === "expected_version" && !/^\d+$/.test(part.value)) throw validationFailed("expected_version must be an integer >= 0");
+      if (part.name === "expected_version") expectedVersion(part.value);
       fields.set(part.name, part.value);
     }
     const path = fields.get("path"), rawExpected = fields.get("expected_version");
     if (path === undefined || !upload) throw validationFailed("Provide a path and file");
-    const expected = rawExpected === undefined ? undefined : Number(rawExpected);
     // 0 is create-only: Files.writeAt refuses an existing file with version_conflict under the workbench lock.
-    if (expected !== undefined && (!Number.isSafeInteger(expected) || expected < 0)) throw validationFailed("expected_version must be an integer >= 0");
+    const expected = rawExpected === undefined ? undefined : expectedVersion(rawExpected);
     const placed = upload;
     upload = undefined; // writeUpload abandons it on failure
-    return await files.writeUpload(user, placed, path, expected);
+    return { path, expected, upload: placed };
   } catch (e) {
     if (upload) await files.discard(upload);
     throw e;
   }
 }
 
-export function registerFileRoutes(v1: FastifyInstance, files: Files, tokens: ContentTokens) {
+/** A multipart `expected_version`: a safe integer ≥ 0, or 422. Shared by the first request and its repeats. */
+function expectedVersion(raw: string): number {
+  const n = Number(raw);
+  if (!/^\d+$/.test(raw) || !Number.isSafeInteger(n)) throw validationFailed("expected_version must be an integer >= 0");
+  return n;
+}
+
+/** SHA-256 of a streamed body, failing with 413 past MAX_FILE_BYTES, like a stored file. Nothing is kept. */
+async function bodyDigest(body: AsyncIterable<Uint8Array>): Promise<string> {
+  const hash = createHash("sha256");
+  let size = 0;
+  for await (const chunk of body) {
+    size += chunk.length;
+    if (size > MAX_FILE_BYTES) throw new ApiProblem(413, "payload_too_large", "File is too large");
+    hash.update(chunk);
+  }
+  return hash.digest("hex");
+}
+
+/**
+ * The fields of a repeated upload, for comparison with the first request (`Idempotency-Key`): the file part is hashed
+ * as it streams and stored nowhere. The first request's `file` digest is its committed version's SHA-256, the same hash.
+ */
+async function multipartFields(contentType: string | undefined, body: AsyncIterable<Uint8Array>) {
+  const fields = new Map<string, string>();
+  let file: string | undefined;
+  for await (const part of multipartParts(body, multipartBoundary(contentType))) {
+    if (!UPLOAD_FIELDS.includes(part.name) || fields.has(part.name) || (part.name === "file" && file !== undefined)) throw validationFailed("Invalid upload fields");
+    if ((part.kind === "file") !== (part.name === "file")) throw validationFailed("Provide a path and file");
+    if (part.kind === "file") { file = await bodyDigest(part.content); continue; }
+    // Validated exactly as the first request validates them, so an invalid repeat is 422, never a match.
+    if (part.name === "path") pathSegments(part.value);
+    if (part.name === "expected_version") expectedVersion(part.value);
+    fields.set(part.name, part.value);
+  }
+  const path = fields.get("path"), expected = fields.get("expected_version");
+  if (path === undefined || file === undefined) throw validationFailed("Provide a path and file");
+  return { path, expected_version: expected === undefined ? undefined : expectedVersion(expected), file };
+}
+
+export function registerFileRoutes(v1: FastifyInstance, files: Files, tokens: ContentTokens, idempotency: Idempotency) {
   v1.register(async scope => {
     // File bodies stay streams: Files caps them at MAX_FILE_BYTES (413) while they stream into storage (audit #2).
     scope.addContentTypeParser("multipart/form-data", (_req, payload, done) => done(null, payload));
@@ -85,11 +133,23 @@ export function registerFileRoutes(v1: FastifyInstance, files: Files, tokens: Co
     scope.get<W & { Querystring: { folder_id?: string } }>("/workbenches/:workbenchId/files", async req => files.list(req.principal!.id, req.params.workbenchId, req.query.folder_id));
     scope.get<W>("/workbenches/:workbenchId/shared", async req => files.shared(req.principal!.id, req.params.workbenchId));
     scope.get<W & { Querystring: { q: string; include_shared?: string } }>("/workbenches/:workbenchId/search", { schema: { querystring: object({ q: { type: "string", minLength: 1, maxLength: 200 }, include_shared: { type: "string", enum: ["true", "false"] } }, ["q"]) } }, async req => files.search(req.principal!.id, req.params.workbenchId, req.query.q));
-    scope.post<W>("/workbenches/:workbenchId/files", async (req, reply) => {
+    scope.post<W>("/workbenches/:workbenchId/files", { schema: { headers: idempotencyHeaders } }, async (req, reply) => {
       if (!isStream(req.body) || !/^multipart\/form-data\b/i.test(req.headers["content-type"] ?? "")) throw validationFailed("Send multipart/form-data with path and file");
       refuseOversized(req, reply, MAX_FILE_BYTES + MAX_NON_FILE_BYTES);
-      const body = requestBody(req.body);
-      return reply.code(201).send(await streamedBody(req, reply, () => writeMultipart(files, req.principal!.id, req.params.workbenchId, req.headers["content-type"], body)));
+      const body = requestBody(req.body), { workbenchId } = req.params, contentType = req.headers["content-type"];
+      // Idempotency-Key compares workbenchId, path, expected_version and the file's SHA-256 (ticket 38).
+      return sendResult(reply, await streamedBody(req, reply, () => runIdempotent(idempotency, req, {
+        operation: "uploadFile",
+        status: 201,
+        run: async ({ guard }) => {
+          const { version, path, expected } = await writeMultipart(files, req.principal!.id, workbenchId, contentType, body, guard);
+          return { body: version, fields: { workbenchId, path, expected_version: expected, file: version.sha256 } };
+        },
+        fields: async () => ({ workbenchId, ...(await multipartFields(contentType, body)) }),
+        target: { workbenchId },
+        streamed: true,
+        authorize: (target) => files.authorizeWrite(req.principal!.id, String(target.workbenchId)),
+      })));
     });
     scope.post<{ Body: { workbench_id: string; parent_id?: string; name: string } }>("/folders", { schema: { body: object({ workbench_id: id, parent_id: id, name }, ["workbench_id", "name"]) } }, async (req, reply) => reply.code(201).send(await files.createFolder(req.principal!.id, req.body.workbench_id, req.body.parent_id, req.body.name)));
     scope.patch<D & { Body: { name?: string; parent_id?: string } }>("/folders/:folderId", { schema: { body: object({ name, parent_id: id }) } }, async req => files.updateFolder(req.principal!.id, req.params.folderId, req.body));
@@ -98,17 +158,40 @@ export function registerFileRoutes(v1: FastifyInstance, files: Files, tokens: Co
     scope.patch<F & { Body: { name?: string; folder_id?: string } }>("/files/:fileId", { schema: { body: object({ name, folder_id: id }) } }, async req => files.updateFile(req.principal!.id, req.params.fileId, req.body));
     scope.delete<F>("/files/:fileId", async (req, reply) => { await files.deleteFile(req.principal!.id, req.params.fileId); return reply.code(204).send(); });
     scope.get<F>("/files/:fileId/versions", async req => files.versions(req.principal!.id, req.params.fileId));
-    scope.put<F & { Body: unknown; Headers: { "if-match": string } }>("/files/:fileId/content", { schema: { headers: { type: "object", required: ["if-match"], properties: { "if-match": { type: "string", pattern: '^(?:[1-9][0-9]*|"[1-9][0-9]*")$' } } } } }, async (req, reply) => {
+    scope.put<F & { Body: unknown; Headers: { "if-match": string } }>("/files/:fileId/content", { schema: { headers: { type: "object", required: ["if-match"], properties: { ...idempotencyKeyHeader, "if-match": { type: "string", pattern: '^(?:[1-9][0-9]*|"[1-9][0-9]*")$' } } } } }, async (req, reply) => {
       // Only raw bytes: a multipart body here would be stored as a MIME envelope.
       if (!isStream(req.body) || !/^application\/octet-stream\s*(;|$)/i.test(req.headers["content-type"] ?? "")) throw new ApiProblem(415, "unsupported_media_type", "Send application/octet-stream");
       const expected = Number(req.headers["if-match"].replaceAll('"', ''));
       if (!Number.isSafeInteger(expected)) throw validationFailed("Invalid If-Match");
       refuseOversized(req, reply, MAX_FILE_BYTES);
       const body = requestBody(req.body);
-      return reply.code(201).send(await streamedBody(req, reply, () => files.save(req.principal!.id, req.params.fileId, expected, body)));
+      const { fileId } = req.params;
+      // Idempotency-Key compares fileId, If-Match and the body's SHA-256 (ticket 38).
+      return sendResult(reply, await streamedBody(req, reply, () => runIdempotent(idempotency, req, {
+        operation: "saveContent",
+        status: 201,
+        run: async ({ guard }) => {
+          const version = await files.save(req.principal!.id, fileId, expected, body, guard);
+          return { body: version, fields: { fileId, "If-Match": expected, body: version.sha256 } };
+        },
+        fields: async () => ({ fileId, "If-Match": expected, body: await bodyDigest(body) }),
+        target: { fileId },
+        streamed: true,
+        authorize: (target) => files.authorizeFileWrite(req.principal!.id, String(target.fileId)),
+      })));
     });
-    scope.post<F & { Body: { destination_workbench_id: string; path: string; version?: number } }>("/files/:fileId/copy", { schema: { body: object({ destination_workbench_id: id, path: { type: "string", maxLength: 4096 }, version: integer(1) }, ["destination_workbench_id", "path"]) } }, async (req, reply) => reply.code(201).send(await files.copy(req.principal!.id, req.params.fileId, req.body.destination_workbench_id, req.body.path, req.body.version)));
-    scope.post<V>("/files/:fileId/versions/:versionId/restore", async (req, reply) => reply.code(201).send(await files.restore(req.principal!.id, req.params.fileId, req.params.versionId)));
+    scope.post<F & { Body: { destination_workbench_id: string; path: string; version?: number } }>("/files/:fileId/copy", { schema: { headers: idempotencyHeaders, body: object({ destination_workbench_id: id, path: { type: "string", maxLength: 4096 }, version: integer(1) }, ["destination_workbench_id", "path"]) } }, async (req, reply) => {
+      const { fileId } = req.params, { destination_workbench_id, path, version } = req.body;
+      return sendIdempotent(idempotency, req, reply, jsonOperation("copyFile", 201, { fileId, destination_workbench_id, path, version }, { fileId, destination_workbench_id },
+        (target) => files.authorizeCopy(req.principal!.id, String(target.fileId), String(target.destination_workbench_id)),
+        ({ guard }) => files.copy(req.principal!.id, fileId, destination_workbench_id, path, version, guard)));
+    });
+    scope.post<V>("/files/:fileId/versions/:versionId/restore", { schema: { headers: idempotencyHeaders } }, async (req, reply) => {
+      const { fileId, versionId } = req.params;
+      return sendIdempotent(idempotency, req, reply, jsonOperation("restoreVersion", 201, { fileId, versionId }, { fileId },
+        (target) => files.authorizeFileWrite(req.principal!.id, String(target.fileId)),
+        ({ guard }) => files.restore(req.principal!.id, fileId, versionId, guard)));
+    });
     scope.post<V>("/files/:fileId/versions/:versionId/preview-token", async (req, reply) => reply.code(201).send(await tokens.preview(req.principal!.id, req.params.fileId, req.params.versionId)));
     scope.post<V>("/files/:fileId/versions/:versionId/download-link", async (req, reply) => reply.code(201).send(await tokens.downloadLink(req.principal!.id, req.params.fileId, req.params.versionId)));
     for (const path of ["/files/:fileId/content", "/files/:fileId/versions/:versionId/content"]) {

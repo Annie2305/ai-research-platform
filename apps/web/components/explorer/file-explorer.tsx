@@ -39,7 +39,7 @@ import { ApiRequestError, api } from "@/lib/api";
 import { safeStorage } from "@/lib/browser-storage";
 import { openContextMenuFromKeyboard } from "@/lib/context-menu-key";
 import { copyName, fileErrorText as errorText } from "@/lib/file-actions";
-import { destinationGone, tooLarge, UPLOAD_LIMIT_BYTES, uploadFailure, uploadItemText, uploadStatusText, type UploadItem } from "@/lib/uploads";
+import { attemptKey, destinationGone, replayable, retryNeedsWarning, tooLarge, UPLOAD_LIMIT_BYTES, uploadFailure, uploadItemText, uploadStatusText, type UploadItem } from "@/lib/uploads";
 import { cn } from "@/lib/utils";
 import { DeleteDialog } from "./delete-dialog";
 import { FileSearchControls, FileSearchResults, useFileSearch } from "./file-search";
@@ -305,14 +305,25 @@ export function FileExplorer({ workbenchId, workbenchName, canWrite, onOpenFile,
   /**
    * Sends the files in `keys` one at a time, continuing past failures; a finished file's folder refreshes at once (not
    * awaited, so the next file starts; `refresh` drops any response older than the newest). A retry re-sends the failed
-   * files to where their folder is now. Until uploads take an Idempotency-Key (ticket 38), a retry after a lost
-   * connection can add a second version, and the failure message says so.
+   * files to where their folder is now, with each file's own Idempotency-Key (ticket 38): a retry after a lost answer
+   * gets the version first committed instead of adding one; after the folder moved, the server refuses the changed
+   * path (422 `idempotency_key_reused`) and the message says where to look.
    */
   async function runUploads(start: UploadBatch, keys: number[], retry: boolean) {
     const { id } = start;
     let batch = start;
     const live = () => uploadBatch.current === id;
-    let items = batch.items.map((i): UploadItem => (keys.includes(i.key) ? { ...i, status: "waiting", error: undefined, retryable: undefined } : i));
+    if (retry) {
+      // A file whose exact-retry promise lapsed (its key is past the replay window) is told so before anything is sent;
+      // the next Retry sends it with a fresh key (ticket 38).
+      const now = Date.now();
+      const warn = keys.filter((k) => retryNeedsWarning(start.items.find((i) => i.key === k)!, now));
+      if (warn.length) {
+        setUploads({ ...start, items: start.items.map((i) => (warn.includes(i.key) ? { ...i, error: i.staleError, warned: true } : i)), running: false });
+        return;
+      }
+    }
+    let items = batch.items.map((i): UploadItem => (keys.includes(i.key) ? { ...i, status: "waiting", error: undefined, retryable: undefined, staleError: undefined } : i));
     const publish = (running: boolean) => live() && setUploads({ ...batch, items, pass: keys, running });
     const update = (key: number, change: Partial<UploadItem>) => {
       items = items.map((i) => (i.key === key ? { ...i, ...change } : i));
@@ -342,15 +353,17 @@ export function FileExplorer({ workbenchId, workbenchName, canWrite, onOpenFile,
         update(key, { status: "failed", error: tooLarge(item.file.size).message, retryable: false });
         continue;
       }
-      update(key, { status: "uploading" });
+      // One Idempotency-Key per file, reused by its retries while the server can still replay it (ticket 38).
+      const sent = attemptKey(item.attemptKey);
+      update(key, { status: "uploading", attemptKey: sent });
       try {
-        const version = await api.uploadFile(workbenchId, joinPath(into.path, item.name), item.file);
+        const version = await api.uploadFile(workbenchId, joinPath(into.path, item.name), item.file, undefined, sent.key);
         update(key, { status: "done", version: version.version });
         filesChanged();
         void refresh(into.key).catch(() => undefined);
       } catch (e) {
-        const failure = uploadFailure(e, item.name, item.file.size, into.path);
-        update(key, { status: "failed", error: failure.message, retryable: failure.retryable });
+        const failure = uploadFailure(e, item.name, item.file.size, into.path, replayable(sent));
+        update(key, { status: "failed", error: failure.message, retryable: failure.retryable, staleError: failure.stale, warned: false });
       }
     }
     if (!live()) return;

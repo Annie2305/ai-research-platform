@@ -19,6 +19,8 @@ export const MAX_FILE_BYTES = 50 * 1024 * 1024;
 export const SEARCH_LIMIT = 200;
 /** Bytes to store: in memory (tool writes, small saves) or streamed (uploads, copies, restores; audit #2). */
 export type FileBody = Buffer | AsyncIterable<Uint8Array>;
+/** Runs inside a write's transaction before it commits (an Idempotency-Key claim check, ticket 38). */
+export type Guard = (tx: pg.PoolClient) => Promise<void>;
 const tooLarge = () => new ApiProblem(413, "payload_too_large", "File is too large");
 /** Passes `source` through, failing with 413 as soon as it exceeds MAX_FILE_BYTES (before the excess is stored). */
 async function* capped(source: AsyncIterable<Uint8Array>): AsyncGenerator<Uint8Array> {
@@ -113,11 +115,12 @@ export class Files {
   }
   /** Serialize namespace changes (including cross-table file/folder name checks) with workbench deletion.
    * Each version is additionally allocated under its file row lock, per R-12. */
-  private async mutation<T>(user: string, wb: string, fn: (tx: pg.PoolClient) => Promise<T>): Promise<T> {
+  private async mutation<T>(user: string, wb: string, fn: (tx: pg.PoolClient) => Promise<T>, guard?: Guard): Promise<T> {
     return inTransaction(this.pool, async tx => {
       await authorize(tx, user, wb, "file.write");
       await tx.query("SELECT id FROM workbenches WHERE id=$1 FOR UPDATE", [wb]);
       await authorize(tx, user, wb, "file.write");
+      await guard?.(tx);
       return fn(tx);
     });
   }
@@ -204,14 +207,21 @@ export class Files {
     await authorize(this.pool, user, wb, "file.write"); // before anything is uploaded
     return this.placed(wb, body, async placement => ({ workbenchId: wb, placement }));
   }
-  async writeUpload(user: string, upload: Upload, path: string, expected?: number, provenance?: Provenance) {
+  async writeUpload(user: string, upload: Upload, path: string, expected?: number, provenance?: Provenance, guard?: Guard) {
     const wb = upload.workbenchId;
-    return this.committing(upload.placement, placement => this.mutation(user, wb, tx => this.writeAt(tx, user, wb, path, placement, expected, provenance)));
+    return this.committing(upload.placement, placement => this.mutation(user, wb, tx => this.writeAt(tx, user, wb, path, placement, expected, provenance), guard));
   }
   async discard(upload: Upload) { await this.storage.abandon(upload.placement); }
-  async save(user: string, id: string, expected: number, body: FileBody) {
+  async save(user: string, id: string, expected: number, body: FileBody, guard?: Guard) {
     const f = await this.file(this.pool, user, id, true);
-    return this.placed(f.workbench_id, body, placement => this.mutation(user, f.workbench_id, tx => this.append(tx, user, id, expected, { kind: "user", ref: null }, placement)));
+    return this.placed(f.workbench_id, body, placement => this.mutation(user, f.workbench_id, tx => this.append(tx, user, id, expected, { kind: "user", ref: null }, placement), guard));
+  }
+  /** Access checks of the write routes, without the effect (an Idempotency-Key replay checks them again; ticket 38). */
+  async authorizeWrite(user: string, wb: string) { await authorize(this.pool, user, wb, "file.write"); }
+  async authorizeFileWrite(user: string, id: string) { await this.file(this.pool, user, id, true); }
+  async authorizeCopy(user: string, id: string, wb: string) {
+    await this.file(this.pool, user, id);
+    await authorize(this.pool, user, wb, "file.write");
   }
   async get(user: string, id: string) { return toFile(await this.file(this.pool, user, id)); }
   async list(user: string, wb: string, folderId?: string): Promise<FolderListing> {
@@ -277,18 +287,18 @@ export class Files {
     if (verify) await this.storage.verify(this.pool, v);
     return { file: toFile(file), version: toVersion(v), bytes: await this.storage.readRange(this.pool, v, offset, length) };
   }
-  async copy(user: string, id: string, wb: string, path: string, version?: number) {
+  async copy(user: string, id: string, wb: string, path: string, version?: number, guard?: Guard) {
     pathSegments(path);
     const { v } = await this.locate(this.pool, user, id, version === undefined ? {} : { number: version }, false);
     await authorize(this.pool, user, wb, "file.write");
     // ADR-004: the destination gets its own copy of the bytes, placed in its own workbench's storage. They stream
     // from the source, which is verified as it is read: a mismatch fails the copy before anything commits.
-    return this.placed(wb, this.storage.stream(this.pool, v), placement => this.mutation(user, wb, tx => this.writeAt(tx, user, wb, path, placement, undefined, { kind: "copy", ref: v.id }, true)));
+    return this.placed(wb, this.storage.stream(this.pool, v), placement => this.mutation(user, wb, tx => this.writeAt(tx, user, wb, path, placement, undefined, { kind: "copy", ref: v.id }, true), guard));
   }
-  async restore(user: string, id: string, versionId: string) {
+  async restore(user: string, id: string, versionId: string, guard?: Guard) {
     const file = await this.file(this.pool, user, id, true);
     const { v } = await this.locate(this.pool, user, id, { id: versionId });
-    return this.placed(file.workbench_id, this.storage.stream(this.pool, v), placement => this.mutation(user, file.workbench_id, tx => this.append(tx, user, id, undefined, { kind: "restore", ref: v.id }, placement)));
+    return this.placed(file.workbench_id, this.storage.stream(this.pool, v), placement => this.mutation(user, file.workbench_id, tx => this.append(tx, user, id, undefined, { kind: "restore", ref: v.id }, placement), guard));
   }
   async createFolder(user: string, wb: string, parent: string | undefined, name: string): Promise<Folder> {
     validateName(name);

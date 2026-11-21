@@ -1,7 +1,7 @@
 import type { File as ApiFile } from "@arp/shared-types";
 import { ApiRequestError, api } from "./api";
 import { chatDraftKey, clearDraft, readDraft, writeDraft } from "./drafts";
-import { tooLarge, UPLOAD_LIMIT_BYTES, uploadFailure, uploadStatusText, type UploadItem } from "./uploads";
+import { attemptKey, failedError, replayable, retryNeedsWarning, tooLarge, UPLOAD_LIMIT_BYTES, uploadFailure, uploadStatusText, type AttemptKey, type UploadItem } from "./uploads";
 
 /**
  * File references for the chat composer (MVP 43): files picked with `@` and files dropped or chosen from the desktop.
@@ -57,6 +57,16 @@ export interface Chip {
   note?: string;
   /** Bumped each time work starts on the chip; a result from an older attempt is dropped. */
   attempt: number;
+  /**
+   * Uploads only: one `Idempotency-Key` per distinct request this file sends (create at a path, a new version of a file
+   * at a base version), reused when that request is retried (ticket 38).
+   */
+  idempotencyKeys?: Readonly<Record<string, AttemptKey>>;
+  /** The key of the request last sent, so a failure (and a later Retry) knows whether its retry is exact. */
+  sentKey?: AttemptKey;
+  /** See `UploadItem.staleError` / `warned` (uploads.ts). */
+  staleError?: string;
+  warned?: boolean;
 }
 
 export interface SessionAttachments {
@@ -237,6 +247,17 @@ async function runUploads(key: string, workbenchId: string) {
   }
 }
 
+/**
+ * The chip's Idempotency-Key for one request (`create:<path>`, `save:<file>:<base>`): made the first time it's sent,
+ * reused by retries while the server can replay it, then replaced (`attemptKey`). Remembered as the chip's last key,
+ * so a failure knows whether its retry is exact.
+ */
+function idempotencyKeyFor(key: string, chipKey: number, request: string): AttemptKey {
+  const k = attemptKey(chipOf(key, chipKey)?.idempotencyKeys?.[request]);
+  patch(key, (a) => ({ ...a, chips: a.chips.map((c) => (c.key === chipKey ? { ...c, sentKey: k, idempotencyKeys: { ...c.idempotencyKeys, [request]: k } } : c)) }));
+  return k;
+}
+
 async function uploadOne(key: string, workbenchId: string, chip: Chip) {
   const { file, mode = { kind: "create" }, attempt } = chip;
   if (!file) return;
@@ -250,15 +271,15 @@ async function uploadOne(key: string, workbenchId: string, chip: Chip) {
     uploadListeners.forEach((l) => l(workbenchId));
   };
   const failed = (e: unknown) => {
-    const f = uploadFailure(e, chip.name, file.size, UPLOADS_FOLDER);
-    patchChip(key, chip.key, { status: "failed", error: f.message, retryable: f.retryable }, attempt);
+    const f = uploadFailure(e, chip.name, file.size, UPLOADS_FOLDER, replayable(chipOf(key, chip.key)?.sentKey));
+    patchChip(key, chip.key, { status: "failed", error: f.message, retryable: f.retryable, staleError: f.stale, warned: false }, attempt);
   };
   const isCode = (e: unknown, ...codes: string[]) => e instanceof ApiRequestError && e.status === 409 && codes.includes(e.error.code);
 
   if (mode.kind === "new-version") {
     // By file ID, conditional on the version the dialog showed: a change since then conflicts instead of being overwritten.
     try {
-      const v = await api.saveContent(mode.fileId, mode.expected, file);
+      const v = await api.saveContent(mode.fileId, mode.expected, file, idempotencyKeyFor(key, chip.key, `save:${mode.fileId}:${mode.expected}`).key);
       const now = await api.getFile(mode.fileId).catch(() => null);
       committed(v, now?.name ?? chip.name, now?.path ?? chip.existing?.path ?? chip.path);
     } catch (e) {
@@ -287,7 +308,7 @@ async function uploadOne(key: string, workbenchId: string, chip: Chip) {
       if (chipOf(key, chip.key)?.attempt !== attempt) return; // removed or restarted meanwhile
       const name = numberedName(chip.name, n);
       try {
-        const v = await api.uploadFile(workbenchId, joinUploads(name), file, 0);
+        const v = await api.uploadFile(workbenchId, joinUploads(name), file, 0, idempotencyKeyFor(key, chip.key, `create:${joinUploads(name)}`).key);
         committed(v, name, joinUploads(name));
         return;
       } catch (e) {
@@ -302,7 +323,7 @@ async function uploadOne(key: string, workbenchId: string, chip: Chip) {
   }
 
   try {
-    const v = await api.uploadFile(workbenchId, chip.path, file, 0);
+    const v = await api.uploadFile(workbenchId, chip.path, file, 0, idempotencyKeyFor(key, chip.key, `create:${chip.path}`).key);
     committed(v, chip.name, chip.path);
   } catch (e) {
     if (!isCode(e, "version_conflict")) return failed(e);
@@ -345,6 +366,11 @@ export function retryChip(workbenchId: string, sessionId: string, chipKey: numbe
   const key = attachmentsKey(workbenchId, sessionId);
   const chip = chipOf(key, chipKey);
   if (!chip || chip.status !== "failed" || !chip.retryable) return;
+  // Past the replay window the exact-retry promise lapsed: say so first; the next Retry sends with a fresh key (ticket 38).
+  if (chip.source === "upload" && retryNeedsWarning({ staleError: chip.staleError, attemptKey: chip.sentKey, warned: chip.warned })) {
+    patchChip(key, chipKey, { error: chip.staleError, warned: true });
+    return;
+  }
   if (chip.source === "mention") {
     const attempt = chip.attempt + 1;
     patchChip(key, chipKey, { status: "resolving", error: undefined, retryable: undefined, attempt });
@@ -353,7 +379,7 @@ export function retryChip(workbenchId: string, sessionId: string, chipKey: numbe
   }
   patch(key, (a) => ({
     ...a,
-    chips: a.chips.map((c) => (c.key === chipKey ? { ...c, status: "waiting", error: undefined, retryable: undefined } : c)),
+    chips: a.chips.map((c) => (c.key === chipKey ? { ...c, status: "waiting", error: undefined, retryable: undefined, staleError: undefined } : c)),
     // A retry during a running pass keeps the file's place in it, so "file N of M" stays right.
     pass: a.running ? (a.pass.includes(chipKey) ? a.pass : [...a.pass, chipKey]) : [chipKey],
   }));
@@ -411,7 +437,7 @@ export function attachmentStatusText(a: SessionAttachments): string {
       name: c.name,
       status: c.status === "ready" ? "done" : c.status === "failed" ? "failed" : c.status === "uploading" ? "uploading" : "waiting",
       version: c.version,
-      error: c.error,
+      error: failedError({ error: c.error, staleError: c.staleError, attemptKey: c.sentKey }),
       retryable: c.retryable,
     }));
   const undecided = uploads.filter((c) => c.status === "collision");
@@ -438,7 +464,7 @@ export function chipStateText(c: Chip): string {
     case "collision":
       return "Already exists: choose what to do";
     case "failed":
-      return `Failed: ${c.error}`;
+      return `Failed: ${failedError({ error: c.error, staleError: c.staleError, attemptKey: c.sentKey })}`;
   }
 }
 
