@@ -137,7 +137,8 @@ services:
     networks: [app]
 
   # Packs staged small files into per-workbench objects, cleans up staged bytes, detects and collects orphans, and
-  # logs backlog metrics (ticket 16). Stateless between passes; safe to SIGKILL (AC-07).
+  # logs backlog metrics (ticket 16). Stateless between passes; safe to SIGKILL (AC-07). Runs simulation jobs against
+  # the mock over the sim network, the only Simulator Service client (ticket 22).
   job-worker:
     build: *api-build
     init: true
@@ -148,9 +149,12 @@ services:
       STORAGE_PACK_INTERVAL_MS: "10000"
       SIMULATOR_URL: http://mock-simulator:8080
       SIMULATOR_TOKEN: ${SIMULATOR_TOKEN:-arp-local-mock-simulator-only-21}
+      # Simulation job status and outputs on the workbench event stream (ticket 22).
+      REDIS_URL: redis://redis:6379
       <<: *storage-env
     depends_on:
       postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
       migrate: { condition: service_completed_successfully }
       s3-init: { condition: service_completed_successfully }
     networks: [app, sim]

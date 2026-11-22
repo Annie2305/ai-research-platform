@@ -25,6 +25,9 @@ import { ApiProblem, envelope, validationFailed } from "./errors.ts";
 import type { Authenticator, Principal } from "./identity/dev-auth.ts";
 import { Workbenches } from "./workbench/workbenches.ts";
 import { Idempotency, idempotencyHeaders, idempotencySecret, jsonOperation, sendIdempotent } from "./idempotency/idempotency.ts";
+import { Simulations } from "./simulation/simulations.ts";
+import { registerSimulationRoutes } from "./simulation/routes.ts";
+import { WorkbenchEvents } from "./events/workbench-events.ts";
 
 declare module "fastify" {
   interface FastifyRequest {
@@ -165,7 +168,9 @@ export function buildApp({ pool, redis, agentQueue, authenticate, modelPolicy, l
       registerFileRoutes(v1, files, tokens, idempotency);
       registerLineageRoutes(v1, new Lineage(pool, lineageRedactionKey));
       registerRoutes(v1, new Workbenches(pool), idempotency);
-      registerChatRoutes(v1, new Chat(pool, agentQueue, redis, modelPolicy, libraryCaps), redis, idempotency);
+      const simulations = new Simulations(pool, { events: new WorkbenchEvents(redis), idempotencySecret: idempotency.secret });
+      registerChatRoutes(v1, new Chat(pool, agentQueue, redis, modelPolicy, libraryCaps), redis, idempotency, simulations);
+      registerSimulationRoutes(v1, simulations, idempotency, { pool, redis });
       registerCatalogRoutes(v1, new Catalog(pool, modelPolicy));
       registerAgentConfigRoutes(v1, new AgentConfigs(pool, modelPolicy, libraryCaps));
       registerLibraryRoutes(v1, new Library(pool, libraryCaps), new AgentConfigs(pool, modelPolicy, libraryCaps));
@@ -243,7 +248,7 @@ const limitOf = (raw: string | undefined) => {
 };
 
 /** Chat sessions, messages and agent runs (contract tags `sessions` and `agent-runs`; ticket 10). */
-function registerChatRoutes(v1: FastifyInstance, chat: Chat, redis: Redis, idempotency: Idempotency) {
+function registerChatRoutes(v1: FastifyInstance, chat: Chat, redis: Redis, idempotency: Idempotency, simulations: Simulations) {
   const titleSchema = { type: "string", maxLength: 200 } as const;
 
   v1.get<{ Params: { workbenchId: string } }>("/workbenches/:workbenchId/sessions", async (req) => chat.listSessions(me(req).id, req.params.workbenchId));
@@ -327,7 +332,25 @@ function registerChatRoutes(v1: FastifyInstance, chat: Chat, redis: Redis, idemp
 
   v1.get<{ Params: { runId: string } }>("/agent-runs/:runId", async (req) => chat.getRun(me(req).id, req.params.runId));
 
-  v1.post<{ Params: { runId: string } }>("/agent-runs/:runId/cancel", async (req, reply) => reply.status(202).send(await chat.cancelRun(me(req).id, req.params.runId)));
+  // D-06 (ticket 22): the run's active simulations keep running unless `cancel_simulations`; then each goes through the
+  // job cancel path, in the run cancel's transaction. A running `run_simulation` holds the run row, so the list taken
+  // after the cancel is recorded includes it, and nothing is submitted afterwards.
+  v1.post<{ Params: { runId: string }; Body: { cancel_simulations?: boolean } | undefined }>(
+    "/agent-runs/:runId/cancel",
+    async (req, reply) => {
+      // The body is optional (a bodyless cancel is the default choice), so it is checked here rather than by a schema.
+      const body: unknown = req.body;
+      if (body !== undefined && (typeof body !== "object" || body === null || Array.isArray(body) || Object.keys(body).some((k) => k !== "cancel_simulations")
+        || ((body as { cancel_simulations?: unknown }).cancel_simulations !== undefined && typeof (body as { cancel_simulations?: unknown }).cancel_simulations !== "boolean"))) {
+        throw validationFailed("Request is invalid", { issues: [{ at: "/cancel_simulations", problem: "the body may only hold a boolean cancel_simulations" }] });
+      }
+      let outcomes: Awaited<ReturnType<Simulations["forRunCancel"]>> = [];
+      const stop = (body as { cancel_simulations?: boolean } | undefined)?.cancel_simulations === true;
+      const run = await chat.cancelRun(me(req).id, req.params.runId, async (tx) => { outcomes = await simulations.forRunCancel(me(req).id, req.params.runId, stop, tx); });
+      await simulations.announceCancelled(outcomes);
+      return reply.status(202).send({ ...run, simulations: outcomes });
+    },
+  );
 
   v1.get<{ Params: { runId: string } }>("/agent-runs/:runId/events", async (req, reply) => streamRunEvents({ chat, redis }, req, reply, me(req).id));
 }
@@ -461,4 +484,6 @@ function registerLineageRoutes(v1: FastifyInstance, lineage: Lineage) {
     lineage.fileVersion(me(req).id, req.params.versionId, Number(req.query.depth ?? 3)));
   v1.get<{ Params: { runId: string } } & Q>("/lineage/agent-runs/:runId", { schema: { querystring: depth } }, async (req) =>
     lineage.agentRun(me(req).id, req.params.runId, Number(req.query.depth ?? 3)));
+  v1.get<{ Params: { runId: string } } & Q>("/lineage/simulations/:runId", { schema: { querystring: depth } }, async (req) =>
+    lineage.simulation(me(req).id, req.params.runId, Number(req.query.depth ?? 3)));
 }

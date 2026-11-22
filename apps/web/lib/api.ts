@@ -1,7 +1,7 @@
 import type { PlatformComponents } from "@arp/shared-types";
 import type { LibraryConfig } from "./library";
 type ConfigSchemas = PlatformComponents["schemas"];
-import type { AgentRun, ApiError, ContentUrl, File, FileVersion, Folder, FolderListing, Session, TranscriptEntry, User, Workbench, WorkbenchPage } from "@arp/shared-types";
+import type { AgentRun, AgentRunCancellation, ApiError, Job, ContentUrl, File, FileVersion, Folder, FolderListing, Session, TranscriptEntry, User, Workbench, WorkbenchPage } from "@arp/shared-types";
 
 /** Typed client for the platform API. Types are generated from platform-api.openapi.yaml (AR-11.5). */
 export class ApiRequestError extends Error {
@@ -156,7 +156,13 @@ export const api = {
       body: JSON.stringify(fileRefs.length ? { text, file_refs: fileRefs.map((version_id) => ({ version_id })) } : { text }),
     }),
   getRun: (runId: string) => request<AgentRun>(`/api/v1/agent-runs/${encodeURIComponent(runId)}`),
-  cancelRun: (runId: string) => request<AgentRun>(`/api/v1/agent-runs/${encodeURIComponent(runId)}/cancel`, { method: "POST" }),
+  /** D-06 (ticket 22): without `cancelSimulations` the run's active simulations keep running (the server default). */
+  cancelRun: (runId: string, cancelSimulations?: boolean) =>
+    request<AgentRunCancellation>(`/api/v1/agent-runs/${encodeURIComponent(runId)}/cancel`, cancelSimulations === undefined ? { method: "POST" } : { method: "POST", body: JSON.stringify({ cancel_simulations: cancelSimulations }) }),
+  /** The jobs one of the caller's runs started (its simulations), newest first. */
+  runJobs: (workbenchId: string, runId: string, cursor?: string) =>
+    request<Job[]>(`/api/v1/workbenches/${encodeURIComponent(workbenchId)}/jobs?agent_run_id=${encodeURIComponent(runId)}${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`),
+  workbenchEventsUrl: (workbenchId: string) => `/api/v1/workbenches/${encodeURIComponent(workbenchId)}/events`,
   runEventsUrl: (runId: string) => `/api/v1/agent-runs/${encodeURIComponent(runId)}/events`,
   /**
    * Creates the file at `path`, or a new version when it exists. The server assigns the media type (ADR-017).

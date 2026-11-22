@@ -1027,3 +1027,117 @@ describe("Idempotency-Key, like the real API (ticket 38)", () => {
     for (let i = 0; i < 400 && store.chat.getRun(ids.researcher, JSON.parse(first.text).id).status === "running"; i++) await new Promise((ok) => setTimeout(ok, 5));
   });
 });
+
+describe("simulations and D-06 run cancel (ticket 22)", () => {
+  const send = (method: string, path: string, body?: unknown, headers: Record<string, string> = {}) =>
+    fetch(apiBase + path, { method, body: body === undefined ? undefined : JSON.stringify(body), headers: { ...(body === undefined ? {} : { "content-type": "application/json" }), ...headers } });
+  /** An active run with one running simulation it submitted (through the `x-mock-agent-run` test hook). */
+  async function runWithSimulation(parameters: Record<string, unknown> = {}) {
+    const { version } = await findFile(ids.ap6, "/data", "sample.csv");
+    const session = (await (await send("POST", "/api/v1/sessions", { workbench_id: ids.ap6 })).json()) as Session;
+    const run = (await (await send("POST", `/api/v1/sessions/${session.id}/messages`, { text: "simulate" })).json()) as AgentRun;
+    const sim = await send("POST", "/api/v1/simulations", { workbench_id: ids.ap6, inputs: [{ name: "layout", version_id: version.id }], parameters }, { "x-mock-agent-run": run.id! });
+    expect(sim.status).toBe(202);
+    return { run, sim: (await sim.json()) as { id: string; job_id: string; status: string; agent_run_id: string } };
+  }
+
+  it("keeps a run's simulations running by default and with cancel_simulations=false; they can be cancelled on their own afterwards", async () => {
+    const a = await runWithSimulation();
+    expect(a.sim).toMatchObject({ status: "running", agent_run_id: a.run.id });
+    const res = await send("POST", `/api/v1/agent-runs/${a.run.id}/cancel`);
+    expect(res.status).toBe(202);
+    expect(await res.json()).toMatchObject({ status: "cancelled", simulations: [{ simulation_id: a.sim.id, job_id: a.sim.job_id, outcome: "kept_running" }] });
+    expect(((await (await get(`/api/v1/simulations/${a.sim.id}`)).json()) as { status: string }).status).toBe("running");
+
+    const b = await runWithSimulation();
+    expect(((await (await send("POST", `/api/v1/agent-runs/${b.run.id}/cancel`, { cancel_simulations: false })).json()) as { simulations: unknown }).simulations).toEqual([{ simulation_id: b.sim.id, job_id: b.sim.job_id, outcome: "kept_running" }]);
+
+    const own = await send("POST", `/api/v1/simulations/${a.sim.id}/cancel`);
+    expect(own.status).toBe(202);
+    expect(await own.json()).toMatchObject({ status: "cancelled", cancel_status: "accepted" });
+    expect((await send("POST", `/api/v1/jobs/${b.sim.job_id}/cancel`)).status).toBe(202);
+    expect((await (await send("POST", `/api/v1/simulations/${a.sim.id}/cancel`)).json())).toMatchObject({ code: "run_terminal" });
+  });
+
+  it("stops a run's active simulations through the job cancel path with cancel_simulations=true, and reports a refusal", async () => {
+    const a = await runWithSimulation();
+    expect(((await (await send("POST", `/api/v1/agent-runs/${a.run.id}/cancel`, { cancel_simulations: true })).json()) as { simulations: unknown }).simulations).toEqual([{ simulation_id: a.sim.id, job_id: a.sim.job_id, outcome: "cancelled" }]);
+    expect(await (await get(`/api/v1/jobs/${a.sim.job_id}`)).json()).toMatchObject({ status: "cancelled", cancel_status: "accepted", simulation_id: a.sim.id });
+
+    const stubborn = await runWithSimulation({ mock_ignore_cancel: true });
+    expect(((await (await send("POST", `/api/v1/agent-runs/${stubborn.run.id}/cancel`, { cancel_simulations: true })).json()) as { simulations: unknown }).simulations).toEqual([{ simulation_id: stubborn.sim.id, job_id: stubborn.sim.job_id, outcome: "not_cancellable" }]);
+    expect(((await (await get(`/api/v1/simulations/${stubborn.sim.id}`)).json()) as { status: string }).status).toBe("running");
+    expect((await send("POST", `/api/v1/agent-runs/${a.run.id}/cancel`, { cancel_simulations: "yes" })).status).toBe(422);
+  });
+
+  it("a simulation with mock_duration_s succeeds, writes its output and publishes it on the workbench event stream", async () => {
+    const { version } = await findFile(ids.ap6, "/data", "sample.csv");
+    const controller = new AbortController();
+    const stream = await fetch(`${apiBase}/api/v1/workbenches/${ids.ap6}/events`, { signal: controller.signal });
+    expect(stream.headers.get("content-type")).toMatch(/^text\/event-stream/);
+    const reader = stream.body!.getReader();
+    const folder = `/sim-${Date.now()}`;
+    const sim = (await (await send("POST", "/api/v1/simulations", { workbench_id: ids.ap6, inputs: [{ name: "layout", version_id: version.id }], parameters: { mock_duration_s: 0.05 }, output_folder: folder })).json()) as { id: string };
+    let text = "";
+    while (!text.includes('"file_version_created"') || !text.includes('"succeeded"')) text += new TextDecoder().decode((await reader.read()).value);
+    controller.abort();
+    expect(text).toContain(`"path":"${folder}/result.json"`);
+    const results = (await (await get(`/api/v1/simulations/${sim.id}/results`)).json()) as { simulation_id: string; outputs: { id: string; file_id: string; path: string; provenance: { kind: string; ref: string } }[] };
+    expect(results).toMatchObject({ simulation_id: sim.id, outputs: [{ path: `${folder}/result.json`, provenance: { kind: "simulation_run", ref: sim.id } }] });
+    const out = results.outputs[0]!;
+    const stored = ((await (await get(`/api/v1/files/${out.file_id}/versions`)).json()) as { id: string; provenance: { kind: string; ref: string } }[]).find((v) => v.id === out.id);
+    expect(stored?.provenance).toMatchObject({ kind: "simulation_run", ref: sim.id });
+    const jobs = (await (await get(`/api/v1/workbenches/${ids.ap6}/jobs`)).json()) as { id: string }[];
+    const next = (await (await get(`/api/v1/workbenches/${ids.ap6}/jobs?cursor=${jobs[0]!.id}`)).json()) as { id: string }[];
+    expect(next.map((j) => j.id)).toEqual(jobs.slice(1).map((j) => j.id));
+    expect((await get(`/api/v1/workbenches/${ids.ap6}/jobs?cursor=00000000-0000-7000-8000-000000000000`)).status).toBe(422);
+    const expired = await (await fetch(`${apiBase}/api/v1/workbenches/${ids.ap6}/events`, { headers: { "last-event-id": "999999" } })).text();
+    expect(expired).toContain('"cursor_expired"');
+    expect((await get(`/api/v1/workbenches/${ids.ap3}/events`)).status).toBe(404);
+  });
+
+  it("a simulation whose output can't be saved fails with a structured error, and the mock keeps serving", async () => {
+    const { version } = await findFile(ids.ap6, "/data", "sample.csv");
+    // /data/sample.csv is a file, so /data/sample.csv/result.json can't be written.
+    const sim = (await (await send("POST", "/api/v1/simulations", { workbench_id: ids.ap6, inputs: [{ name: "layout", version_id: version.id }], parameters: { mock_duration_s: 0.02 }, output_folder: "/data/sample.csv" })).json()) as { id: string };
+    let state: { status: string; error?: { category: string; code: string } } = { status: "running" };
+    for (let i = 0; i < 100 && state.status === "running"; i++) {
+      await new Promise((ok) => setTimeout(ok, 10));
+      state = (await (await get(`/api/v1/simulations/${sim.id}`)).json()) as typeof state;
+    }
+    expect(state).toMatchObject({ status: "failed", error: { category: "input_validation", code: "output_commit_failed" } });
+    expect((await get("/healthz")).status).toBe(200);
+  });
+
+  it("ends a workbench stream once the reader is no longer a member, and filters jobs by type", async () => {
+    const reader = store.addUser("Stream reader");
+    store.addMember(ids.ap6, reader, "viewer");
+    const stream = await fetch(`${apiBase}/api/v1/workbenches/${ids.ap6}/events`, { headers: { "x-mock-user": reader } });
+    store.removeMember(ids.ap6, reader);
+    store.events.publish(ids.ap6, "job_status_changed", { status: "running" });
+    expect(await stream.text()).not.toContain("job_status_changed"); // the response ended without the event
+    expect(await (await get(`/api/v1/workbenches/${ids.ap6}/jobs?type=python_execution`)).json()).toEqual([]);
+    expect(((await (await get(`/api/v1/workbenches/${ids.ap6}/jobs?type=simulation`)).json()) as unknown[]).length).toBeGreaterThan(0);
+  });
+
+  it("submitSimulation's Idempotency-Key fingerprint includes the run it is linked to", async () => {
+    const a = await runWithSimulation();
+    const { version } = await findFile(ids.ap6, "/data", "sample.csv");
+    const body = { workbench_id: ids.ap6, inputs: [{ name: "layout", version_id: version.id }], parameters: {} };
+    const key = { "idempotency-key": `mock-sim-run-${Date.now()}` };
+    expect((await send("POST", "/api/v1/simulations", body, { ...key, "x-mock-agent-run": a.run.id! })).status).toBe(202);
+    expect((await send("POST", "/api/v1/simulations", body, key)).status).toBe(422);
+    await send("POST", `/api/v1/agent-runs/${a.run.id}/cancel`, { cancel_simulations: true });
+  });
+
+  it("submitSimulation honours Idempotency-Key and roles", async () => {
+    const { version } = await findFile(ids.ap6, "/data", "sample.csv");
+    const body = { workbench_id: ids.ap6, inputs: [{ name: "layout", version_id: version.id }], parameters: { detail: "summary" } };
+    const key = { "idempotency-key": `mock-sim-${Date.now()}` };
+    const first = (await (await send("POST", "/api/v1/simulations", body, key)).json()) as { id: string };
+    expect(((await (await send("POST", "/api/v1/simulations", body, key)).json()) as { id: string }).id).toBe(first.id);
+    expect((await send("POST", "/api/v1/simulations", { ...body, parameters: { detail: "detailed" } }, key)).status).toBe(422);
+    expect((await send("POST", "/api/v1/simulations", { ...body, workbench_id: ids.methods }, { "idempotency-key": `mock-sim-v-${Date.now()}` })).status).toBe(403);
+    expect((await send("GET", `/api/v1/simulations/${first.id}/results`)).status).toBe(409);
+  });
+});

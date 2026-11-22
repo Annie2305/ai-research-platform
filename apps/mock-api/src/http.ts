@@ -398,7 +398,59 @@ export function createApiServer(store: Store, config: MockConfig): Server {
     return { text: body.text, fileRefs: (refs as { version_id: string }[]).map((r) => r.version_id) };
   }
   r.on("GET", "/api/v1/agent-runs/{runId}", ({ res, params, userId }) => sendJson(res, 200, store.chat.getRun(userId, params.runId!)));
-  r.on("POST", "/api/v1/agent-runs/{runId}/cancel", ({ res, params, userId }) => sendJson(res, 202, store.chat.cancel(userId, params.runId!)));
+  // D-06 (ticket 22): `cancel_simulations` (default false) also stops the run's active simulations through the job cancel path.
+  r.on("POST", "/api/v1/agent-runs/{runId}/cancel", async ({ req, res, params, userId }) => {
+    const body = (await readJson(req)) as Record<string, unknown>;
+    if (typeof body !== "object" || body === null || Array.isArray(body) || Object.keys(body).some((k) => k !== "cancel_simulations") || (body.cancel_simulations !== undefined && typeof body.cancel_simulations !== "boolean")) {
+      throw new ValidationFailed("Request is invalid", { issues: [{ at: "/body", problem: "only a boolean cancel_simulations is allowed" }] });
+    }
+    const run = store.chat.cancel(userId, params.runId!);
+    sendJson(res, 202, { ...run, simulations: store.simulations.forRunCancel(userId, params.runId!, body.cancel_simulations === true) });
+  });
+
+  // ---------------------------------------------------------------- simulations and jobs (ticket 22)
+  r.on("POST", "/api/v1/simulations", async ({ req, res, userId }) => {
+    const agentRun = req.headers["x-mock-agent-run"] as string | undefined;
+    type Submit = { workbench_id: string; inputs: { version_id: string; name: string }[]; parameters: Record<string, unknown>; output_folder?: string; label?: string };
+    const read = async (): Promise<Submit> => {
+      const b = (await readJson(req)) as Record<string, unknown>;
+      if (typeof b.workbench_id !== "string") throw new ValidationFailed("workbench_id is required");
+      if (!Array.isArray(b.inputs) || b.inputs.length === 0 || b.inputs.some((i) => typeof i?.version_id !== "string" || typeof i?.name !== "string")) throw new ValidationFailed("inputs must be a non-empty array of { version_id, name }");
+      if (!b.parameters || typeof b.parameters !== "object" || Array.isArray(b.parameters)) throw new ValidationFailed("parameters must be an object");
+      return { workbench_id: b.workbench_id, inputs: b.inputs as Submit["inputs"], parameters: b.parameters as Record<string, unknown>, output_folder: optionalString(b, "output_folder"), label: optionalString(b, "label") };
+    };
+    // The run link is part of the request: the same key with another (or no) run is a different request.
+    sendText(res, await idempotency.run(req, userId, operation("submitSimulation", 202, read, (b) => ({ ...b, agent_run: agentRun ?? null }),
+      (b) => ({ workbench_id: b.workbench_id }), (t) => store.simulations.assertCanSubmit(userId, String(t.workbench_id)), (b) => store.simulations.submit(userId, b, agentRun))));
+  });
+  r.on("GET", "/api/v1/simulations/{simulationId}", ({ res, params, userId }) => sendJson(res, 200, store.simulations.get(userId, params.simulationId!)));
+  r.on("GET", "/api/v1/simulations/{simulationId}/results", ({ res, params, userId }) => sendJson(res, 200, store.simulations.results(userId, params.simulationId!)));
+  r.on("POST", "/api/v1/simulations/{simulationId}/cancel", ({ res, params, userId }) => sendJson(res, 202, store.simulations.cancel(userId, params.simulationId!)));
+  r.on("GET", "/api/v1/workbenches/{workbenchId}/jobs", ({ res, params, url, userId }) =>
+    sendJson(res, 200, store.simulations.listJobs(userId, params.workbenchId!, url.searchParams.get("agent_run_id") ?? undefined, url.searchParams.get("type") ?? undefined, url.searchParams.get("cursor") ?? undefined)));
+  r.on("GET", "/api/v1/jobs/{jobId}", ({ res, params, userId }) => sendJson(res, 200, store.simulations.getJob(userId, params.jobId!)));
+  r.on("POST", "/api/v1/jobs/{jobId}/cancel", ({ res, params, userId }) => sendJson(res, 202, store.simulations.cancelJob(userId, params.jobId!)));
+  r.on("GET", "/api/v1/workbenches/{workbenchId}/events", ({ req, res, params, userId }) => {
+    const workbenchId = params.workbenchId!;
+    if (!store.roleOf(userId, workbenchId)) throw new NotFound();
+    res.writeHead(200, { "content-type": "text/event-stream; charset=utf-8", "cache-control": "no-cache, no-store", connection: "keep-alive" });
+    res.write("retry: 1000\n\n");
+    let stop = () => {};
+    const sub = store.events.subscribe(workbenchId, req.headers["last-event-id"] as string | undefined, {
+      // Membership is re-checked before every event, like the real API's per-batch check.
+      send: (cursor, event) => {
+        if (!store.roleOf(userId, workbenchId)) { stop(); res.end(); return; }
+        res.write(`id: ${cursor}\ndata: ${JSON.stringify(event)}\n\n`);
+      },
+    });
+    if (sub.expired) {
+      res.end(`data: ${JSON.stringify({ type: "cursor_expired", workbench_id: workbenchId, data: {} })}\n\n`);
+      return;
+    }
+    const keepalive = setInterval(() => res.write(": keepalive\n\n"), 15_000);
+    stop = () => { clearInterval(keepalive); sub.unsubscribe(); };
+    req.on("close", stop);
+  });
   r.on("GET", "/api/v1/agent-runs/{runId}/events", ({ req, res, params, url, userId }) => {
     // EventSource sends Last-Event-ID on reconnect; `cursor` lets a client start from a known cursor.
     const cursor = (req.headers["last-event-id"] as string | undefined) ?? url.searchParams.get("cursor") ?? undefined;

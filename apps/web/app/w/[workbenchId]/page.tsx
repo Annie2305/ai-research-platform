@@ -16,6 +16,7 @@ import { ResultViewer, useViewerTabs } from "@/components/viewer/result-viewer";
 import { WorkbenchSwitcher } from "@/components/workbench/workbench-switcher";
 import { ApiRequestError, api } from "@/lib/api";
 import { safeStorage, storageKeys } from "@/lib/browser-storage";
+import { refreshesExplorer, useWorkbenchEvents } from "@/lib/workbench-events";
 
 type State =
   | { kind: "loading" }
@@ -58,6 +59,8 @@ export default function WorkbenchPage() {
   };
   const [filesChanged, setFilesChanged] = useState(0);
   const bumpFiles = useCallback(() => setFilesChanged((n) => n + 1), []);
+  // Simulation outputs arrive without a user action: the workbench event stream refreshes the Explorer (ticket 22).
+  useWorkbenchEvents(workbenchId, (signal) => { if (refreshesExplorer(signal)) bumpFiles(); });
   /** Counts files opened from the explorer; the compact layout then shows Results (HC-02). */
   const [viewerReveals, setViewerReveals] = useState(0);
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);

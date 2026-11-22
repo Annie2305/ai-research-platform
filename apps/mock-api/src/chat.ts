@@ -291,6 +291,13 @@ export class ChatService {
     return () => set.delete(sub);
   }
 
+  /** Whose run this is and where (simulations submitted by a run; D-06). */
+  runContext(runId: string): { userId: string; workbenchId: string; active: boolean } | undefined {
+    const run = this.runs.get(runId);
+    const s = run && this.sessions.get(run.session_id);
+    return run && s ? { userId: s.owner_id, workbenchId: s.workbench_id, active: run.status === "queued" || run.status === "running" } : undefined;
+  }
+
   private ownRun(userId: string, runId: string): StoredRun {
     const run = this.runs.get(runId);
     if (!run) throw new NotFound();

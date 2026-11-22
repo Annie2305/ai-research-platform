@@ -373,16 +373,22 @@ export class Chat {
   }
 
   /** Idempotently request cancellation; the worker polls PostgreSQL if Redis pub/sub is missed. */
-  async cancelRun(userId: string, runId: string): Promise<AgentRun> {
+  /**
+   * `alsoInTransaction` runs after the run's cancel request is recorded, in the same transaction (D-06: stopping the
+   * run's simulations too; component-architecture §4.2).
+   */
+  async cancelRun(userId: string, runId: string, alsoInTransaction?: (tx: pg.PoolClient) => Promise<void>): Promise<AgentRun> {
+    // The access check runs before the transaction, so the transaction never waits for a second pool connection.
+    const run = await this.ownRun(userId, runId);
+    if (TERMINAL.includes(run.status)) throw new ApiProblem(409, "run_terminal", "The run has already finished");
     const result = await inTransaction(this.pool, async (tx) => {
-      const run = await this.ownRun(userId, runId);
-      if (TERMINAL.includes(run.status)) throw new ApiProblem(409, "run_terminal", "The run has already finished");
       const { rows } = await tx.query<RunRow>(
         `UPDATE agent_runs SET cancel_requested_at = COALESCE(cancel_requested_at, now())
          WHERE id = $1 AND status IN ('queued', 'running') RETURNING *`,
         [runId],
       );
       if (!rows[0]) throw new ApiProblem(409, "run_terminal", "The run has already finished");
+      await alsoInTransaction?.(tx);
       return rows[0];
     });
     if (this.redis) await this.redis.publish(`run-control:${runId}`, "cancel").catch(() => undefined);

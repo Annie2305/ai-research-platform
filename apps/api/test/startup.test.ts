@@ -134,6 +134,7 @@ describe("migrations (AR-9.1)", () => {
         { version: "0012", name: "0012_streamed_object_digest.sql" },
         { version: "0013", name: "0013_file_query_scale.sql" },
         { version: "0014", name: "0014_idempotency_keys.sql" },
+        { version: "0015", name: "0015_simulation_jobs.sql" },
       ]);
     } finally {
       await pool.end();

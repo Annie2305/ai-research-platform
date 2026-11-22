@@ -171,6 +171,26 @@ Open, not blocking the exit: the unpackable-file fallback (F-05/F-51) stays exte
 
 Exit: AC-09, AC-10, AC-14 (mock run), AC-19, and the preset parts of AC-20.
 
+**Ticket 22 (done 2026-11-22; four review rounds, full suites, real E2E, AC-14 and a Compose smoke passed).** Items 1–4 are done; item 5 is ticket 34, which records AC-19 and the preset parts of AC-20. **The Phase 4 exit is not met until ticket 34 is done.**
+
+| Item | Status (2026-11-22) | Evidence |
+|---|---|---|
+| 1. Simulator client generated from `simulator-service.openapi.yaml` | Done | Ticket 21 (types); ticket 22: `HttpSimulatorClient` behind the platform `Simulator` interface (`apps/api/src/simulation/simulator.ts`, ADR-024), cancel as an optional capability. `npm run generate` reproduces both generated files byte for byte. |
+| 2. Mock Simulator with service-token authentication on the `sim` network | Done | Ticket 21 (`d14ec3c`) |
+| 3. Simulation jobs, tools, status streaming, output commit and lineage | Done (ticket 22) | Migration 0015 (`jobs`, `simulation_runs`, `simulation_run_inputs`, `simulator_capabilities`); contract 0.4.14; job-worker simulation pass (`simulation/worker.ts`); `streamWorkbenchEvents` on the real API |
+| 4. Contract suite | Done | Ticket 21 (AC-14 on the mock) |
+| 5. Preset tools over the simulation tools, the seeded `underfill` bundle | Ticket 34 | — |
+
+| AC | Evidence (ticket 22) |
+|---|---|
+| AC-09 | `apps/api/test/simulations.test.ts`: a scripted agent run calls `run_simulation` on pinned Recipe A v3 inputs (returns `queued` at once) and `get_simulation_status`; the job-worker pass runs it on the Python Mock Simulator; a second run polls and calls `get_simulation_results`. Outputs are workbench files on the workbench event stream (`file_version_created`, `job_status_changed`) and in the folder listing the File Explorer uses, with verified bytes. `simulation-job-worker-process.test.ts`: the same through the real job-worker process configured only by `SIMULATOR_URL`/`SIMULATOR_TOKEN`/`REDIS_URL`. |
+| AC-10, simulation parts | Same test: from an output version (default depth) the lineage has `generated_by` → the simulation run (simulator version, parameters, job, input hashes), `used` → each pinned input version with its SHA-256 (v1 although v2 exists), `invoked` ← the `run_simulation` tool execution, `executed_in` → the agent run, `configured_by` → the snapshot; `/lineage/simulations/{id}` adds the outputs. |
+| Cancel and failure fixtures | Same file: `solver_diverged` (failed, `simulator_failure`), `timeout_s` (failed, `timeout`), `worker_lost` resubmitted to 3 attempts (failed, `infrastructure`), a corrupted artefact (failed, `checksum_mismatch`, nothing committed), a lost run after a mock restart (failed, "simulation service restarted; job lost"), queued cancel (at once), running cancel (via the simulator), refused cancel (`not_cancellable`, it finishes), no cancel capability (409 `not_cancellable`). |
+| D-06 | Same file and `apps/mock-api/test/api.test.ts`: `cancelAgentRun` without a body and with `cancel_simulations: false` keeps the run's simulations running (`kept_running`), each then cancelled on its own; with `true` they are cancelled through the job cancel path; a refusal is reported as `not_cancellable`. E2E `tests/e2e/simulations.spec.ts` (mock): Cancel on a run with an active simulation asks **Stop the simulations too?** with **Keep simulations running** focused; each choice sends `cancel_simulations` false/true with the expected simulation state; Escape leaves the run going; a run without simulations is cancelled without asking. |
+| Outputs in the File Explorer | Same E2E spec: a simulation's output folder and `result.json` appear in the Explorer from the workbench event stream without a reload (the real API publishes the same events; `simulations.test.ts`). |
+
+Known limits (`docs/conventions.md` › Simulations): only simulation jobs publish workbench events (ordinary writes don't refresh other open Explorers yet); a simulator that forgets its idempotency keys can't deduplicate a retried submit (a crash, or a worker pausing between its pre-POST lease check and the POST); a simulation submitted after the browser's job listing isn't asked about (the default keeps it running); a job-worker crash between the output commit and its first publish leaves a connected Explorer stale until the next event or reconnect; a crash-recovery replay returns the job's current state rather than the original 202 body; a structured 401 past the deadline is reported as `timeout`; after a listing failure the dialog can't register IDs for an early refusal; outputs are buffered per run up to the 200 MiB cap; the mock's results path goes stale after an output is renamed.
+
 ## Phase 5 — Security, sandbox and Python analysis
 
 1. Full role matrix (PR-1.4), grants (ADR-009), lineage redaction (ADR-020), audit events.

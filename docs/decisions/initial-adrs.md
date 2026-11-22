@@ -373,6 +373,7 @@ Simulator contract tests sit alongside these. Unit tests cover only pure logic i
 - **Worker response.** The worker calls `agent.abort()`. `beforeToolCall` blocks new calls once cancellation is requested, and the worker also polls the flag every 2 s [P].
 - **Python jobs.** `run_python` jobs receive the cancel through `jobs.cancel_requested_at` and `job-control:{id}`.
 - **Simulations.** Simulations the run submitted are **not** cancelled [P] (decision D-06).
+- **D-06 note (decided 2026-11-18, [ticket 20](../../.scratch/mvp/issues/20-decision-d06-simulation-cancel.md); implemented in [ticket 22](../../.scratch/mvp/issues/22-simulation-end-to-end.md)).** The user chooses: when the run has active simulations, the browser asks whether to stop them too (default: keep them running), and `cancelAgentRun` carries `cancel_simulations`. When true, each active simulation job of the run is cancelled through the job cancel path in the run cancel's transaction, subject to the simulator's cancel capability (ADR-024). Simulations kept running can still be cancelled on their own (component-architecture §4.2).
 
 **Consequences.**
 - Cancellation doesn't depend on Redis pub/sub delivery.

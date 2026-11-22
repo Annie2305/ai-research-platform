@@ -49,6 +49,12 @@ export const REAL_API_ROUTES = [
   "/api/v1/agent-runs/:runId/cancel",
   "/api/v1/lineage/files/:versionId",
   "/api/v1/lineage/agent-runs/:runId",
+  // Ticket 22: simulations, their jobs, simulation lineage and the workbench event stream.
+  "/api/v1/simulations", "/api/v1/simulations/:simulationId",
+  "/api/v1/simulations/:simulationId/results", "/api/v1/simulations/:simulationId/cancel",
+  "/api/v1/workbenches/:workbenchId/jobs", "/api/v1/jobs/:jobId", "/api/v1/jobs/:jobId/cancel",
+  "/api/v1/lineage/simulations/:runId",
+  "/api/v1/workbenches/:workbenchId/events",
 ] as const;
 
 const REAL_API_PATTERNS = REAL_API_ROUTES.map(

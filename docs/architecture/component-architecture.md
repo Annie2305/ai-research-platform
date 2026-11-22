@@ -145,7 +145,7 @@ sequenceDiagram
 
 **Fallback if a control message is lost.** The agent-worker polls `cancel_requested_at` every 2 s [P] while a run is active, and at every `beforeToolCall`. The job-worker polls `jobs.cancel_requested_at` at the same interval.
 
-**Simulations (decision D-06, 2026-11-18).** Simulations an agent run submitted are asynchronous jobs in their own right. The user chooses whether a run cancel also stops them: when the run has active simulations, the browser asks before sending the cancel, and the request carries that choice (for example `cancel_simulations: true`; default `false`, so they keep running). When it is true, the api sets `cancel_requested_at` on each of that run's active simulation jobs in the same transaction as the run's, and publishes `job-control:{job}` for each, so they follow the job cancel path above. Either way, the user can still cancel a simulation on its own later.
+**Simulations (decision D-06, 2026-11-18).** Simulations an agent run submitted are asynchronous jobs in their own right. The user chooses whether a run cancel also stops them: when the run has active simulations, the browser asks before sending the cancel, and the request carries that choice (for example `cancel_simulations: true`; default `false`, so they keep running). When it is true, the api sets `cancel_requested_at` on each of that run's active simulation jobs in the same transaction as the run's, so they follow the job cancel path (`cancelJob`): a job the simulator hasn't accepted ends `cancelled` at once; otherwise the job-worker forwards the cancel on its next simulation pass (every `SIMULATION_POLL_INTERVAL_MS`, default 1 s; simulations use no `job-control` message) and records the simulator's answer (`cancel_status`). A simulator without cancellation (ADR-024) refuses with `not_cancellable`, and the answer says the simulation will continue. A `run_simulation` still submitting holds the run's row until it commits, so the cancel sees it. The answer lists each active simulation's outcome (`kept_running`, `cancel_requested`, `cancelled`, `not_cancellable`). Either way, the user can still cancel a simulation on its own later (ticket 22).
 
 ### 4.3 Python analysis (ADR-015, ADR-016)
 
@@ -158,12 +158,14 @@ From the agent's point of view, `run_python` is a single synchronous call:
 
 ### 4.4 Simulation (asynchronous; ADR-024)
 
-1. `run_simulation` creates a `simulation` job and returns the simulation ID immediately.
-2. In the MVP the job-worker calls the Mock Simulator (with a bearer token, over the `sim` network):
-   - `POST /v1/runs` (multipart: manifest and pinned input bytes),
-   - polls `GET /v1/runs/{id}`,
-   - fetches the results manifest and artefacts,
-   - commits outputs and lineage.
+1. `run_simulation` (or `submitSimulation`) validates the inputs and parameters against the simulator capabilities the job-worker last recorded (`simulator_capabilities`; the api never reaches the simulator), then creates the `simulation` job, the simulation run, its pinned inputs and the `used`/`invoked` lineage edges in one transaction, and returns the simulation ID immediately.
+2. In the MVP the job-worker calls the Mock Simulator through the platform simulator interface (`apps/api/src/simulation/simulator.ts`; bearer token, `sim` network). Each pass leases active jobs and moves each one step:
+   - `POST /v1/runs` (multipart: manifest and pinned input bytes, verified and re-authorised; `Idempotency-Key` = job + attempt),
+   - forwards a requested cancel when `supports_cancel`,
+   - polls `GET /v1/runs/{id}` and publishes `job_status_changed` on the workbench event stream,
+   - fetches the results manifest and artefacts, verifies each SHA-256,
+   - commits every output version, its `generated_by` edge and the terminal status in one transaction, publishes `file_version_created`, and releases the simulator-side run.
+   Transient infrastructure failures are resubmitted up to `max_attempts` (3); a run the simulator no longer knows fails with "simulation service restarted; job lost".
 3. The agent polls `get_simulation_status` and then calls `get_simulation_results`.
 
 In production the job-worker's punderfill adapter uses the same platform simulator interface. It transfers pinned inputs and outputs via S3 and translates the vendor's submit, poll and manifest endpoints. Output commit and lineage remain the job-worker's responsibility.

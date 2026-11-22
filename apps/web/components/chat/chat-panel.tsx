@@ -26,6 +26,8 @@ import { chatDraftKey, clearDraft, readDraft, writeDraft } from "@/lib/drafts";
 import { cn } from "@/lib/utils";
 import { AttachmentChips, AttachmentStatus, CollisionDialog, MentionList, SentAttachments, useAttachments, type SentAttachment } from "./composer-attachments";
 import { PromptPicker } from "./prompt-picker";
+import { StopSimulationsDialog } from "./stop-simulations-dialog";
+import { useWorkbenchEvents } from "@/lib/workbench-events";
 
 /**
  * Chat (PR-3.1 to PR-3.8), against the mock or the real API (ticket 10): the persisted transcript, a live run streamed over SSE
@@ -71,6 +73,22 @@ export function ChatPanel({ workbenchId, workbenchName, onFilesChanged, sessionI
   const [live, setLive] = useState<LiveRun | null>(null);
   const [draft, setDraft] = useState("");
   const [sendError, setSendError] = useState<string | null>(null);
+  const [askStop, setAskStop] = useState<{ runId: string; active: number | "unknown"; ids: string[] } | null>(null);
+  const [cancelNotice, setCancelNotice] = useState<string | null>(null);
+  /** Simulations whose stop the simulator hasn't answered yet; a later refusal arrives on the workbench stream. */
+  const stopRequested = useRef(new Set<string>());
+  useWorkbenchEvents(workbenchId, (signal) => {
+    if (signal.type !== "job_status_changed") return;
+    const data = (signal.data ?? {}) as { simulation_id?: string; cancel_status?: string; status?: string };
+    if (!data.simulation_id || !stopRequested.current.has(data.simulation_id)) return;
+    if (data.cancel_status === "rejected") {
+      stopRequested.current.delete(data.simulation_id);
+      setCancelNotice("A simulation can't be stopped by the simulator and will finish.");
+    } else if (data.status === "succeeded" || data.status === "failed" || data.status === "cancelled") {
+      stopRequested.current.delete(data.simulation_id);
+    }
+  });
+  const cancelButton = useRef<HTMLButtonElement>(null);
   const [sending, setSending] = useState(false);
   const source = useRef<EventSource | null>(null);
   // Each opening has its own identity, including switching away and back to the same chat.
@@ -241,6 +259,8 @@ export function ChatPanel({ workbenchId, workbenchName, onFilesChanged, sessionI
     setEntries([]);
     setLoadError(null);
     setSendError(null);
+    setCancelNotice(null);
+    setAskStop(null);
     setSending(false);
     setDraft(sessionId ? readDraft<string>(chatDraftKey(workbenchId, sessionId)) ?? "" : "");
     if (!sessionId) return;
@@ -386,12 +406,50 @@ export function ChatPanel({ workbenchId, workbenchName, onFilesChanged, sessionI
     }
   }
 
+  /**
+   * D-06 (ticket 22): a run with active simulations asks first whether to stop them too (default: keep them running);
+   * a run without any is cancelled at once. If its jobs can't be listed, it asks anyway ("may have"). Known limit: a
+   * simulation the run submits after an empty listing isn't asked about; the server's default keeps it running.
+   */
   async function cancel() {
     if (!live) return;
-    setLive({ ...live, state: "cancelling" });
+    setCancelNotice(null);
+    const runId = live.runId;
+    const found = await activeSimulations(runId).catch(() => "unknown" as const);
+    if (!isCurrent()) return;
+    if (found === "unknown" || found.length > 0) setAskStop({ runId, active: found === "unknown" ? "unknown" : found.length, ids: found === "unknown" ? [] : found });
+    else await sendCancel(runId, undefined);
+  }
+  /** Every page of the run's jobs (newest first, 200 a page), so older finished jobs can't hide an active one. */
+  async function activeSimulations(runId: string): Promise<string[]> {
+    const ids: string[] = [];
+    let cursor: string | undefined;
+    for (let page = 0; page < 50; page++) {
+      const jobs = await api.runJobs(workbenchId, runId, cursor);
+      for (const j of jobs) if (j.type === "simulation" && (j.status === "queued" || j.status === "running") && j.simulation_id) ids.push(j.simulation_id);
+      if (jobs.length < 200) return ids;
+      cursor = jobs.at(-1)!.id;
+    }
+    return ids;
+  }
+  async function chooseStop(stop: boolean | null) {
+    const ask = askStop;
+    setAskStop(null);
+    if (!ask || stop === null) return;
+    // Listening before the request is sent: a refusal can arrive on the stream before the cancel's own answer.
+    if (stop) for (const id of ask.ids) stopRequested.current.add(id);
+    await sendCancel(ask.runId, stop);
+  }
+  async function sendCancel(runId: string, cancelSimulations: boolean | undefined) {
+    setLive((l) => (l && l.runId === runId ? { ...l, state: "cancelling" } : l));
     try {
-      await api.cancelRun(live.runId);
+      const result = await api.cancelRun(runId, cancelSimulations);
       if (!isCurrent()) return;
+      for (const s of result.simulations ?? []) if (s.outcome === "cancel_requested") stopRequested.current.add(s.simulation_id);
+      const refused = (result.simulations ?? []).filter((s) => s.outcome === "not_cancellable").length;
+      const kept = (result.simulations ?? []).filter((s) => s.outcome === "kept_running").length;
+      if (refused) setCancelNotice(`${refused === 1 ? "1 simulation" : `${refused} simulations`} can't be stopped by the simulator and will finish.`);
+      else if (kept) setCancelNotice(`${kept === 1 ? "1 simulation keeps" : `${kept} simulations keep`} running.`);
     } catch (err) {
       if (!isCurrent()) return;
       // `run_terminal`: it finished on its own meanwhile; the stream delivers the final state.
@@ -547,6 +605,9 @@ export function ChatPanel({ workbenchId, workbenchName, onFilesChanged, sessionI
           {mentionOpen && (
             <MentionList id={listId} query={mention.query} results={results} state={pendingSearch ? "loading" : searchState} active={active} onPick={pickMention} onHover={setActive} />
           )}
+          <p role="status" className={cn("text-xs text-muted-foreground", cancelNotice ? "mb-1.5" : "sr-only")}>
+            {cancelNotice ?? ""}
+          </p>
           {sendError && (
             <p role="alert" className="mb-1.5 flex items-start gap-1.5 text-xs text-destructive">
               <CircleAlert className="mt-px size-3.5 shrink-0" aria-hidden />
@@ -580,7 +641,7 @@ export function ChatPanel({ workbenchId, workbenchName, onFilesChanged, sessionI
               className="max-h-40 min-h-10 min-w-0 flex-1 resize-y rounded-2xl border border-border/70 bg-background px-3.5 py-2.5 text-sm leading-relaxed outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
             />
             {live ? (
-              <Button type="button" variant="outline" size="sm" onClick={() => void cancel()} disabled={live.state === "cancelling"}>
+              <Button ref={cancelButton} type="button" variant="outline" size="sm" onClick={() => void cancel()} disabled={live.state === "cancelling" || askStop !== null}>
                 <Square aria-hidden />
                 {live.state === "cancelling" ? "Cancelling…" : "Cancel"}
               </Button>
@@ -595,6 +656,14 @@ export function ChatPanel({ workbenchId, workbenchName, onFilesChanged, sessionI
           <p id="chat-send-state" className={cn("text-[0.7rem]", waitingFor ? "text-muted-foreground" : "sr-only")}>
             {waitingFor ?? ""}
           </p>
+          <StopSimulationsDialog
+            active={askStop?.active ?? null}
+            onChoose={(stop) => void chooseStop(stop)}
+            onClosed={(event) => {
+              event.preventDefault();
+              (cancelButton.current?.isConnected ? cancelButton.current : composer.current)?.focus();
+            }}
+          />
           <CollisionDialog
             chip={asking}
             remaining={collisions.filter((c) => !deferred.has(c.key)).length}

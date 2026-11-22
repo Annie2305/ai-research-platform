@@ -94,6 +94,19 @@ The suite starts its own loopback mock and checks every declared response status
 with `npm run generate` after changing that contract. The mock returns synthetic fixtures and keeps runs in
 memory until deletion, expiry, or restart.
 
+### Simulations (ticket 22)
+
+The agent's `run_simulation`, `get_simulation_status` and `get_simulation_results` tools, and the `simulations` and
+`jobs` routes, record simulation jobs in PostgreSQL. The **job-worker** is the only simulator client: give it
+`SIMULATOR_URL`, `SIMULATOR_TOKEN` and `REDIS_URL` (Compose does). It reports the simulator's capabilities first;
+until then submissions answer `simulator_unavailable`. Outputs land in `/simulations/<simulation id>/` as workbench
+files, traced to the simulation run, its pinned inputs, the tool execution, the agent run and its snapshot.
+Cancelling an agent run keeps its simulations running unless the request says `{"cancel_simulations": true}` (D-06).
+
+The API tests in `simulations.test.ts` and `simulation-job-worker-process.test.ts` start the Python mock on loopback:
+they use `MOCK_SIMULATOR_PYTHON`, else `apps/mock-simulator/.venv/bin/python` (created as above), else `python3`,
+which needs the packages in `tests/simulator-contract/requirements.txt`.
+
 ### Models and agent configuration (ticket 13)
 
 Every run uses its workbench's saved **agent configuration snapshot** (model, tools, skills, parameters). The dev seed

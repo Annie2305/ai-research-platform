@@ -10,6 +10,8 @@ import type { File, FileVersion, Folder, FolderListing, Role, User, Workbench } 
 
 export { Conflict, Forbidden, NotFound, ValidationFailed } from "./errors.ts";
 import { Conflict, Forbidden, NotFound, ValidationFailed } from "./errors.ts";
+import { MockSimulations } from "./simulations.ts";
+import { MockWorkbenchEvents } from "./workbench-events.ts";
 import { ChatService, type Attachment } from "./chat.ts";
 
 /** Contract `Name` schema: 1..255 characters, no slash, backslash or NUL. */
@@ -35,7 +37,7 @@ interface StoredVersion {
   created_by: string;
   provenance: { kind: ProvenanceKind; ref: string | null };
 }
-type ProvenanceKind = "user" | "restore" | "copy";
+type ProvenanceKind = "user" | "restore" | "copy" | "simulation_run";
 interface StoredGrant {
   id: string;
   owner_workbench_id: string;
@@ -60,6 +62,10 @@ export interface StoreOptions {
 export class Store {
   /** Chat sessions and scripted agent runs (ticket 05). */
   readonly chat: ChatService;
+  /** Simulations and their jobs (ticket 22). */
+  readonly simulations: MockSimulations;
+  /** The workbench event stream (ticket 22): only simulations publish. */
+  readonly events = new MockWorkbenchEvents();
 
   constructor(options: StoreOptions = {}) {
     this.chat = new ChatService({
@@ -67,6 +73,19 @@ export class Store {
       stepMs: options.runStepMs ?? 120,
       attachments: (w, refs) => this.attachments(w, refs),
       readAttachment: (u, a) => this.readAttachment(u, a),
+    });
+    this.simulations = new MockSimulations({
+      roleOf: (u, w) => this.roleOf(u, w),
+      runContext: (r) => this.chat.runContext(r),
+      version: (w, id) => {
+        const v = this.versions.get(id);
+        return v && this.files.get(v.file_id)?.workbench_id === w ? { sha256: v.sha256 } : undefined;
+      },
+      writeOutput: (u, w, path, bytes, simulationId) => {
+        const v = this.writeFile(u, w, path, bytes, undefined, { kind: "simulation_run", ref: simulationId });
+        return { file_id: v.file_id!, version_id: v.id!, version: v.version!, size: v.size!, media_type: v.media_type!, sha256: v.sha256! };
+      },
+      publish: (w, type, data) => this.events.publish(w, type, data),
     });
   }
 
@@ -152,6 +171,10 @@ export class Store {
   addMember(workbenchId: string, userId: string, role: Role): void {
     this.members.get(workbenchId)!.set(userId, role);
   }
+  /** Test seam (no member routes in the mock yet). */
+  removeMember(workbenchId: string, userId: string): void {
+    this.members.get(workbenchId)?.delete(userId);
+  }
 
   private toWorkbench(userId: string, id: string): Workbench {
     const w = this.workbenches.get(id)!;
@@ -223,7 +246,7 @@ export class Store {
    * Saves a file at `path` (uploadFile, seed data): creates the file, or a new version when the path exists.
    * Missing folders along the path are created. Media type is sniffed, never taken from the client (ADR-017).
    */
-  writeFile(userId: string, workbenchId: string, path: string, bytes: Buffer, expectedVersion?: number): FileVersion {
+  writeFile(userId: string, workbenchId: string, path: string, bytes: Buffer, expectedVersion?: number, provenance: StoredVersion["provenance"] = { kind: "user", ref: null }): FileVersion {
     this.requireRole(userId, workbenchId, ["owner", "editor"]);
     const { folderId, name } = this.resolveFilePath(workbenchId, path, expectedVersion);
     let file = this.childFile(folderId, name);
@@ -231,7 +254,7 @@ export class Store {
       throw new Conflict("version_conflict", `expected version ${expectedVersion}, latest is ${file?.latest_version ?? 0}`);
     }
     file ??= this.newFile(workbenchId, folderId, name);
-    return this.appendVersion(file, bytes, userId, { kind: "user", ref: null });
+    return this.appendVersion(file, bytes, userId, provenance);
   }
 
   /** saveContent (PR-4.4): a new version only when `baseVersion` is still the latest, else `version_conflict`. */

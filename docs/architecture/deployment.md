@@ -11,7 +11,7 @@ Build images from the repository root. The API and web use the committed npm loc
 
 | Image | Dockerfile | Runs |
 |---|---|---|
-| **api** | `apps/api/Dockerfile` | One image, four commands. TypeScript runs through `tsx`, with no build step. The working directory is `/app/apps/api`; give commands with the absolute `tsx` path, because `node_modules/.bin` isn't on `PATH`:<br>• **api** (default `CMD`): `["/app/node_modules/.bin/tsx", "src/main.ts"]`. The platform API on 8080 and the content origin on 8081, as two listeners in one process.<br>• **agent-worker**: `["/app/node_modules/.bin/tsx", "src/agent-worker/main.ts"]`. Agent runs from the Redis queue.<br>• **job-worker**: `["/app/node_modules/.bin/tsx", "src/job-worker/main.ts"]`. Storage packing, cleanup and orphan GC, plus purging expired tokens and idempotency keys. The punderfill adapter will live here too.<br>• **migrate**: `["/app/node_modules/.bin/tsx", "src/cli/migrate.ts", "up"]`. A one-shot job (see [Migrations](#migrations)). |
+| **api** | `apps/api/Dockerfile` | One image, four commands. TypeScript runs through `tsx`, with no build step. The working directory is `/app/apps/api`; give commands with the absolute `tsx` path, because `node_modules/.bin` isn't on `PATH`:<br>• **api** (default `CMD`): `["/app/node_modules/.bin/tsx", "src/main.ts"]`. The platform API on 8080 and the content origin on 8081, as two listeners in one process.<br>• **agent-worker**: `["/app/node_modules/.bin/tsx", "src/agent-worker/main.ts"]`. Agent runs from the Redis queue.<br>• **job-worker**: `["/app/node_modules/.bin/tsx", "src/job-worker/main.ts"]`. Storage packing, cleanup and orphan GC, purging expired tokens and idempotency keys, and simulation jobs (ticket 22; the only Simulator Service client). The punderfill adapter will live here too.<br>• **migrate**: `["/app/node_modules/.bin/tsx", "src/cli/migrate.ts", "up"]`. A one-shot job (see [Migrations](#migrations)). |
 | **web** | `apps/web/Dockerfile` | `node apps/web/server.js`: the Next.js `output: "standalone"` server on 3000. It serves the UI and proxies same-origin `/api` requests to the API. |
 | **mock-simulator** | `apps/mock-simulator/Dockerfile` | `python -m mock_simulator`: development and CI only. Uses the pinned Python requirements and the platform OpenAPI document. Runs as `1000:1000` on the internal Compose `sim` network. |
 
@@ -53,7 +53,7 @@ per request by `app/api/[...path]/route.ts` and `proxy.ts` (`lib/api-backend.ts`
 | api | 8080 | Cluster-internal, reached by web only. The browser uses web's `/api` proxy. | `GET /healthz` → 200, or 503 when PostgreSQL is unreachable | Stateless; any number |
 | api, content origin | 8081 | Ingress, the **content origin**: a separate registrable domain (ADR-017, security-boundaries §5.1) | `GET /healthz` on 8081 → 200 | The same pods as api |
 | agent-worker | none | No inbound traffic | No HTTP endpoint. It logs `agent-worker started`; use process liveness. Runs hold leases, so a lost worker's runs fail as `worker_lost`. | Any number (`AGENT_WORKER_CONCURRENCY` runs each) |
-| job-worker | none | No inbound traffic | No HTTP endpoint. It logs `job-worker started`, then `storage metrics` after every pass. Safe to SIGKILL (AC-07). | 1 recommended |
+| job-worker | none | No inbound traffic | No HTTP endpoint. It logs `job-worker started`, then `storage metrics` after every pass. Safe to SIGKILL (AC-07); simulation jobs are leased, so another job-worker continues them. | 1 recommended |
 | migrate | none | No inbound traffic | Exit code 0 | One-shot |
 
 Ingress must allow request bodies of at least 50 MiB plus multipart overhead on the app origin (uploads). It must not
@@ -102,7 +102,10 @@ local/ci.
 |---|---|---|
 | `DEPLOYMENT_ENV`, `DATABASE_URL` (**secret**) | yes | |
 | `STORAGE_PACK_INTERVAL_MS` | no | Default 10000. |
-| `SIMULATOR_URL`, `SIMULATOR_TOKEN` (**secret** outside the synthetic Compose setup) | with Mock Simulator client | Compose supplies the mock URL and token. Ticket 22 implements the platform client. |
+| `SIMULATOR_URL`, `SIMULATOR_TOKEN` (**secret** outside the synthetic Compose setup) | for simulation jobs | The job-worker is the only Simulator Service client (ticket 22, ADR-024). `SIMULATOR_TOKEN` is required with `SIMULATOR_URL`. Without `SIMULATOR_URL`, simulation jobs stay queued and submissions answer `simulator_unavailable` until a job-worker has reported the simulator's capabilities. |
+| `REDIS_URL` | for workbench events | Simulation job status and committed outputs on the workbench event stream. Without it, nothing is published (clients re-list). |
+| `SIMULATION_POLL_INTERVAL_MS` | no | Default 1000 (≥ 100). Simulation pass interval: submit, forward cancels, poll, commit outputs. |
+| `SIMULATION_TIMEOUT_S` | no | Default 3600. Sent as `timeout_s` with every run; the platform gives up 120 s after it (`timeout`). |
 | Storage | see below | |
 
 ### mock-simulator (development and CI)
@@ -166,7 +169,7 @@ Company IT will most likely provide these as managed services. Compose runs loca
 | Dependency | Used by | Compose stand-in | Notes |
 |---|---|---|---|
 | PostgreSQL 17 | api, agent-worker, job-worker, migrate | `postgres:17.6-bookworm` | The system of record. Needs backups (Phase 6 gate). |
-| Redis 7 | api, agent-worker | `redis:7.4.5-bookworm` | The agent-run queue (BullMQ) and run event streams (ADR-008). Loss means losing queued runs and live streams, not records. |
+| Redis 7 | api, agent-worker, job-worker | `redis:7.4.5-bookworm` | The agent-run queue (BullMQ), run event streams (ADR-008) and workbench event streams (ticket 22). Loss means losing queued runs and live streams, not records. |
 | S3 | api, agent-worker, job-worker | SeaweedFS `chrislusf/seaweedfs:3.97` plus a one-shot `s3-init` job that creates the bucket | Unified File Storage (ADR-003). Pre-provision the bucket in production. |
 
 ## Auth: replacing dev auth with OIDC
