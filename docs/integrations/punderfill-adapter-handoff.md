@@ -53,7 +53,7 @@ What it must not do:
 
 **What the adapter needs to add** (names are proposals; none of these exist yet):
 
-- A backend selector, for example `SIMULATOR_BACKEND=http|punderfill` (default `http`, so Compose and CI keep the mock).
+- A backend selector, for example `SIMULATOR_KIND=http|punderfill` (default `http`, so Compose and CI keep the mock; not `SIMULATOR_BACKEND`, which is already the capabilities row key constant at `simulations.ts:26`).
 - For `punderfill`: the frontend URL, the S3 input and output locations, how the job-worker gets S3 access (workload identity or static keys; deployment.md open question 7), and the capabilities configuration (section 7).
 - A change to the check at `main.ts:34`: punderfill has no token, so `SIMULATOR_TOKEN` must not be required for that backend.
 - Validation of the new settings at start-up with `ConfigError` (exit 78), like the existing ones.
