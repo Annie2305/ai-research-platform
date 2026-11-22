@@ -178,6 +178,7 @@ These are data, not code. Each one becomes a pi-agent-core `AgentTool` whose `na
 ### `preset` tools
 
 - **Definition:** `{ base_tool: { tool_id, version }, fixed_arguments: object, input_schema }`. The base must be a `builtin` tool. `input_schema` must be a subset of the base schema with the fixed properties removed.
+- **Over `run_simulation`:** fixed `parameters` must satisfy the simulator's parameter schema (`Capabilities.parameters_schema` from `GET /v1/capabilities`, as the job-worker last recorded it) when the preset is registered, else `config_invalid`; with no recorded schema the preset is refused. Submission validates the merged parameters again (ticket 34).
 - **Call:**
   1. validate the arguments against the preset's `input_schema`,
   2. merge `fixed_arguments` over them (fixed values win),

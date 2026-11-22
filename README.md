@@ -271,7 +271,16 @@ would require a separate decision to ship licensed font assets; the current stac
 Domain Bundles use the same authoring/version/history routes with `kind: "bundle"`, `domain`, `name`, `description`,
 `version` and `manifest: { skills: [], tools: [], prompts: [], parameters?, limits? }`. Every reference must be
 approved and visible to the bundle scope; platform bundles cannot reference local or restricted platform items.
-Manifests contain no model or nested bundles. The real underfill content is delivered in ticket 34.
+Manifests contain no model or nested bundles.
+
+**Built-in bundles (ticket 34).** `apps/api/domain-bundles/<name>/bundle.json` (plus Markdown bodies) defines each
+platform-scope bundle and its skills, prompts and presets as data. The job-worker seeds them once the simulator has
+reported its parameter schema (log `domain bundles seeded`); re-seeding an unchanged version does nothing, and changed
+content at an existing version fails the seed, so give every change a new version. The `underfill` bundle (0.1.0) is
+**placeholder content** until ticket 35: a workflow skill, a `system` prompt drafted for review, three `message`
+templates, the file and simulation status/results tools, and two presets over `run_simulation`:
+`underfill_quick_preview` (`detail: summary`) and `underfill_detailed_run` (`detail: detailed`), from the Mock
+Simulator's parameter schema. `domain-boundary.test.ts` fails if a bundle identifier appears in platform code.
 
 An owner calls `POST /api/v1/workbenches/{id}/library/items/{itemId}/apply` with `{ version, draft? }`.
 It merges into the supplied unsaved draft or the current snapshot and returns `{ draft, base_etag }`; it saves nothing.
@@ -288,8 +297,10 @@ existing runs continue using copied item references (individual item withdrawal 
 
 Preset tools use those Library routes with `kind: "tool"`, `tool_kind: "preset"`, `name`, `description`, `version`,
 `base_tool: { tool_id, version }`, `fixed_arguments`, and `input_schema`. Owners/editors author local presets;
-Platform Admins register platform presets. The base must be an approved builtin (Phase 2: `mock_lookup`),
-never another preset or script. A preset inherits its base's permission, replay policy, timeout and output schema.
+Platform Admins register platform presets. The base must be an approved builtin, never another preset or script.
+A preset over `run_simulation` that fixes `parameters` is checked against the simulator's parameter schema (as the
+job-worker last read it from `GET /v1/capabilities`) when it is registered; before a job-worker has reported one,
+it is refused with `config_invalid`. A preset inherits its base's permission, replay policy, timeout and output schema.
 
 The input schema is a closed object excluding fixed properties and retaining all unfixed required fields.
 Supported narrowing uses recursive objects/arrays, matching types, tighter bounds, enum/const restrictions,
@@ -301,7 +312,8 @@ merged input. Duplicate exposed names, builtin shadowing, and withdrawn bases re
 The Phase 2 handler allowlist contains `mock_lookup` and the preset dispatcher; the eight production builtins
 and script dispatcher arrive with their implementation phases.
 
-D-09 limits are deployment settings. Set the **same values for API and agent-worker**, then restart both:
+D-09 limits are deployment settings. Set the **same values for API, agent-worker and job-worker** (it registers the
+built-in bundles; ticket 34), then restart all three:
 
 | Environment setting | Default |
 |---|---:|

@@ -94,6 +94,14 @@ export class SimulationWorker {
     this.log = o.log ?? (() => undefined);
   }
 
+  /**
+   * True once this process has read the capabilities from its configured simulator (not merely loaded a row a
+   * previous deployment or another endpoint left in `simulator_capabilities`). Built-in bundle seeding waits for it.
+   */
+  get capabilitiesReported(): boolean {
+    return this.capabilitiesAt > 0;
+  }
+
   /** Asks the simulator for its capabilities and records them for the API's submission checks. */
   async refreshCapabilities(force = false): Promise<SimulatorCapabilities | undefined> {
     if (!force && this.capabilities && Date.now() - this.capabilitiesAt < (this.o.capabilitiesTtlMs ?? 60_000)) return this.capabilities;

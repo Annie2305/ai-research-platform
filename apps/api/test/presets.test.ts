@@ -196,4 +196,14 @@ describe("preset Library and closed handlers (ADR-023, AC-20)", () => {
     definition.input_schema.properties.nested.properties.count.minimum = 0;
     expect(() => validatePreset(base, definition)).toThrow();
   });
+
+  it("format must equal the base's: a preset can't drop, introduce or change one (ticket 34)", () => {
+    const schema = (id: Record<string, unknown>, other: Record<string, unknown> = { type: "string" }) => ({ ...empty, properties: { id, other }, required: ["id"] });
+    const base = schema({ type: "string", format: "uuid" });
+    const preset = (input_schema: Record<string, unknown>) => ({ base_tool: { tool_id: "unused", version: "1.0.0" }, fixed_arguments: {}, input_schema });
+    expect(() => validatePreset(base, preset(schema({ type: "string", format: "uuid" })))).not.toThrow();
+    expect(() => validatePreset(base, preset(schema({ type: "string" })))).toThrow(); // dropped
+    expect(() => validatePreset(base, preset(schema({ type: "string", format: "email" })))).toThrow(); // changed
+    expect(() => validatePreset(base, preset(schema({ type: "string", format: "uuid" }, { type: "string", format: "date-time" })))).toThrow(); // introduced
+  });
 });

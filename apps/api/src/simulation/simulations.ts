@@ -83,7 +83,7 @@ function toJob(r: Row, viewer: string): Job {
 
 const ajv = new Ajv2020({ strict: false, allErrors: true, validateFormats: false });
 const validators = new Map<string, ReturnType<typeof ajv.compile>>();
-function parameterProblems(schema: Record<string, unknown>, parameters: unknown): string[] {
+export function parameterProblems(schema: Record<string, unknown>, parameters: unknown): string[] {
   const key = JSON.stringify(schema);
   let validate = validators.get(key);
   if (!validate) {

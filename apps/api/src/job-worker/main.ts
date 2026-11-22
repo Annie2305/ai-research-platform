@@ -10,6 +10,7 @@ import { WorkbenchEvents } from "../events/workbench-events.ts";
 import { Files } from "../files/files.ts";
 import { HttpSimulatorClient } from "../simulation/simulator.ts";
 import { SimulationWorker } from "../simulation/worker.ts";
+import { DomainBundleSeeder } from "../library/seed.ts";
 
 /**
  * job-worker entry point (component-architecture §1): storage packing, cleanup, orphan detection and GC, plus purging
@@ -17,6 +18,8 @@ import { SimulationWorker } from "../simulation/worker.ts";
  * Same image as the API: `tsx src/job-worker/main.ts`. Since ticket 22 it also runs simulation jobs: it is the only
  * Simulator Service client (`SIMULATOR_URL`, `SIMULATOR_TOKEN`; ADR-024) and publishes job status and simulation
  * outputs on the workbench event stream (`REDIS_URL`). Python jobs join it in Phase 5.
+ * Since ticket 34 it also seeds the built-in Domain Bundles (`apps/api/domain-bundles`) once the simulator has reported
+ * its parameter schema, which their presets are validated against.
  */
 const log: Log = (level, msg, fields = {}) => console.log(JSON.stringify({ level, msg, ...fields }));
 
@@ -67,6 +70,10 @@ const shutdown = (signal: string) => {
 
 // Simulation jobs poll faster than storage passes, so they run in their own loop. Without SIMULATOR_URL they wait.
 const redis = config.redisUrl ? createRedis(config.redisUrl, "job-worker-events") : undefined;
+
+// Built-in Domain Bundles (ticket 34): seeded once per process, after a simulation pass in which this process read the
+// configured simulator's capabilities (never on a row an earlier deployment left behind).
+const seeder = new DomainBundleSeeder(pool, log);
 const simulations = config.simulation ? (async (sim) => {
   const worker = new SimulationWorker({
     pool, files: new Files(pool, storage), simulator: new HttpSimulatorClient({ baseUrl: sim.url, token: sim.token }),
@@ -78,11 +85,12 @@ const simulations = config.simulation ? (async (sim) => {
     } catch (e) {
       log("error", "simulation pass failed", { error: (e as Error).message });
     }
+    await seeder.afterPass(worker.capabilitiesReported);
     if (stopping) break;
     await new Promise<void>(resolve => { wakeSimulations = resolve; setTimeout(resolve, sim.pollMs); });
   }
 })(config.simulation) : Promise.resolve();
-if (!config.simulation) log("warn", "SIMULATOR_URL is not set: simulation jobs stay queued");
+if (!config.simulation) log("warn", "SIMULATOR_URL is not set: simulation jobs stay queued and built-in Domain Bundles aren't seeded");
 process.once("SIGTERM", () => shutdown("SIGTERM"));
 process.once("SIGINT", () => shutdown("SIGINT"));
 

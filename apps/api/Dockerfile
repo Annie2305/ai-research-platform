@@ -29,6 +29,8 @@ COPY packages/agent-runtime/src packages/agent-runtime/src
 COPY apps/api/tsconfig.json apps/api/
 COPY apps/api/src apps/api/src
 COPY apps/api/migrations apps/api/migrations
+# Built-in Domain Bundles (ticket 34): data the job-worker seeds into the Library.
+COPY apps/api/domain-bundles apps/api/domain-bundles
 
 WORKDIR /app/apps/api
 # The image's `node` user, by number so Kubernetes `runAsNonRoot` can verify it.
