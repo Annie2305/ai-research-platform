@@ -14,6 +14,10 @@ Issues live as local markdown files under `.scratch/<feature-slug>/` in this rep
 
 Five triage roles (`needs-triage`, `needs-info`, `ready-for-agent`, `ready-for-human`, `wontfix`) plus `done` for finished tickets, recorded as a `Status:` line in each ticket file. Set `Status: done` in the same commit that finishes a ticket. See `docs/agents/triage-labels.md`.
 
+### Version control
+
+`main` changes only through a PR the Product Owner merges. Use one branch per phase during the MVP, mark phases with annotated tags, and never squash or rewrite merged history, because the docs cite commit hashes. Commit only your own paths. See `docs/agents/version-control.md`.
+
 ### Domain docs
 
 Single-context: the glossary is in spec v0.4 § Glossary, and the ADRs are in `docs/decisions/initial-adrs.md`. See `docs/agents/domain.md`.
