@@ -50,21 +50,62 @@ export function sniffMediaType(name: string, bytes: Buffer): string {
   return hasSignatureOf(claimed, bytes) ? claimed : "application/octet-stream";
 }
 
+/** Length of the magic-byte signature `mediaType` must start with (0 when it has none): all a check needs to read. */
+export function signatureLength(mediaType: string): number {
+  return SIGNATURES[mediaType]?.length ?? 0;
+}
+
+/** One satisfiable byte range, inclusive (RFC 9110 §14.1.2). */
+export interface ByteRange { start: number; end: number }
+
 /**
- * API-origin byte serving (ADR-017, security-boundaries §5.2): always an attachment,
- * nosniff, CSP sandbox, and active types downgraded to application/octet-stream.
+ * Reads a `Range` request header against a representation of `size` bytes. Only a single `bytes=` range is honoured:
+ * no header, an `If-Range` (no validator here could match it), several ranges or an unreadable value all give
+ * `undefined`, meaning "send the whole representation" (a server may ignore Range, RFC 9110 §14.2). A range that
+ * starts at or beyond the end is `"unsatisfiable"` (416).
  */
-export function sendFileBytesAsAttachment(res: ServerResponse, bytes: Buffer, mediaType: string, filename: string, sha256: string) {
+export function parseByteRange(range: string | undefined, size: number, ifRange?: string): ByteRange | "unsatisfiable" | undefined {
+  if (range === undefined || ifRange !== undefined) return undefined;
+  const m = /^\s*bytes\s*=\s*(\d*)\s*-\s*(\d*)\s*$/i.exec(range);
+  if (!m || (m[1] === "" && m[2] === "")) return undefined;
+  if (m[1] === "") {
+    const suffix = Number(m[2]);
+    if (suffix === 0 || size === 0) return "unsatisfiable";
+    return { start: Math.max(0, size - suffix), end: size - 1 };
+  }
+  const start = Number(m[1]);
+  if (m[2] !== "" && Number(m[2]) < start) return undefined; // invalid: ignored, like any unreadable Range
+  if (start >= size) return "unsatisfiable";
+  return { start, end: m[2] === "" ? size - 1 : Math.min(Number(m[2]), size - 1) };
+}
+
+/** API-origin attachment headers (ADR-017, security-boundaries §5.2), without the length. */
+export function attachmentHeaders(mediaType: string, filename: string, sha256: string): Record<string, string> {
   const safeType = ACTIVE_MEDIA_TYPES.has(mediaType) ? "application/octet-stream" : mediaType;
-  res.writeHead(200, {
+  return {
     "content-type": safeType,
-    "content-length": String(bytes.length),
     "content-disposition": `attachment; filename*=UTF-8''${encodeURIComponent(filename)}`,
     "x-content-type-options": "nosniff",
     "content-security-policy": "sandbox; default-src 'none'",
     "cache-control": "private, no-store",
     "cross-origin-resource-policy": "same-origin",
     "digest-sha256": sha256,
+  };
+}
+
+/**
+ * API-origin byte serving (ADR-017, security-boundaries §5.2): always an attachment,
+ * nosniff, CSP sandbox, and active types downgraded to application/octet-stream.
+ * `acceptRanges` advertises `Range` support (routes that honour it). With `part`, `bytes` are that slice of a
+ * `part.size`-byte version: 206 with `Content-Range`, still an attachment.
+ */
+export function sendFileBytesAsAttachment(res: ServerResponse, bytes: Buffer, mediaType: string, filename: string, sha256: string, options: { acceptRanges?: boolean; part?: { start: number; size: number } } = {}) {
+  const { part } = options;
+  res.writeHead(part ? 206 : 200, {
+    ...attachmentHeaders(mediaType, filename, sha256),
+    ...(options.acceptRanges || part ? { "accept-ranges": "bytes" } : {}),
+    "content-length": String(bytes.length),
+    ...(part ? { "content-range": `bytes ${part.start}-${part.start + bytes.length - 1}/${part.size}` } : {}),
   });
   res.end(bytes);
 }

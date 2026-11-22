@@ -5,7 +5,12 @@ import type { Files } from "./files.ts";
 
 export const FILE_TOOL_IDS = ["list_files", "read_file", "write_file", "search_files"] as const;
 export type FileToolId = typeof FILE_TOOL_IDS[number];
-export interface FileToolContext { files: Files; userId: string; workbenchId: string; runId?: string }
+export interface FileToolContext {
+  files: Files; userId: string; workbenchId: string; runId?: string;
+  /** Versions whose full SHA-256 this run has verified; shared by the run's file tools (AR-8.10, AR-8.16). Later
+   * `read_file` calls on them fetch only the requested range. Without it, every read verifies. */
+  verifiedVersions?: Set<string>;
+}
 const str = { type: "string" };
 const int = (minimum: number, maximum?: number) => ({ type: "integer", minimum, ...(maximum ? { maximum } : {}) });
 const parameters: Record<FileToolId, Record<string, unknown>> = {
@@ -42,20 +47,24 @@ export function fileTool(name: FileToolId, context?: FileToolContext): PlatformT
           // By file_id (pinned attachments, earlier reads) a deleted file's versions stay readable; by path only live files.
           const byId = args.file_id !== undefined;
           const file = await files.find(user, wb, args as { path?: string; file_id?: string }, byId);
-          const versions = await files.versions(user, file.id!, byId);
-          const version = args.version === undefined ? versions[0] : versions.find(v => v.version === args.version);
-          if (!version) throw new ApiProblem(404, "not_found", "Not found");
-          const read = await files.read(user, file.id!, version.id);
-          if (context.runId) await files.recordAgentRead(context.runId, wb, version.id!);
+          const { version } = await files.version(user, file.id!, args.version === undefined ? {} : { number: args.version as number }, byId);
+          // Only the requested range is fetched (audit #6). The whole version is verified by a streamed hash on its
+          // first read in this run; the run's later reads of it trust that check.
+          const verify = !context.verifiedVersions?.has(version.id!);
           const offset = (args.offset as number | undefined) ?? 0;
-          const end = Math.min(read.bytes.length, offset + ((args.max_bytes as number | undefined) ?? 65536));
+          const end = Math.max(offset, Math.min(version.size!, offset + ((args.max_bytes as number | undefined) ?? 65536)));
           let text: string;
           const textType = version.media_type?.startsWith("text/") || ["application/json", "image/svg+xml"].includes(version.media_type!);
           if (textType) {
             // Slices may bisect a multi-byte codepoint; the offsets always describe original bytes.
-            text = read.bytes.subarray(offset, end).toString("utf8");
-          } else text = `${version.media_type}, ${version.size} bytes (binary)`;
-          const truncated = textType && end < read.bytes.length;
+            text = (await files.readRange(user, file.id!, version.id!, offset, end - offset, verify)).bytes.toString("utf8");
+          } else {
+            if (verify) await files.verify(user, file.id!, version.id!);
+            text = `${version.media_type}, ${version.size} bytes (binary)`;
+          }
+          context.verifiedVersions?.add(version.id!);
+          if (context.runId) await files.recordAgentRead(context.runId, wb, version.id!);
+          const truncated = textType && end < version.size!;
           result = { file_id: file.id, version_id: version.id, version: version.version, media_type: version.media_type, size: version.size, sha256: version.sha256, offset, content: text, truncated, ...(truncated ? { next_offset: end } : {}) };
         } else if (name === "search_files") {
           const matches = await files.search(user, wb, args.query as string, (args.limit as number | undefined) ?? 20);

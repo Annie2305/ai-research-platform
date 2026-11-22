@@ -39,7 +39,7 @@ test("uploads a file into a folder without a page reload; re-uploading shows the
   const name = `${unique("upload")}.csv`;
 
   await uploadInto(page, "data", name, "a,b\n1,2\n");
-  await expect(page.getByRole("status").filter({ hasText: /^Uploaded / })).toHaveText(`Uploaded ${name} (v1) to /data.`);
+  await expect(page.getByRole("status").filter({ hasText: /^Uploaded / })).toHaveText(`Uploaded ${name} (v1) to /data in CoWoS-AP6.`);
   await expect(item(page, name)).toBeVisible();
   await expect(item(page, name)).toContainText(/v1$/);
   await expect(item(page, "sample.csv")).toBeVisible(); // siblings still listed
@@ -117,8 +117,11 @@ test("a viewer sees the tree but no upload or create-folder controls; the API re
 async function seedMoveCase(page: Page) {
   await openWorkbench(page, "CoWoS-AP6");
   const workbenchId = new URL(page.url()).pathname.split("/").pop()!;
-  const src = unique("src");
-  const dst = unique("dst");
+  // One shared prefix keeps the pair adjacent in a root listing that earlier specs have grown past the pane, so a drag
+  // between them never has to scroll one out of view.
+  const pair = unique("move");
+  const src = `${pair}-src`;
+  const dst = `${pair}-dst`;
   const file = `${unique("moved")}.txt`;
   const up = await page.request.post(`/api/v1/workbenches/${workbenchId}/files`, {
     multipart: { path: `/${src}/${file}`, file: { name: file, mimeType: "text/plain", buffer: Buffer.from("x") } },

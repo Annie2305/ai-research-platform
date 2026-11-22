@@ -1,0 +1,141 @@
+{
+  "$comment": "PLACEHOLDER CONTENT (ticket 34). The seeded platform-scope underfill Domain Bundle, built from the Product Owner's first content for ticket 35 (2026-11-18; not confidential). Ticket 35 is still open: the final skill text, the production preset parameters (engineering), the system prompt (drafted here for Product Owner review), and the C/E calculation and observation-point conventions. Every item is version 0.x and named '(placeholder)'. Preset parameters come from the Mock Simulator's parameter schema (GET /v1/capabilities: detail = summary | detailed). Seeded by the job-worker through apps/api/src/library/seed.ts; versions are immutable, so any content change needs a new version here.",
+  "skills": [
+    {
+      "skill_id": "underfill-simulation-workflows",
+      "version": "0.1.0",
+      "name": "Underfill simulation workflows (placeholder)",
+      "description": "PLACEHOLDER pending ticket 35: run a recipe, compare two recipes per pass, and compare a simulation with a static experiment.",
+      "body_md_file": "skills/underfill-simulation-workflows.md",
+      "allowed_tools": ["underfill_quick_preview", "underfill_detailed_run", "get_simulation_status", "get_simulation_results", "read_file"]
+    }
+  ],
+  "prompts": [
+    {
+      "prompt_id": "underfill-system",
+      "version": "0.1.0",
+      "name": "Underfill working rules (placeholder)",
+      "description": "PLACEHOLDER system prompt drafted for Product Owner review (ticket 35 supplied none).",
+      "prompt_kind": "system",
+      "body_file": "prompts/underfill-system.md",
+      "variables": []
+    },
+    {
+      "prompt_id": "underfill-run-recipe",
+      "version": "0.1.0",
+      "name": "Run a recipe (placeholder)",
+      "description": "PLACEHOLDER message template: simulate one recipe on exact layout and material versions and save the result.",
+      "prompt_kind": "message",
+      "body_file": "prompts/underfill-run-recipe.md",
+      "variables": ["recipe", "layout", "material"]
+    },
+    {
+      "prompt_id": "underfill-compare-recipes",
+      "version": "0.1.0",
+      "name": "Compare two recipes per pass (placeholder)",
+      "description": "PLACEHOLDER message template: compare two recipes' flow fronts at the same pass and observation point.",
+      "prompt_kind": "message",
+      "body_file": "prompts/underfill-compare-recipes.md",
+      "variables": ["first_recipe", "second_recipe"]
+    },
+    {
+      "prompt_id": "underfill-compare-experiment",
+      "version": "0.1.0",
+      "name": "Compare a run with an experiment (placeholder)",
+      "description": "PLACEHOLDER message template: compare a simulation with a static inspection at a matched observation point.",
+      "prompt_kind": "message",
+      "body_file": "prompts/underfill-compare-experiment.md",
+      "variables": ["simulation", "experiment"]
+    }
+  ],
+  "tools": [
+    {
+      "tool_id": "underfill_quick_preview",
+      "version": "0.1.0",
+      "name": "underfill_quick_preview",
+      "description": "PLACEHOLDER preset (ticket 35: Quick preview). Simulate a recipe with per-pass snapshots only (filled area and flow front after each pass). Give the exact layout, recipe and material file version IDs. Returns a simulation_id at once; poll get_simulation_status.",
+      "base_tool": { "tool_id": "run_simulation", "version": "1.0.0" },
+      "fixed_arguments": { "parameters": { "detail": "summary" } },
+      "input_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["inputs"],
+        "properties": {
+          "inputs": {
+            "type": "array",
+            "minItems": 3,
+            "maxItems": 3,
+            "description": "One layout, one dispensing recipe and one material properties file, each by exact version ID.",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["version_id", "name"],
+              "properties": {
+                "version_id": { "type": "string", "format": "uuid" },
+                "name": { "type": "string", "pattern": "^[A-Za-z0-9._-]{1,128}$", "enum": ["layout", "recipe", "material"] }
+              }
+            }
+          },
+          "label": { "type": "string", "minLength": 1, "maxLength": 200 }
+        }
+      }
+    },
+    {
+      "tool_id": "underfill_detailed_run",
+      "version": "0.1.0",
+      "name": "underfill_detailed_run",
+      "description": "PLACEHOLDER preset (ticket 35: Detailed run). Simulate a recipe with per-pass front distances, C/E ratios, fill percentage and void indicators, plus time-series data, for comparing recipes or reviewing against an experiment. Give the exact layout, recipe and material file version IDs. Returns a simulation_id at once; poll get_simulation_status.",
+      "base_tool": { "tool_id": "run_simulation", "version": "1.0.0" },
+      "fixed_arguments": { "parameters": { "detail": "detailed" } },
+      "input_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["inputs"],
+        "properties": {
+          "inputs": {
+            "type": "array",
+            "minItems": 3,
+            "maxItems": 3,
+            "description": "One layout, one dispensing recipe and one material properties file, each by exact version ID.",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["version_id", "name"],
+              "properties": {
+                "version_id": { "type": "string", "format": "uuid" },
+                "name": { "type": "string", "pattern": "^[A-Za-z0-9._-]{1,128}$", "enum": ["layout", "recipe", "material"] }
+              }
+            }
+          },
+          "label": { "type": "string", "minLength": 1, "maxLength": 200 }
+        }
+      }
+    }
+  ],
+  "bundle": {
+    "bundle_id": "underfill",
+    "version": "0.1.0",
+    "domain": "underfill",
+    "name": "Underfill (placeholder)",
+    "description": "PLACEHOLDER pending ticket 35. Underfill dispensing simulations: two simulation presets, a workflow skill, working rules and three message templates. All numbers in fixtures are synthetic.",
+    "manifest": {
+      "skills": [{ "skill_id": "underfill-simulation-workflows", "version": "0.1.0" }],
+      "tools": [
+        { "tool_id": "list_files", "version": "1.0.0" },
+        { "tool_id": "read_file", "version": "1.0.0" },
+        { "tool_id": "write_file", "version": "1.0.0" },
+        { "tool_id": "search_files", "version": "1.0.0" },
+        { "tool_id": "get_simulation_status", "version": "1.0.0" },
+        { "tool_id": "get_simulation_results", "version": "1.0.0" },
+        { "tool_id": "underfill_quick_preview", "version": "0.1.0" },
+        { "tool_id": "underfill_detailed_run", "version": "0.1.0" }
+      ],
+      "prompts": [
+        { "prompt_id": "underfill-system", "version": "0.1.0" },
+        { "prompt_id": "underfill-run-recipe", "version": "0.1.0" },
+        { "prompt_id": "underfill-compare-recipes", "version": "0.1.0" },
+        { "prompt_id": "underfill-compare-experiment", "version": "0.1.0" }
+      ]
+    }
+  }
+}

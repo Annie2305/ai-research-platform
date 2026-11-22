@@ -74,7 +74,7 @@ test("cancels a running reply; the run ends as cancelled with an interruption no
 
 test("resumes from the last event cursor after the connection drops", async ({ page }) => {
   const streams: Request[] = [];
-  page.on("request", (r) => r.url().includes("/events") && streams.push(r));
+  page.on("request", (r) => /\/agent-runs\/[^/]+\/events/.test(r.url()) && streams.push(r));
   await newChat(page);
   await send(page, "Check the folders /drop");
   await expectFinished(page);

@@ -6,7 +6,7 @@
 | **Commit** | `420f2f7` (branch `feat/phase-3-storage`, after the Phase 3 exit) |
 | **Scope** | Whole repo, deepest in the Phase 3 code: `apps/api` storage, content tokens, lineage, files, chat admission, job-worker; the web proxy config and PDF viewer |
 | **Checks run** | Phase 3 exit check at this commit (typecheck, lint, `npm test`, API suite on S3, mock and real E2E, Compose SIGKILL, web build, `npm audit --omit=dev`): all passed. Finding 3 was confirmed with `EXPLAIN`. The Compose bucket job was run twice to confirm it is safe to re-run. No code was changed. |
-| **Status** | Open (2026-11-16). Ticketed the same day: tickets 46, 47, 48 and an item on ticket 25. See [Routing](#routing). **Fixed:** #1, #5, #9, #11, #12, #14, #15 (ticket 46, 2026-11-16). **Open:** #2, #6, #7, #8 (47), #3, #4 (48), #10 (25), #13 (no ticket). |
+| **Status** | Open (2026-11-16). Ticketed the same day: tickets 46, 47, 48 and an item on ticket 25. See [Routing](#routing). **Fixed:** #1, #5, #9, #11, #12, #14, #15 (ticket 46, 2026-11-16); #2, #6, #7, #8 (ticket 47, 2026-11-19); #3, #4 (ticket 48, 2026-11-19). **Open:** #10 (25), #13 (no ticket). |
 | **Previous audit** | [2026-11-14](../archive/2026-11-14-ponytail-audit.md): closed, all 13 findings fixed. |
 
 **What this repo does:** A research workbench platform. Researchers chat with an AI agent, manage files (upload, edit, version, preview), and trace how each file was made. A Next.js web app talks to a Fastify API with PostgreSQL, Redis and S3; an agent-worker runs the AI and a job-worker packs small files into S3.

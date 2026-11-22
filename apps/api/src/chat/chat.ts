@@ -170,16 +170,33 @@ export class Chat {
     return rows.map(toSession);
   }
 
-  async createSession(userId: string, workbenchId: string, title: string | undefined): Promise<Session> {
+  /**
+   * Idempotency-Key hooks (ticket 38): `guard` inside the insert's transaction; `committed` once it has committed, so a
+   * failing follow-up read is stored as the key's result instead of letting a retry create a second session.
+   */
+  async createSession(
+    userId: string, workbenchId: string, title: string | undefined,
+    hooks: { guard?: (tx: Queryable) => Promise<void>; committed?: () => void } = {},
+  ): Promise<Session> {
     await authorize(this.pool, userId, workbenchId, "session.create");
     const id = uuidv7();
-    await this.pool.query("INSERT INTO chat_sessions (id, workbench_id, user_id, title) VALUES ($1, $2, $3, $4)", [
-      id,
-      workbenchId,
-      userId,
-      sessionTitle(title),
-    ]);
+    await inTransaction(this.pool, async (tx) => {
+      await hooks.guard?.(tx);
+      await tx.query("INSERT INTO chat_sessions (id, workbench_id, user_id, title) VALUES ($1, $2, $3, $4)", [id, workbenchId, userId, sessionTitle(title)]);
+    });
+    hooks.committed?.();
     return this.getSession(userId, id);
+  }
+
+  /** The access check createSession makes (for replays). */
+  async authorizeCreateSession(userId: string, workbenchId: string): Promise<void> {
+    await authorize(this.pool, userId, workbenchId, "session.create");
+  }
+
+  /** The access checks sendMessage makes before admission (the caller's live session, `agent.run`); for replays. */
+  async authorizeSend(userId: string, sessionId: string): Promise<void> {
+    const s = await this.ownSession(this.pool, userId, sessionId);
+    await authorize(this.pool, userId, s.workbench_id, "agent.run");
   }
 
   async getSession(userId: string, sessionId: string): Promise<Session> {
@@ -242,12 +259,17 @@ export class Chat {
    * committed transcript entry; then the run goes onto the agent queue. If the queue can't be reached, the run is
    * failed (`internal`) so the session isn't left blocked, and the caller gets a retryable error.
    */
-  async sendMessage(userId: string, sessionId: string, text: string, requestId: string, fileRefs: string[] = []): Promise<AgentRun> {
+  async sendMessage(
+    userId: string, sessionId: string, text: string, requestId: string, fileRefs: string[] = [],
+    /** Idempotency-Key hooks (ticket 38): `guard` inside the transaction; `committed` once the run and message are durable. */
+    hooks: { guard?: (tx: Queryable) => Promise<void>; committed?: () => void } = {},
+  ): Promise<AgentRun> {
     if (!text.trim()) throw validationFailed("text must not be blank", { field: "text" });
     const refs = [...new Set(fileRefs)];
     if (refs.some((r) => !isUuid(r))) throw validationFailed("file_refs must be file version IDs", { field: "file_refs" });
     const run = await inTransaction(this.pool, async (tx) => {
       const s = await this.ownSession(tx, userId, sessionId, true);
+      await hooks.guard?.(tx);
       await tx.query("SELECT id FROM workbenches WHERE id=$1 FOR UPDATE", [s.workbench_id]);
       await authorize(tx, userId, s.workbench_id, "agent.run");
       const active = await tx.query("SELECT 1 FROM agent_runs WHERE session_id = $1 AND status IN ('queued', 'running')", [sessionId]);
@@ -257,8 +279,8 @@ export class Chat {
       // Attachments must be versions of files in this session's workbench; a guessed ID from elsewhere is refused
       // without saying whether it exists.
       const attachments = refs.length ? (await tx.query<Attachment>(
-        `SELECT v.id AS version_id, v.file_id, v.version, f.name, rtrim(p.path,'/') || '/' || f.name AS path, v.media_type, v.size, v.sha256
-         FROM file_versions v JOIN files f ON f.id=v.file_id JOIN folder_paths p ON p.id=f.folder_id
+        `SELECT v.id AS version_id, v.file_id, v.version, f.name, rtrim(folder_path(f.folder_id),'/') || '/' || f.name AS path, v.media_type, v.size, v.sha256
+         FROM file_versions v JOIN files f ON f.id=v.file_id
          WHERE v.id = ANY($1::uuid[]) AND v.workbench_id=$2 AND f.deleted_at IS NULL`, [refs, s.workbench_id])).rows : [];
       if (attachments.length !== refs.length) throw validationFailed("file_refs must be versions of live files in this workbench", { field: "file_refs" });
       attachments.sort((a, b) => refs.indexOf(a.version_id) - refs.indexOf(b.version_id));
@@ -336,6 +358,7 @@ export class Chat {
       }
       return this.readRun(tx, runId);
     });
+    hooks.committed?.();
     try {
       await enqueueAgentRun(this.queue, run.id);
     } catch (e) {
@@ -350,16 +373,22 @@ export class Chat {
   }
 
   /** Idempotently request cancellation; the worker polls PostgreSQL if Redis pub/sub is missed. */
-  async cancelRun(userId: string, runId: string): Promise<AgentRun> {
+  /**
+   * `alsoInTransaction` runs after the run's cancel request is recorded, in the same transaction (D-06: stopping the
+   * run's simulations too; component-architecture §4.2).
+   */
+  async cancelRun(userId: string, runId: string, alsoInTransaction?: (tx: pg.PoolClient) => Promise<void>): Promise<AgentRun> {
+    // The access check runs before the transaction, so the transaction never waits for a second pool connection.
+    const run = await this.ownRun(userId, runId);
+    if (TERMINAL.includes(run.status)) throw new ApiProblem(409, "run_terminal", "The run has already finished");
     const result = await inTransaction(this.pool, async (tx) => {
-      const run = await this.ownRun(userId, runId);
-      if (TERMINAL.includes(run.status)) throw new ApiProblem(409, "run_terminal", "The run has already finished");
       const { rows } = await tx.query<RunRow>(
         `UPDATE agent_runs SET cancel_requested_at = COALESCE(cancel_requested_at, now())
          WHERE id = $1 AND status IN ('queued', 'running') RETURNING *`,
         [runId],
       );
       if (!rows[0]) throw new ApiProblem(409, "run_terminal", "The run has already finished");
+      await alsoInTransaction?.(tx);
       return rows[0];
     });
     if (this.redis) await this.redis.publish(`run-control:${runId}`, "cancel").catch(() => undefined);

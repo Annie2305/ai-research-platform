@@ -10,6 +10,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { ApiRequestError, api } from "@/lib/api";
 import { openContextMenuFromKeyboard } from "@/lib/context-menu-key";
+import { clearAttachments } from "@/lib/chat-attachments";
 import { chatDraftKey, clearDraft } from "@/lib/drafts";
 import { cn } from "@/lib/utils";
 
@@ -139,6 +140,7 @@ export function ChatThreads({ workbenchId, canWrite, activeSessionId, onSelect, 
           onDeleted={() => {
             setDialog(null);
             clearDraft(chatDraftKey(workbenchId, dialog.session.id!));
+            clearAttachments(workbenchId, dialog.session.id!);
             onDeleted(dialog.session.id!);
             setReload((n) => n + 1);
           }}

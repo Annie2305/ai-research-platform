@@ -6,7 +6,7 @@
 | **Status** | Phase 0 deliverable. Accepted with spec v0.4 (signed off 2026-11-13). Changes go through an ADR. |
 | **Date** | 2026-11-13 |
 | **Resolves** | Review findings R-14, R-15, R-16, R-17, R-18 (see [review resolution](./review-resolution.md)) |
-| **Related ADRs** | ADR-007, ADR-009, ADR-010, ADR-016, ADR-017, ADR-018, ADR-020, ADR-023 |
+| **Related ADRs** | ADR-007, ADR-009, ADR-010, ADR-016, ADR-017, ADR-018, ADR-020, ADR-023, ADR-024 |
 
 This document states the trust model, the boundaries that enforce it, and the one risk that has been knowingly accepted (**RA-01**). If anything in another document contradicts it, this document takes precedence until the conflict is resolved by ADR.
 
@@ -22,7 +22,7 @@ This document states the trust model, the boundaries that enforce it, and the on
 | Python code passed to `run_python` | **Untrusted** | It's written by the LLM and may be shaped by injected content |
 | `script` tool code (ADR-023) | **Untrusted** | It's written by a user. It runs only in the CPU sandbox, like `run_python` code. |
 | Workbench-scope skill, prompt and tool-description text (ADR-023) | Trusted **only within its own workbench** | Authored by that workbench's owners and editors, and enabled only by an owner's snapshot save. It never reaches another workbench's agent. |
-| Simulator Service responses | Semi-trusted | It's an authenticated internal service, but responses are still schema-validated and size-limited |
+| Simulator Service responses | Semi-trusted | It's an authenticated internal service. The job-worker's client casts JSON responses to the generated types without a runtime schema check (the AC-14 suite validates the mock's responses in CI). At run time it checks artefact sizes from the manifest (per artefact and per run) before downloading, stops reading past the declared size, and verifies each artefact's SHA-256 |
 | Platform services (API, agent-worker, job-worker) | Trusted | They hold credentials, so they must never execute untrusted code |
 | Sandbox Manager | Trusted to control the container runtime; holds **no** application credentials | ADR-016, RA-01 |
 
@@ -79,16 +79,16 @@ Each process holds only the credentials it needs, and each network carries only 
 | web | `edge` | — | anything |
 | api (app and content-origin listeners) | `edge`, `app` | PostgreSQL, Redis, object storage, lineage redaction key, session signing key | LLM keys, Sandbox Manager token, Simulator token |
 | agent-worker | `app` | PostgreSQL, Redis, LLM provider keys (via secret store) | object-storage write keys beyond the storage adapter's needs, Sandbox Manager token, runtime socket |
-| job-worker | `app`, `sim`, `sandbox-control` | PostgreSQL, Redis, object storage, Simulator Service token, Sandbox Manager token | LLM keys, runtime socket |
+| job-worker | `app`, `sim`, `sandbox-control` | PostgreSQL, Redis, object storage, Simulator Service token (the Mock Simulator's; punderfill uses NetworkPolicy, ADR-024), Sandbox Manager token | LLM keys, runtime socket |
 | **sandbox-manager** | `sandbox-control` **only** | **Verifier** for the job-worker token, and the container runtime socket (RA-01) | **DB, S3, Redis, LLM or any application credential** |
 | sandbox container | **none** (`network_mode: none`) | nothing | everything |
-| mock-simulator (later: Simulator Service) | `sim` | Verifier for the job-worker token | platform credentials |
+| mock-simulator | `sim` | Verifier for the job-worker token | platform credentials |
 | postgres, redis, object storage | `app` | — | — |
 
 **Compose network rules:**
 - `sandbox-control`, `sim` and `app` are declared `internal: true`, so they have no external connectivity.
 - Only `edge` publishes host ports.
-- The Phase 6 Kubernetes NetworkPolicies must implement the same matrix.
+- The Phase 6 Kubernetes NetworkPolicies must preserve these platform access boundaries. The punderfill hop follows §6.
 
 ## 4. CPU sandbox boundary (ADR-016)
 
@@ -218,11 +218,10 @@ The platform assigns the stored media type from extension and content sniffing. 
 
 ---
 
-## 6. Simulator boundary (ADR-018, resolves R-17)
+## 6. Simulator boundary (ADR-018 and ADR-024, resolves R-17)
 
-- The Simulator Service accepts requests only with the job-worker's bearer token (`securitySchemes.serviceToken` in [simulator-service.openapi.yaml](../api/simulator-service.openapi.yaml)). In production, mTLS **or** the token, whichever IT approves.
-- Network: the Simulator Service is reachable only from the job-worker (`sim` network in Compose, NetworkPolicy in Phase 6). The Simulator Worker (GPU) is reachable only from the Simulator Service.
-- The Mock Simulator enforces the same authentication, so AC-14 covers it.
+- The Mock Simulator requires the job-worker's bearer token except on health (`securitySchemes.serviceToken` in [simulator-service.openapi.yaml](../api/simulator-service.openapi.yaml)). The internal Compose `sim` network allows only the job-worker and the mock. AC-14 covers token enforcement.
+- In production the punderfill frontend is a private ClusterIP. Kubernetes NetworkPolicy allows the job-worker as the only platform caller and the service has no public ingress. Vendor GPU worker traffic is internal to punderfill.
 - The simulator holds no platform credentials. Inputs are pushed to it and outputs are pulled from it (AR-12.6).
 - Simulator workloads never run in the CPU sandbox, and sandbox workloads never run on the GPU pool.
 

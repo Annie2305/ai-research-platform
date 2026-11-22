@@ -11,7 +11,7 @@ import { inTransaction } from "../db/pool.ts";
 import { authorize } from "../workbench/authorization.ts";
 import { loadLibraryCaps, type LibraryCaps } from "./caps.ts";
 
-import { presetBase, type PresetDefinition } from "./presets.ts";
+import { checkPresetSimulatorParameters, presetBase, type PresetDefinition } from "./presets.ts";
 
 type Db = Pick<pg.Pool, "query"> | Pick<pg.PoolClient, "query">;
 type Kind = "skill" | "prompt" | "tool" | "bundle";
@@ -165,16 +165,17 @@ export class Library {
     if (count >= this.caps.itemsMax) throw new ApiProblem(422, "config_invalid", "Workbench Library item quota reached", { used_items: count, max_items: this.caps.itemsMax });
   }
 
-  private async insertVersion(db: Db, p: Principal, identity: Identity, input: ItemInput) {
+  private async insertVersion(db: Db, createdBy: string | null, identity: Identity, input: ItemInput) {
     this.validate(input);
     if (input.kind !== identity.kind) throw validationFailed("A Library Item's kind cannot change");
     try {
       if (input.kind === "tool") {
         const base = await presetBase(db, input as PresetDefinition);
+        await checkPresetSimulatorParameters(db, input as PresetDefinition);
         await db.query(
           `INSERT INTO tool_definitions(tool_id,version,kind,owner_workbench_id,name,description,input_schema,output_schema,required_permission,replay,timeout_ms,status,created_by,base_tool_id,base_tool_version,fixed_arguments)
            VALUES($1,$2,'preset',$3,$4,$5,$6::jsonb,$7::jsonb,$8,$9,$10,'approved',$11,$12,$13,$14::jsonb)`,
-          [identity.item_id,input.version,identity.owner_workbench_id,input.name,input.description,JSON.stringify(input.input_schema),JSON.stringify(base.output_schema),base.required_permission,base.replay,base.timeout_ms,p.id,input.base_tool!.tool_id,input.base_tool!.version,JSON.stringify(input.fixed_arguments)],
+          [identity.item_id,input.version,identity.owner_workbench_id,input.name,input.description,JSON.stringify(input.input_schema),JSON.stringify(base.output_schema),base.required_permission,base.replay,base.timeout_ms,createdBy,input.base_tool!.tool_id,input.base_tool!.version,JSON.stringify(input.fixed_arguments)],
         );
       } else if (input.kind === "bundle") {
         const manifest = input.manifest!;
@@ -198,7 +199,7 @@ export class Library {
         await db.query(
           `INSERT INTO domain_bundles(bundle_id,version,owner_workbench_id,domain,name,description,manifest,manifest_sha256,status,created_by)
            VALUES($1,$2,$3,$4,$5,$6,$7::jsonb,$8,'approved',$9)`,
-          [identity.item_id,input.version,identity.owner_workbench_id,input.domain,input.name,input.description,JSON.stringify(manifest),createHash("sha256").update(canonical(manifest)).digest("hex"),p.id],
+          [identity.item_id,input.version,identity.owner_workbench_id,input.domain,input.name,input.description,JSON.stringify(manifest),createHash("sha256").update(canonical(manifest)).digest("hex"),createdBy],
         );
       } else if (input.kind === "skill") {
         const skill = { skillId: identity.item_id, version: input.version, body: input.body_md!, resources: input.text_resources ?? {} };
@@ -207,14 +208,14 @@ export class Library {
         await db.query(
           `INSERT INTO skills(skill_id,version,owner_workbench_id,name,description,body_md,text_resources,allowed_tools,content_sha256,rendered_bytes,status,created_by)
            VALUES($1,$2,$3,$4,$5,$6,$7::jsonb,$8,$9,$10,'approved',$11)`,
-          [identity.item_id,input.version,identity.owner_workbench_id,input.name,input.description,input.body_md,JSON.stringify(input.text_resources ?? {}),input.allowed_tools ?? [],skillContentSha256(skill),bytes,p.id],
+          [identity.item_id,input.version,identity.owner_workbench_id,input.name,input.description,input.body_md,JSON.stringify(input.text_resources ?? {}),input.allowed_tools ?? [],skillContentSha256(skill),bytes,createdBy],
         );
       } else {
         const prompt = { promptId: identity.item_id, version: input.version, kind: input.prompt_kind!, body: input.body!, variables: input.variables ?? [] };
         await db.query(
           `INSERT INTO prompts(prompt_id,version,owner_workbench_id,name,description,kind,body,variables,content_sha256,status,created_by)
            VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,'approved',$10)`,
-          [identity.item_id,input.version,identity.owner_workbench_id,input.name,input.description,prompt.kind,prompt.body,prompt.variables,promptContentSha256(prompt),p.id],
+          [identity.item_id,input.version,identity.owner_workbench_id,input.name,input.description,prompt.kind,prompt.body,prompt.variables,promptContentSha256(prompt),createdBy],
         );
       }
     } catch (e) {
@@ -232,14 +233,14 @@ export class Library {
       if (workbenchId) { await authorize(tx, p.id, workbenchId, "library.write"); await this.quota(tx, workbenchId); }
       const identity: Identity = { item_id: workbenchId ? `${input.kind === "skill" ? "ws" : input.kind === "bundle" ? "wb" : input.kind === "tool" ? "wt" : "wp"}_${uuidv7().replace(/-/g, "")}` : (input.kind === "tool" ? `pt_${uuidv7().replace(/-/g, "")}` : `${input.kind}-${uuidv7()}`), kind: input.kind, owner_workbench_id: workbenchId, forked_from: null };
       await tx.query("INSERT INTO library_items(item_id,kind,owner_workbench_id,created_by) VALUES($1,$2,$3,$4)", [identity.item_id,identity.kind,workbenchId,p.id]);
-      return this.insertVersion(tx, p, identity, input);
+      return this.insertVersion(tx, p.id, identity, input);
     });
   }
 
   async createVersion(p: Principal, itemId: string, input: ItemInput) {
     return inTransaction(this.pool, async (tx) => {
       const identity = await this.identity(tx, p, itemId, true);
-      return this.insertVersion(tx, p, identity, input);
+      return this.insertVersion(tx, p.id, identity, input);
     });
   }
 
@@ -257,8 +258,33 @@ export class Library {
       await this.quota(tx, workbenchId);
       const identity: Identity = { item_id: `${source.kind === "skill" ? "ws" : source.kind === "tool" ? "wt" : "wp"}_${uuidv7().replace(/-/g, "")}`, kind: source.kind, owner_workbench_id: workbenchId, forked_from: { item_id: itemId, version } };
       await tx.query("INSERT INTO library_items(item_id,kind,owner_workbench_id,forked_from,created_by) VALUES($1,$2,$3,$4::jsonb,$5)", [identity.item_id,identity.kind,workbenchId,JSON.stringify(identity.forked_from),p.id]);
-      return this.insertVersion(tx, p, identity, { ...content, kind: source.kind, version: "1.0.0" } as ItemInput);
+      return this.insertVersion(tx, p.id, identity, { ...content, kind: source.kind, version: "1.0.0" } as ItemInput);
     });
+  }
+
+  /**
+   * Deploy-time seeding of a platform-scope version from version-controlled data (`library/seed.ts`, ticket 34),
+   * with the same validation as an admin registration and no creator. An existing version with the same content is
+   * left alone (`unchanged`); different content at an existing version is an error, because versions are immutable.
+   */
+  async seedPlatformVersion(db: Db, itemId: string, input: ItemInput): Promise<"inserted" | "unchanged"> {
+    this.validate(input);
+    const existing = (await db.query<Identity>("SELECT * FROM library_items WHERE item_id = $1", [itemId])).rows[0];
+    if (existing && (existing.kind !== input.kind || existing.owner_workbench_id !== null)) {
+      throw new Error(`Library item ${itemId} already exists as a ${existing.owner_workbench_id ? "workbench" : "platform"} ${existing.kind}`);
+    }
+    const identity: Identity = existing ?? { item_id: itemId, kind: input.kind, owner_workbench_id: null, forked_from: null };
+    let current;
+    try { current = await this.readVersion(db, identity, input.version); }
+    catch (e) { if (!(e instanceof ApiProblem && e.status === 404)) throw e; }
+    if (!current) {
+      await this.insertVersion(db, null, identity, input);
+      return "inserted";
+    }
+    if (canonical(seedContent(current as unknown as Record<string, unknown>)) !== canonical(seedContent(input as unknown as Record<string, unknown>))) {
+      throw new Error(`Library item ${itemId} ${input.version} differs from the seeded data; versions are immutable, so give the change a new version`);
+    }
+    return "unchanged";
   }
 
   async withdraw(p: Principal, itemId: string, version: string) {
@@ -272,4 +298,13 @@ export class Library {
       return this.readVersion(tx, identity, version);
     });
   }
+}
+
+/** The fields a seeded version is compared on, from an `ItemInput` or a stored version (`readVersion`). */
+function seedContent(v: Record<string, unknown>) {
+  const common = { kind: v.kind, name: v.name, description: v.description, version: v.version };
+  if (v.kind === "skill") return { ...common, body_md: v.body_md, text_resources: v.text_resources ?? {}, allowed_tools: v.allowed_tools ?? [] };
+  if (v.kind === "prompt") return { ...common, prompt_kind: v.prompt_kind, body: v.body, variables: v.variables ?? [] };
+  if (v.kind === "tool") return { ...common, tool_kind: v.tool_kind, base_tool: v.base_tool, fixed_arguments: v.fixed_arguments, input_schema: v.input_schema };
+  return { ...common, domain: v.domain, manifest: v.manifest };
 }

@@ -156,19 +156,19 @@ The sandbox execution node carries `code_sha256`, `image_digest`, `python_versio
 ## run_simulation
 
 - **Input:** `{ inputs: [{ version_id: uuid, name: string }], parameters: object (validated against the simulator's parameter schema from GET /v1/capabilities), label?: string }`
-- **Behaviour:** Creates a `simulation` job and returns immediately. Asynchronous by design (owner decision E).
+- **Behaviour:** Creates a `simulation` job and returns immediately. Asynchronous by design (owner decision E). Inputs are exact versions of this workbench's files, pinned with their SHA-256 (another workbench's version is `not_found`). The schema and accepted input names come from the capabilities the job-worker last reported (`simulator_unavailable` until it has; ticket 22). Outputs go to `/simulations/<simulation_id>/`. A run whose cancellation was requested submits nothing (`run_terminal`).
 - **Output:** `{ simulation_id, job_id, status: "queued" }`
 - **Lineage:** tool_execution `invoked` simulation_run; simulation_run `used` inputs.
 
 ## get_simulation_status
 
 - **Input:** `{ simulation_id: uuid }`
-- **Output:** `{ simulation_id, status: queued|running|succeeded|failed|cancelled, progress?: 0..1, simulator_version?, error?: { category, code, message } }`
+- **Output:** `{ simulation_id, status: queued|running|succeeded|failed|cancelled, progress?: 0..1, simulator_version?, error?: { category, code, message }, cancel_status?: pending|accepted|rejected }`. `error` only when failed (for example `simulator_failure`/`solver_diverged`, `timeout`/`timeout`, `infrastructure`/`job_lost`).
 
 ## get_simulation_results
 
 - **Input:** `{ simulation_id: uuid }`
-- **Output:** `{ simulation_id, simulator_version, outputs: [{ path, file_id, version_id, media_type, size }] }`. Returns `validation_failed` if the simulation hasn't succeeded.
+- **Output:** `{ simulation_id, simulator_version, outputs: [{ path, file_id, version_id, version, media_type, size, sha256 }] }`. Returns `validation_failed` if the simulation hasn't succeeded.
 - **Lineage:** each output file_version `generated_by` simulation_run (recorded at commit time by the job-worker).
 
 ## Library-defined tools (ADR-023)
@@ -178,6 +178,7 @@ These are data, not code. Each one becomes a pi-agent-core `AgentTool` whose `na
 ### `preset` tools
 
 - **Definition:** `{ base_tool: { tool_id, version }, fixed_arguments: object, input_schema }`. The base must be a `builtin` tool. `input_schema` must be a subset of the base schema with the fixed properties removed.
+- **Over `run_simulation`:** fixed `parameters` must satisfy the simulator's parameter schema (`Capabilities.parameters_schema` from `GET /v1/capabilities`, as the job-worker last recorded it) when the preset is registered, else `config_invalid`; with no recorded schema the preset is refused. Submission validates the merged parameters again (ticket 34).
 - **Call:**
   1. validate the arguments against the preset's `input_schema`,
   2. merge `fixed_arguments` over them (fixed values win),

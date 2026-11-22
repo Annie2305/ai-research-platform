@@ -105,9 +105,28 @@ export function AppShell({ userId, topBar, actions = [], explorer, threads, view
     storage: safeStorage,
   });
 
+  // Opening a file shows the viewer. In the compact layout that hides the pane the open came from; if focus was in it
+  // (or is nowhere), it moves to the opened file's tab in the viewer, or its Fullscreen button. Focus on a control that
+  // is still visible (a header button, say) stays where it is.
+  const focusViewerAfterReveal = useRef(false);
   useEffect(() => {
-    if (revealViewer) setPane("viewer");
+    if (!revealViewer) return;
+    setPane("viewer");
+    focusViewerAfterReveal.current = compact;
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- reveal on each bump only, not on layout changes
   }, [revealViewer]);
+  useEffect(() => {
+    if (pane !== "viewer" || !focusViewerAfterReveal.current) return;
+    focusViewerAfterReveal.current = false;
+    const frame = requestAnimationFrame(() => {
+      const viewer = viewerRef.current;
+      const focused = document.activeElement as HTMLElement | null;
+      const lost = !focused || focused === document.body || !focused.checkVisibility();
+      if (!viewer || viewer.contains(focused) || !lost) return;
+      (viewer.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]') ?? fullscreenButtonRef.current)?.focus();
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [pane, revealViewer]);
 
   useEffect(() => {
     if (!viewerFullscreen) return;

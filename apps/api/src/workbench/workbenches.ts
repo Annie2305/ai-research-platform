@@ -60,9 +60,11 @@ export class Workbenches {
   }
 
   /** Creates a workbench; the caller becomes its owner in the same transaction (PR-1.5). */
-  async create(userId: string, name: string): Promise<Workbench> {
+  /** `guard` runs inside the transaction (an Idempotency-Key claim check, ticket 38). */
+  async create(userId: string, name: string, guard: (tx: pg.PoolClient) => Promise<void> = async () => {}): Promise<Workbench> {
     const clean = displayName(name);
     return inTransaction(this.pool, async (tx) => {
+      await guard(tx);
       const id = uuidv7();
       await tx.query("INSERT INTO workbenches (id, name, created_by) VALUES ($1, $2, $3)", [id, clean, userId]);
       await tx.query("INSERT INTO workbench_members (workbench_id, user_id, role, added_by) VALUES ($1, $2, 'owner', $2)", [id, userId]);

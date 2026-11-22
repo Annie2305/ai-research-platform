@@ -1,6 +1,7 @@
 import { Ajv } from "ajv";
 import type pg from "pg";
 import { configInvalid } from "../catalog/catalog.ts";
+import { loadCapabilities, parameterProblems } from "../simulation/simulations.ts";
 
 export interface PresetDefinition {
   base_tool: { tool_id: string; version: string };
@@ -26,13 +27,16 @@ const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b)
 const annotations = new Set(["description", "title"]);
 const lower = new Set(["minimum", "exclusiveMinimum", "minLength", "minItems", "minProperties"]);
 const upper = new Set(["maximum", "exclusiveMaximum", "maxLength", "maxItems", "maxProperties"]);
-const supported = new Set(["type", "properties", "required", "additionalProperties", "items", "enum", "const", "pattern", "uniqueItems", ...annotations, ...lower, ...upper]);
+// `format` must equal the base's both ways (run_simulation's input version IDs are `format: uuid`): formats aren't
+// validated (`validateFormats: false`), so a preset may neither drop nor introduce or change one.
+const supported = new Set(["type", "properties", "required", "additionalProperties", "items", "enum", "const", "pattern", "format", "uniqueItems", ...annotations, ...lower, ...upper]);
 
 /** Conservative subset proof for the builtin object/scalar/array schema vocabulary. Fail closed on other forms. */
 function subset(base: Schema, narrow: Schema): boolean {
   if (!base || !narrow || typeof base !== "object" || typeof narrow !== "object" || Array.isArray(narrow)) return false;
   if ([...Object.keys(base), ...Object.keys(narrow)].some((key) => !supported.has(key))) return false;
   if (base.type !== narrow.type || typeof base.type !== "string") return false;
+  if (!same(base.format, narrow.format)) return false;
   for (const key of Object.keys(base)) {
     if (annotations.has(key) || ["type", "properties", "required", "items", "enum", "const"].includes(key)) continue;
     if (lower.has(key)) { if (!(narrow[key] >= base[key])) return false; }
@@ -87,4 +91,21 @@ export async function presetBase(db: Pick<pg.Pool, "query">, definition: PresetD
 
 export function presetInputValidator(schema: Record<string, unknown>) {
   return ajv.compile(schema);
+}
+
+/** The builtin whose `parameters` argument the simulator validates (agent-tools.md › run_simulation). */
+const SIMULATION_SUBMIT_TOOL = "run_simulation";
+
+/**
+ * Registration check for a preset over the simulation submit tool (ticket 34): fixed `parameters` must satisfy the
+ * simulator's parameter schema, as the job-worker last read it from `GET /v1/capabilities` (`simulator_capabilities`).
+ * Without a reported schema the preset can't be checked, so it is refused rather than registered unchecked.
+ * Submission validates the merged parameters again, against the capabilities current then.
+ */
+export async function checkPresetSimulatorParameters(db: Pick<pg.Pool, "query">, definition: PresetDefinition): Promise<void> {
+  if (definition.base_tool.tool_id !== SIMULATION_SUBMIT_TOOL || !Object.hasOwn(definition.fixed_arguments, "parameters")) return;
+  const capabilities = await loadCapabilities(db);
+  if (!capabilities) throw configInvalid("Invalid preset", ["fixed_arguments.parameters: the simulator hasn't reported its parameter schema yet; try again once the job-worker has reached it"]);
+  const problems = parameterProblems(capabilities.parameters_schema as Record<string, unknown>, definition.fixed_arguments.parameters);
+  if (problems.length) throw configInvalid("Invalid preset", problems.map((p) => `fixed_arguments.parameters ${p} (the simulator's parameter schema)`));
 }

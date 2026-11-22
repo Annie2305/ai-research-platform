@@ -5,8 +5,8 @@
 | **Supersedes** | Specification v0.3 (revision 2), which superseded *Architecture & Technical Specification v0.2* |
 | **Status** | **Signed off by the Product Owner on 2026-11-13 as the implementation baseline.** Later changes go through an ADR. Incorporates the resolution of the [v0.3 architecture review](../architecture/architecture-review.md) (R-01 to R-25) and owner decisions A to F (2026-11-13). |
 | **Date** | 2026-11-13 |
-| **ADRs** | [ADR-001 to ADR-023](../decisions/initial-adrs.md) |
-| **Amendments since sign-off** | **ADR-023 (2026-11-14):** Library, scoped skills, tools and prompts, Domain Bundles. Affected text is marked "ADR-023". |
+| **ADRs** | [ADR-001 to ADR-024](../decisions/initial-adrs.md) |
+| **Amendments since sign-off** | **ADR-023 (2026-11-14):** Library, scoped skills, tools and prompts, Domain Bundles. **ADR-024 (2026-11-21):** Platform-owned simulator interface and punderfill adapter. |
 | **Architecture** | [Pi integration](../architecture/pi-integration.md) · [Component architecture](../architecture/component-architecture.md) · [Data model](../architecture/data-model.md) · [Security boundaries](../architecture/security-boundaries.md) |
 | **Contracts** | [Platform API (OpenAPI)](../api/platform-api.openapi.yaml) · [Agent tools](../api/agent-tools.md) · [Simulator Service API (OpenAPI)](../api/simulator-service.openapi.yaml) |
 | **Plans and traceability** | [Implementation plan](../implementation-plan.md) · [Review resolution](../architecture/review-resolution.md) · [v0.2 review findings](./v0.2-review-findings.md) |
@@ -262,7 +262,7 @@ Use these terms consistently in code, APIs, documentation and UI.
 - **PR-3.6** [D] Cancelling a run:
   - stops further model calls and tool calls,
   - cancels in-flight `run_python` executions (no outputs committed),
-  - leaves already-submitted simulations running [P] (decision D-06),
+  - leaves already-submitted simulations running unless the user chooses to stop them too (decision D-06): when the run has active simulations, the cancel asks the user, and the default is to keep them running,
   - ends in `cancelled`, and
   - repairs the interrupted turn.
 
@@ -472,15 +472,15 @@ Use these terms consistently in code, APIs, documentation and UI.
   - Active types are served as `application/octet-stream`.
   - Previews are served only from the content origin through re-authorised preview tokens.
 
-### AR-12 Simulator integration — see [simulator-service.openapi.yaml](../api/simulator-service.openapi.yaml)
+### AR-12 Simulator integration — see [simulator-service.openapi.yaml](../api/simulator-service.openapi.yaml) and ADR-024
 - **AR-12.1** [C] The simulator is independent of Pi. The flow runs from tool, to job, to adapter, to Simulator Service, to storage, to lineage, to status.
-- **AR-12.2** [D] The real simulator is a Simulator Service (Python, versioned APIs) plus a Simulator Worker (Python, JAX, CUDA on the GPU pool). The platform calls only the Service.
+- **AR-12.2** [D] The job-worker connects to the punderfill frontend through a production adapter (ADR-024). The frontend coordinates its GPU workers. The adapter translates the vendor's HTTP and S3 protocol into the platform's simulator interface.
 - **AR-12.3** [D] The MVP uses a deterministic Mock Simulator implementing the same contract.
 - **AR-12.4** [D] There's no shared code or data store with the simulator.
-- **AR-12.5** [D] **OpenAPI is the source of truth** (ADR-018): request, status, cancel, results, artefacts, errors, capabilities, version.
+- **AR-12.5** [D] **OpenAPI is the source of truth for the platform Simulator Service contract** (ADR-018, ADR-024): request, status, cancel, results, artefacts, errors, capabilities, version. The platform interface declares whether a backend supports cancellation.
 - **AR-12.6** [P] Inputs are pushed and outputs are pulled. The simulator holds no platform credentials.
 - **AR-12.7** [C] The real adapter will later support GPU execution, structured outputs, timeouts and versions. GPU workloads are independently schedulable.
-- **AR-12.8** [D] **Service-to-service authentication** (a bearer token, or mTLS if IT approves) on every operation except health. The Service is reachable only from the job-worker, and the Worker only from the Service. The mock enforces the same rules.
+- **AR-12.8** [D] The Mock Simulator requires a bearer token for every operation except health and is reachable only from the job-worker over `sim`. The punderfill frontend uses a private ClusterIP and Kubernetes NetworkPolicy with the job-worker as its only platform caller (ADR-024).
 
 ### AR-13 Security — see [security-boundaries.md](../architecture/security-boundaries.md)
 - **AR-13.1** [C] RBAC and resource authorisation, secrets protection, audit, sandbox restriction, file type and size validation, cross-workbench protection, prevention of unauthorised tool execution.
@@ -518,7 +518,7 @@ AC-01 to AC-12 are confirmed from v0.2 [C]. Their verification steps make them t
 | **AC-11 Sharing** [C] | Authorised users can access shared resources. Revoked users lose access. | As in v0.3. Additionally:<br>• the grantee's `run_python` can use a shared input version;<br>• after revocation, a queued `python_execution` using it fails with `access_revoked`;<br>• lineage nodes on the revoked side become redacted references. | API |
 | **AC-12 Deployment** [C] | The complete MVP starts with Docker Compose and passes automated integration tests. | As in v0.3, plus a **topology check**:<br>• sandbox-manager is its own container, on `sandbox-control` only;<br>• only it mounts the runtime socket;<br>• the networks match security-boundaries §3;<br>• the API refuses to start with `AUTH_MODE=dev` in a non-local environment;<br>• the agent-worker refuses to start without `AGENT_PROVIDER_ATTRIBUTION`. | Compose |
 | **AC-13 Sandbox Security (configured Compose runtime)** [D] | Python executes in an isolated CPU sandbox with no network, no credentials and enforced limits. *(Scenario 3; RA-01 control C7)* | Adversarial fixtures in sandbox code:<br>• DNS lookup, TCP or UDP egress to the internet and to postgres, redis, S3, api, sandbox-manager and the simulator all fail (no interfaces besides loopback);<br>• there's no runtime socket or host path;<br>• the environment has no secrets;<br>• the process runs as non-root with no capabilities;<br>• writing to the root filesystem fails;<br>• symlink, hard-link and device outputs are rejected;<br>• fork bomb, memory hog, CPU spin, output-fill and sleep-past-timeout end as `failed` with `oom`, `timeout` or `output_quota_exceeded` without affecting the host or other executions;<br>• no labelled container or staging directory remains after success, failure, timeout or cancellation;<br>• the Sandbox Manager's environment has no DB, S3, Redis, LLM or application credentials.<br>**Phase 6 gate:** re-run on the production runtime (RA-01 C8). | API, Compose |
-| **AC-14 Simulator Contract** [D] | Mock and real simulator implementations follow the same contract. *(Scenario 10)* | The contract suite validates **every** response against `simulator-service.openapi.yaml`, covering submit (including idempotent replay and key reuse), status, cancel (`202`, `not_cancellable`, `run_terminal`), results, artefact checksums, error categories, the version header, and rejection of missing or invalid service tokens. It passes against the Mock Simulator in CI. The identical suite runs against the real Simulator Service when GPU infrastructure is available. That's a Phase 6 gate, not an MVP gate. | Contract |
+| **AC-14 Simulator Contract** [D] | The mock fulfils the platform contract and the production adapter translates the vendor protocol. *(Scenario 10, ADR-024)* | In CI, validate every Mock Simulator response against `simulator-service.openapi.yaml`, covering submit (including idempotent replay and key reuse), status, cancel (`202`, `not_cancellable`, `run_terminal`), results, artefact checksums, error categories, the version header, and rejection of missing or invalid service tokens. The Phase 6 gate verifies the punderfill adapter against recorded punderfill responses in the company environment. | Contract, adapter |
 | **AC-15 Python Analysis Workflow** [D] | An agent can analyse an authorised CSV with generated Python, and the outputs are versioned, previewable and fully traceable. *(Scenarios 1–6)* | With the scripted LLM:<br>• **Read:** the agent calls `read_file` on an authorised CSV (scenario 1).<br>• **Generate:** it calls `run_python` with generated code reading `/input/data.csv` and writing `summary.csv`, `plot.png` and `report.md` (scenario 2).<br>• **Execute:** it runs in the CPU sandbox without a network (scenario 3; AC-13).<br>• **Store:** the three outputs plus the log are committed as new file versions in `output_folder`, appear on the workbench event stream, and the tool result lists their version IDs (scenario 4).<br>• **Preview:** in the Result Viewer, the CSV renders as a grid, the PNG through the content origin and the Markdown sanitised (scenario 5; E2E).<br>• **Lineage:** from `plot.png`'s version, the lineage API returns the Python execution (`code_sha256` equal to SHA-256 of the code in the transcript's `toolCall`; `image_digest`, `python_version`, `package_manifest_sha256`, `job_id`, limits), the input CSV version and its SHA-256, the tool execution and version, the agent run, and the configuration snapshot. `GET /python-executions/{id}` returns `code_text` to an authorised user (scenario 6). | API, E2E |
 | **AC-16 Interruption and Cancellation** [D] | Worker interruption and cancellation leave consistent, recoverable state. *(Scenario 7)* | (a) **Cancel during `run_python`:** the job goes to `cancelled`, the container is removed, no outputs are committed, the run is `cancelled`, the turn is repaired, and the next message succeeds.<br>(b) **Kill the agent-worker mid-turn:** the run fails with `worker_lost`, its Python job is cancelled, the transcript keeps the provisional assistant `toolCall` plus a synthetic tool result and a `platform_interruption` entry, and the session continues.<br>(c) **Kill the job-worker during execution:** the job fails with `worker_lost`, the tool returns that code, and the sandbox is cleaned up.<br>(d) **Restart the sandbox-manager:** the result is `sandbox_lost`, with cleanup.<br>(e) **Timeout:** the result is `timeout`, and the log is committed.<br>(f) **Second message while a run is active:** `run_active`.<br>(g) **Cancel with Redis pub/sub disabled** still completes through polling within the poll interval plus the grace period. | API, Compose |
 | **AC-17 Cross-Workbench Isolation** [D] | Unauthorised cross-workbench access is blocked on every path. *(Scenario 8)* | User and agent in workbench B, with **no** grant to A:<br>• `read_file`, `list_files`, `search_files`, `run_python` inputs, `run_simulation` inputs, preview and download tokens, content-origin fetches and every API read of A's resources return `not_found`;<br>• `write_file` and copy into A are rejected.<br>With a read grant: reads succeed, and every write path is rejected with `forbidden`.<br>Lineage across the boundary returns redacted references with **no** ID, name, path, content, checksum or timestamp. Redacted keys differ between viewer workbenches and aren't expanded. | API |
@@ -537,7 +537,7 @@ AC-01 to AC-12 are confirmed from v0.2 [C]. Their verification steps make them t
 | 10 | AC-14 |
 
 **MVP definition** [D] (ADR-011, ADR-015): the MVP covers **Phases 0–5**. It's complete when **AC-01 to AC-20** (AC-19 and AC-20 added by ADR-023) pass on Docker Compose, with AC-14 counting the mock run only. Phase 6 Kubernetes deployment is post-MVP. **Phase 6 gates:**
-- the real-simulator AC-14 run;
+- punderfill adapter verification against recorded vendor responses in the company environment (AC-14, ADR-024);
 - IT approval of the production sandbox runtime;
 - re-running AC-13, plus the sandbox parts of AC-15 and AC-16, on that runtime (closes RA-01).
 
@@ -622,7 +622,7 @@ The v0.4 additions cover:
 - **Idempotency.** Deduplicate by idempotency key, never by content.
 
 ### Simulator Service contract [D]
-Defined in [simulator-service.openapi.yaml](../api/simulator-service.openapi.yaml): capabilities (with a parameter JSON Schema), multipart submit with idempotency, status, cancel, results manifest, artefacts with SHA-256, a structured error taxonomy, the `X-Simulator-Version` header, and bearer service authentication.
+The platform HTTP contract implemented by the mock is defined in [simulator-service.openapi.yaml](../api/simulator-service.openapi.yaml): capabilities (with a parameter JSON Schema), multipart submit with idempotency, status, cancel, results manifest, artefacts with SHA-256, a structured error taxonomy, the `X-Simulator-Version` header, and bearer service authentication. Production integration follows ADR-024.
 
 [P] The Mock Simulator is deterministic (outputs are a pure function of input hashes and parameters) and supports test-only parameters for duration, failure, timeout and ignoring cancel.
 
@@ -640,7 +640,7 @@ Defined in [simulator-service.openapi.yaml](../api/simulator-service.openapi.yam
   1. **HTTP API integration** against Compose, with the scripted `streamFn` and the Mock Simulator. Covers AC-01 to AC-04, AC-08 to AC-13 and AC-15 to AC-18.
   2. **Storage service interface** with fault injection. Covers AC-06 and AC-07.
   3. **Playwright E2E.** Covers AC-01, AC-03, AC-04, AC-05 and the AC-15 preview step.
-- **Simulator contract tests** [D]: response validation against the OpenAPI document, for the mock in CI and the real simulator as a Phase 6 gate.
+- **Simulator contract tests** [D]: response validation against OpenAPI for the mock in CI. The Phase 6 adapter tests use recorded punderfill responses in the company environment (ADR-024).
 - **Named test hooks** [P] (R-24):
   - `runPackJobNow(workbenchId)`;
   - storage fault points;
@@ -688,7 +688,7 @@ Defined in [simulator-service.openapi.yaml](../api/simulator-service.openapi.yam
 | **D-03** | Python limits and timeouts (120 s default / 600 s max job timeout, 2 vCPU, 4 GiB, 512 MiB output, 50 files, 2 concurrent per workbench) | As listed [P] | Phase 5 |
 | **D-04** | Python sandbox image package set (for example numpy, pandas, scipy, matplotlib, …) and the Python version | To be proposed in Phase 5 | Phase 5 |
 | **D-05** | Python output allowlist (`csv tsv txt md json png jpg jpeg svg html pdf`) and committing valid outputs on a non-zero exit | As listed [P] | Phase 5 |
-| **D-06** | Cancelling an agent run doesn't cancel the simulations it submitted | Not cancelled [P] | Phase 4 |
+| **D-06** | Whether cancelling an agent run cancels the simulations it submitted | **Decided 2026-11-18:** the user chooses. When the run has submitted simulations that are still active, cancelling asks whether to stop them too; the default is to keep them running. Simulations can still be cancelled on their own later. | — (closed) |
 | **D-07** | Skill caps (32 KiB per skill, 96 KiB total) and text-only resources | **Decided 2026-11-14:** the Product Owner confirmed the proposed caps and the text-only rule unchanged. | — (closed) |
 | **D-08** | Content origin in production as a separate registrable domain (IT and Security) | Required [P] | Phase 6 |
 | **D-09** | Library caps and model-context headroom (ADR-023) | **Decided 2026-11-14:** 8 KiB per prompt; 96 KiB for the complete rendered system prompt; 32 enabled tools per snapshot; 100 workbench-scope item identities. Admin-adjustable platform defaults; fixed input plus reserved output must fit within 50% of the model context. Counting and enforcement: [D-09 decision](../decisions/d-09-library-caps-proposal.md). | — (closed) |

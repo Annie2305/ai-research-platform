@@ -24,7 +24,9 @@ export type StorageState = "staged" | "packed" | "standalone";
 /** Named fault points (R-24 test hook). The hook runs *after* the named step; throwing simulates a crash there. */
 export const PACK_FAULT_POINTS = ["pack.after_select", "pack.after_build", "pack.after_record", "pack.after_upload", "pack.after_verify", "pack.in_commit", "pack.after_commit"] as const;
 export const STANDALONE_FAULT_POINTS = ["standalone.after_record", "standalone.after_upload", "standalone.after_verify", "standalone.in_commit"] as const;
-export const FAULT_POINTS = [...PACK_FAULT_POINTS, ...STANDALONE_FAULT_POINTS] as const;
+/** Small writes: after the global capacity reservation (before the version transaction), and inside it. */
+export const STAGED_FAULT_POINTS = ["staged.after_reserve", "staged.in_commit"] as const;
+export const FAULT_POINTS = [...PACK_FAULT_POINTS, ...STANDALONE_FAULT_POINTS, ...STAGED_FAULT_POINTS] as const;
 export type FaultPoint = typeof FAULT_POINTS[number];
 export type FaultHook = (point: FaultPoint, context: { workbenchId: string; objectId?: string }) => void | Promise<void>;
 
@@ -34,7 +36,11 @@ export class InjectedFault extends Error {
   constructor(readonly point: FaultPoint) { super(`injected fault at ${point}`); }
 }
 
-export type Placement = { kind: "staged" } | { kind: "standalone"; objectId: string; workbenchId: string };
+/** Where `prepare` put a version's bytes, with their size, SHA-256 and first bytes (for media-type sniffing). A staged
+ * placement holds a global staging reservation until `commit` turns it into staged bytes or `abandon` releases it. */
+export type Placement = ({ kind: "staged"; bytes: Buffer; reservation: string } | { kind: "standalone"; objectId: string; workbenchId: string }) & { size: number; sha256: string; head: Buffer };
+/** Leading bytes `prepare` keeps for media-type sniffing (the longest magic-byte signature is 8). */
+const HEAD_BYTES = 16;
 
 export interface VersionLocation { id: string; workbench_id: string; size: number; sha256: string; storage_state: StorageState }
 
@@ -59,7 +65,11 @@ export interface StorageMetrics {
   orphaned_objects: number;
   /** Still-staged versions whose staged bytes this process found damaged while packing; they are never packed. */
   damaged_staged_versions: number;
-  alerts: ("staging_capacity_high" | "retention_sla_breached" | "orphaned_objects" | "staged_bytes_damaged")[];
+  /** Bytes held by small writes between `prepare` and their version commit (or a crash, until released). */
+  staging_reserved_bytes: number;
+  /** Staging counters (per workbench, and the global total) that differ from the rows they count (ticket 48). */
+  staging_counter_mismatches: number;
+  alerts: ("staging_capacity_high" | "retention_sla_breached" | "orphaned_objects" | "staged_bytes_damaged" | "staging_counters_mismatch")[];
 }
 
 export interface StorageOptions {
@@ -71,7 +81,6 @@ export interface StorageOptions {
 const PACK_LOCK_CLASS = 16016;
 /** Staged versions `scrubStaged` re-verifies per pass (each < the standalone threshold, so ≤ ~9 MiB hashed). */
 const SCRUB_PAGE = 32;
-const STAGING_CAPACITY_LOCK = [16017, 0] as const;
 const CANDIDATE_PAGE = 5000;
 const MAX_PACK_ENTRIES = 100_000;
 const CAPACITY_ALERT_RATIO = 0.8;
@@ -107,93 +116,265 @@ export class Storage {
 
   // ── Writes ────────────────────────────────────────────────────────────────────────────────────────────────
 
-  /** Call before the version transaction (never while holding its locks). Large bytes are uploaded and verified here. */
-  async prepare(workbenchId: string, bytes: Buffer): Promise<Placement> {
-    if (bytes.length < standaloneThreshold(this.policy)) return { kind: "staged" };
+  /**
+   * Call before the version transaction (never while holding its locks). Consumes `source` once, hashing as it goes.
+   * Bytes below the standalone threshold stay in memory for staging. From the threshold on, the buffered prefix and
+   * the rest of the stream go straight to a standalone object (no full copy is ever held, audit #2), which is then
+   * verified by a streamed read before the version can commit (ADR-003). A failing source abandons the object.
+   */
+  async prepare(workbenchId: string, source: Buffer | AsyncIterable<Uint8Array>): Promise<Placement> {
+    const threshold = standaloneThreshold(this.policy);
+    const hash = createHash("sha256");
+    let size = 0;
+    let head = Buffer.alloc(0);
+    const counted = (chunk: Uint8Array) => {
+      hash.update(chunk);
+      size += chunk.length;
+      if (head.length < HEAD_BYTES) head = Buffer.concat([head, chunk.subarray(0, HEAD_BYTES - head.length)]);
+      return chunk;
+    };
+    const iterator = (Buffer.isBuffer(source) ? (async function* () { yield source; })() : source)[Symbol.asyncIterator]();
+    // A source left unfinished (a failed put, a fault, a 413) is closed, so a stream behind it (a request, an object
+    // read from `stream`) is released instead of left open.
+    let exhausted = false;
+    const next = async () => {
+      try {
+        const r = await iterator.next();
+        if (r.done) exhausted = true;
+        return r;
+      } catch (e) { exhausted = true; throw e; } // a failed iterator is finished
+    };
+    try {
+      const placed = await this.place(workbenchId, threshold, next, counted, () => ({ size, sha256: hash.digest("hex"), head }));
+      return placed.kind === "staged" ? { ...placed, reservation: await this.reserve(workbenchId, placed.size) } : placed;
+    } finally {
+      if (!exhausted) await iterator.return?.(undefined).catch(() => {});
+    }
+  }
+
+  private async place(workbenchId: string, threshold: number, next: () => Promise<IteratorResult<Uint8Array>>, counted: (chunk: Uint8Array) => Uint8Array,
+    digest: () => { size: number; sha256: string; head: Buffer }): Promise<Exclude<Placement, { kind: "staged" }> | { kind: "staged"; bytes: Buffer; size: number; sha256: string; head: Buffer }> {
+    // Bytes up to the threshold are copied into one owned buffer, and only owned copies are hashed: a source that
+    // reuses or mutates the chunks it yields, or yields many tiny ones, can't make the kept bytes differ from their
+    // digest or pin thousands of views. Past the threshold, chunks go straight to the store (which copies or writes
+    // each one before asking for the next).
+    const prefix = Buffer.allocUnsafe(threshold);
+    let filled = 0;
+    let overflow: Buffer | undefined;
+    while (filled < threshold) {
+      const r = await next();
+      if (r.done) {
+        const d = digest();
+        return { kind: "staged", bytes: Buffer.from(prefix.subarray(0, filled)), ...d };
+      }
+      const n = Math.min(r.value.length, threshold - filled);
+      prefix.set(r.value.subarray(0, n), filled);
+      counted(prefix.subarray(filled, filled + n));
+      filled += n;
+      if (n < r.value.length) counted(overflow = Buffer.from(r.value.subarray(n)));
+    }
+
     const objectId = uuidv7();
     const key = `workbenches/${workbenchId}/objects/${objectId}`;
-    const digest = sha256(bytes);
-    await this.pool.query("INSERT INTO storage_objects(id,workbench_id,kind,object_key,size,sha256) VALUES($1,$2,'standalone',$3,$4,$5)", [objectId, workbenchId, key, bytes.length, digest]);
+    // Size and digest are unknown until the stream ends; they're recorded before verification (migration 0012).
+    await this.pool.query("INSERT INTO storage_objects(id,workbench_id,kind,object_key) VALUES($1,$2,'standalone',$3)", [objectId, workbenchId, key]);
+    const placement = { kind: "standalone" as const, objectId, workbenchId };
     try {
       await this.fault("standalone.after_record", workbenchId, objectId);
-      await this.store.put(key, bytes);
+      await this.store.putStream(key, (async function* () {
+        yield prefix;
+        if (overflow) yield overflow;
+        for (let r = await next(); !r.done; r = await next()) yield counted(r.value);
+      })());
+      const d = digest();
+      await this.pool.query("UPDATE storage_objects SET size=$2, sha256=$3 WHERE id=$1 AND status='uploading'", [objectId, d.size, d.sha256]);
       await this.fault("standalone.after_upload", workbenchId, objectId);
-      const back = await this.store.get(key);
-      if (back.length !== bytes.length || sha256(back) !== digest) throw new Error("standalone read-back verification failed");
+      const back = await this.digestObject(key);
+      if (back.size !== d.size || back.sha256 !== d.sha256) throw new Error("standalone read-back verification failed");
       await this.fault("standalone.after_verify", workbenchId, objectId);
+      return { ...placement, ...d };
     } catch (e) {
-      if (!(e instanceof InjectedFault)) await this.abandon({ kind: "standalone", objectId, workbenchId });
+      if (!(e instanceof InjectedFault)) await this.abandon(placement);
       throw e;
     }
-    return { kind: "standalone", objectId, workbenchId };
+  }
+
+  /**
+   * Takes `size` bytes of global staging capacity in its own short transaction (audit #4): the version transaction
+   * that follows never locks anything shared between workbenches. The `staging_total` row is locked only for this
+   * statement, and a concurrent reserver re-checks the limit against the committed total after waiting for it. It
+   * never waits for a workbench lock meanwhile (the counter tables have no FK to `workbenches`, migration 0013).
+   * A workbench already at its own limit (staged plus in-flight reservations; approximate, `commit` checks exactly)
+   * is refused here, so its pending writes can't take global capacity from other workbenches.
+   */
+  private async reserve(workbenchId: string, size: number): Promise<string> {
+    const id = uuidv7();
+    const got = await this.pool.query(
+      `WITH wb AS (SELECT COALESCE((SELECT bytes FROM staging_usage WHERE workbench_id=$2), 0)
+                          + COALESCE((SELECT sum(size) FROM staging_reservations WHERE workbench_id=$2), 0) AS used),
+            t AS (UPDATE staging_total SET bytes = bytes + $3 WHERE bytes + $3 <= $4 AND (SELECT used FROM wb) + $3 <= $5 RETURNING 1)
+       INSERT INTO staging_reservations(id, workbench_id, size) SELECT $1, $2, $3 FROM t`,
+      [id, workbenchId, size, this.policy.stagingMaxBytes, this.policy.stagingWorkbenchMaxBytes]);
+    if (!got.rowCount) throw stagingFull();
+    await this.fault("staged.after_reserve", workbenchId);
+    return id;
+  }
+
+  /** Gives a reservation's bytes back to the global total. Idempotent: a reservation already committed or released is
+   * gone, so nothing is subtracted twice. */
+  private async release(reservation: string) {
+    await this.pool.query(
+      `WITH r AS (DELETE FROM staging_reservations WHERE id=$1 RETURNING size)
+       UPDATE staging_total SET bytes = bytes - r.size FROM r`, [reservation])
+      .catch((e: Error) => this.log("storage: could not release a staging reservation", { reservation, error: e.message }));
   }
 
   /** Inside the version transaction, after the `file_versions` row (inserted with `placement.kind`) exists. */
-  async commit(tx: pg.PoolClient, version: { id: string; workbench_id: string }, bytes: Buffer, placement: Placement): Promise<void> {
+  async commit(tx: pg.PoolClient, version: { id: string; workbench_id: string }, placement: Placement): Promise<void> {
     if (placement.kind === "staged") {
-      // Serialise admission so concurrent writers in different workbenches can't both pass the global check.
-      await tx.query("SELECT pg_advisory_xact_lock($1, $2)", [...STAGING_CAPACITY_LOCK]);
-      const used = (await tx.query<{ wb: string; total: string }>(
-        "SELECT COALESCE(sum(size) FILTER (WHERE workbench_id=$1),0) AS wb, COALESCE(sum(size),0) AS total FROM staged_blobs", [version.workbench_id])).rows[0]!;
-      if (Number(used.wb) + bytes.length > this.policy.stagingWorkbenchMaxBytes || Number(used.total) + bytes.length > this.policy.stagingMaxBytes) throw stagingFull();
-      await tx.query("INSERT INTO staged_blobs(file_version_id,workbench_id,bytes,size) VALUES($1,$2,$3,$4)", [version.id, version.workbench_id, bytes, bytes.length]);
+      // The workbench limit, from its counter row, locked until commit: only this workbench's writers wait for it.
+      const used = (await tx.query<{ bytes: string }>(
+        `INSERT INTO staging_usage(workbench_id) VALUES($1)
+         ON CONFLICT (workbench_id) DO UPDATE SET bytes = staging_usage.bytes RETURNING bytes`, [version.workbench_id])).rows[0]!;
+      if (Number(used.bytes) + placement.size > this.policy.stagingWorkbenchMaxBytes) throw stagingFull();
+      // The global limit was checked by `reserve`; the reservation becomes these staged bytes (the total is unchanged).
+      // If it is gone (released as stale after a very long wait), the bytes are counted here instead, under the limit.
+      const claimed = await tx.query("DELETE FROM staging_reservations WHERE id=$1", [placement.reservation]);
+      if (!claimed.rowCount) {
+        const counted = await tx.query("UPDATE staging_total SET bytes = bytes + $1 WHERE bytes + $1 <= $2", [placement.size, this.policy.stagingMaxBytes]);
+        if (!counted.rowCount) throw stagingFull();
+      }
+      await tx.query("INSERT INTO staged_blobs(file_version_id,workbench_id,bytes,size) VALUES($1,$2,$3,$4)", [version.id, version.workbench_id, placement.bytes, placement.size]);
+      await this.fault("staged.in_commit", version.workbench_id);
       return;
     }
     // ADR-004: a cross-workbench write re-uploads into the destination workbench; the FK also enforces it.
     if (placement.workbenchId !== version.workbench_id) throw new Error("standalone object belongs to another workbench");
-    const o = (await tx.query<{ status: string; size: string; sha256: string }>("SELECT status, size, sha256 FROM storage_objects WHERE id=$1 FOR UPDATE", [placement.objectId])).rows[0];
-    if (!o || o.status !== "uploading" || Number(o.size) !== bytes.length || o.sha256 !== sha256(bytes)) throw new Error("standalone object is not committable");
+    const o = (await tx.query<{ status: string; size: string | null; sha256: string | null }>("SELECT status, size, sha256 FROM storage_objects WHERE id=$1 FOR UPDATE", [placement.objectId])).rows[0];
+    if (!o || o.status !== "uploading" || Number(o.size) !== placement.size || o.sha256 !== placement.sha256) throw new Error("standalone object is not committable");
     await tx.query("INSERT INTO standalone_entries(file_version_id,object_id,workbench_id) VALUES($1,$2,$3)", [version.id, placement.objectId, version.workbench_id]);
     await tx.query("UPDATE storage_objects SET status='verified', status_changed_at=now() WHERE id=$1", [placement.objectId]);
     await this.fault("standalone.in_commit", version.workbench_id, placement.objectId);
   }
 
-  /** Best effort after a failed version transaction; orphan detection catches whatever this misses. */
-  async abandon(placement: Placement): Promise<void> {
+  /** Best effort after a failed version transaction; orphan detection (objects) and `releaseStaleReservations`
+   * (staging reservations) catch whatever this misses. */
+  async abandon(placement: Placement | { kind: "standalone"; objectId: string }): Promise<void> {
     if (placement.kind === "standalone") await this.markOrphaned(placement.objectId);
+    else await this.release(placement.reservation);
   }
   private async markOrphaned(objectId: string) {
     await this.pool.query("UPDATE storage_objects SET status='orphaned', status_changed_at=now() WHERE id=$1 AND status='uploading'", [objectId])
       .catch((e: Error) => this.log("storage: could not mark an abandoned object orphaned", { object_id: objectId, error: e.message }));
   }
 
+  /** Size and SHA-256 of a stored object (or a range of it) from a streamed read: never more than a chunk in memory. */
+  private async digestObject(key: string, range?: { offset: number; length: number }): Promise<{ size: number; sha256: string }> {
+    const hash = createHash("sha256");
+    let size = 0;
+    for await (const chunk of await this.store.getStream(key, range)) { hash.update(chunk); size += chunk.length; }
+    return { size, sha256: hash.digest("hex") };
+  }
+
   // ── Reads ─────────────────────────────────────────────────────────────────────────────────────────────────
 
-  /** Staged row, ranged GET or standalone GET, then length and SHA-256 verification; a mismatch is a hard error. */
-  async read(db: Db, v: VersionLocation): Promise<Buffer> {
+  /**
+   * Resolves where a version's bytes live and runs `fromStaged` or `fromObject` there. A staged version can be packed
+   * (and its staged bytes cleaned up) after the caller read its row; `fromStaged` then returns undefined and the
+   * version's current state is read once more. A missing location or a failed object read is an integrity failure.
+   */
+  private async located<T>(db: Db, v: VersionLocation, fromStaged: () => Promise<T | undefined>, fromObject: (key: string, range: { offset: number; length: number } | undefined) => Promise<T>): Promise<T> {
     let state = v.storage_state;
     for (let attempt = 0; attempt < 2; attempt++) {
-      let bytes: Buffer | undefined;
       if (state === "staged") {
-        bytes = (await db.query<{ bytes: Buffer }>("SELECT bytes FROM staged_blobs WHERE file_version_id=$1 AND workbench_id=$2", [v.id, v.workbench_id])).rows[0]?.bytes;
-      } else {
-        const loc: { object_key: string; byte_offset?: string; length?: number } | undefined = state === "packed"
-          ? (await db.query<{ object_key: string; byte_offset: string; length: number }>(
-            "SELECT o.object_key, e.byte_offset, e.length FROM pack_entries e JOIN storage_objects o ON o.id=e.pack_id AND o.workbench_id=e.workbench_id WHERE e.file_version_id=$1 AND e.workbench_id=$2 AND o.status='verified'", [v.id, v.workbench_id])).rows[0]
-          : (await db.query<{ object_key: string }>(
-            "SELECT o.object_key FROM standalone_entries e JOIN storage_objects o ON o.id=e.object_id AND o.workbench_id=e.workbench_id WHERE e.file_version_id=$1 AND e.workbench_id=$2 AND o.status='verified'", [v.id, v.workbench_id])).rows[0];
-        if (!loc) throw integrityFailure();
-        try {
-          bytes = loc.byte_offset !== undefined ? await this.store.get(loc.object_key, { offset: Number(loc.byte_offset), length: loc.length! }) : await this.store.get(loc.object_key);
-        } catch (e) {
-          this.log("storage: object read failed", { file_version_id: v.id, error: (e as Error).message });
-          throw integrityFailure();
-        }
-      }
-      if (!bytes) {
-        // Packed (and cleaned up) since the caller read the version row: read its current state once more.
+        const result = await fromStaged();
+        if (result !== undefined) return result;
         const next = (await db.query<{ storage_state: StorageState }>("SELECT storage_state FROM file_versions WHERE id=$1", [v.id])).rows[0]?.storage_state;
         if (!next || next === "staged") throw integrityFailure();
         state = next;
         continue;
       }
-      if (bytes.length !== v.size || sha256(bytes) !== v.sha256) {
-        this.log("storage: integrity verification failed", { file_version_id: v.id, storage_state: state });
+      const loc: { object_key: string; byte_offset?: string; length?: number } | undefined = state === "packed"
+        ? (await db.query<{ object_key: string; byte_offset: string; length: number }>(
+          "SELECT o.object_key, e.byte_offset, e.length FROM pack_entries e JOIN storage_objects o ON o.id=e.pack_id AND o.workbench_id=e.workbench_id WHERE e.file_version_id=$1 AND e.workbench_id=$2 AND o.status='verified'", [v.id, v.workbench_id])).rows[0]
+        : (await db.query<{ object_key: string }>(
+          "SELECT o.object_key FROM standalone_entries e JOIN storage_objects o ON o.id=e.object_id AND o.workbench_id=e.workbench_id WHERE e.file_version_id=$1 AND e.workbench_id=$2 AND o.status='verified'", [v.id, v.workbench_id])).rows[0];
+      if (!loc) throw integrityFailure();
+      try {
+        return await fromObject(loc.object_key, loc.byte_offset !== undefined ? { offset: Number(loc.byte_offset), length: loc.length! } : undefined);
+      } catch (e) {
+        if (e instanceof ApiProblem) throw e;
+        this.log("storage: object read failed", { file_version_id: v.id, error: (e as Error).message });
         throw integrityFailure();
       }
-      return bytes;
     }
     throw integrityFailure();
+  }
+
+  private mismatch(v: VersionLocation, state: string): never {
+    this.log("storage: integrity verification failed", { file_version_id: v.id, storage_state: state });
+    throw integrityFailure();
+  }
+
+  /** Staged row, ranged GET or standalone GET, then length and SHA-256 verification; a mismatch is a hard error. */
+  async read(db: Db, v: VersionLocation): Promise<Buffer> {
+    const bytes = await this.located(db, v,
+      async () => (await db.query<{ bytes: Buffer }>("SELECT bytes FROM staged_blobs WHERE file_version_id=$1 AND workbench_id=$2", [v.id, v.workbench_id])).rows[0]?.bytes,
+      (key, range) => this.store.get(key, range));
+    if (bytes.length !== v.size || sha256(bytes) !== v.sha256) this.mismatch(v, v.storage_state);
+    return bytes;
+  }
+
+  /**
+   * Verifies a version's length and SHA-256 without holding its bytes: staged bytes are hashed inside PostgreSQL,
+   * object bytes from a streamed (ranged, for packs) GET. Throws the same integrity failure as `read`.
+   */
+  async verify(db: Db, v: VersionLocation): Promise<void> {
+    const got = await this.located(db, v,
+      async () => (await db.query<{ size: number; sha256: string }>(
+        "SELECT size, encode(sha256(bytes),'hex') AS sha256 FROM staged_blobs WHERE file_version_id=$1 AND workbench_id=$2", [v.id, v.workbench_id])).rows[0],
+      (key, range) => this.digestObject(key, range));
+    if (Number(got.size) !== v.size || got.sha256 !== v.sha256) this.mismatch(v, v.storage_state);
+  }
+
+  /**
+   * A version's bytes as a stream of chunks, verified as they pass: the stream fails (instead of ending) when the
+   * length or SHA-256 doesn't match, so a consumer that commits only after the stream ends never commits bad bytes.
+   */
+  async *stream(db: Db, v: VersionLocation): AsyncGenerator<Uint8Array> {
+    const source = await this.located<AsyncIterable<Uint8Array> | Uint8Array[]>(db, v,
+      async () => { const b = (await db.query<{ bytes: Buffer }>("SELECT bytes FROM staged_blobs WHERE file_version_id=$1 AND workbench_id=$2", [v.id, v.workbench_id])).rows[0]?.bytes; return b && [b]; },
+      (key, range) => this.store.getStream(key, range));
+    const hash = createHash("sha256");
+    let size = 0;
+    try {
+      for await (const chunk of source) {
+        hash.update(chunk);
+        size += chunk.length;
+        yield chunk;
+      }
+    } catch (e) {
+      this.log("storage: object read failed", { file_version_id: v.id, error: (e as Error).message });
+      throw integrityFailure();
+    }
+    if (size !== v.size || hash.digest("hex") !== v.sha256) this.mismatch(v, v.storage_state);
+  }
+
+  /**
+   * `length` bytes from `offset` of a version (clamped to its size), fetching only those bytes: a substring of the
+   * staged row, or a ranged GET inside the pack entry or standalone object (AR-8.10). Not verified against the
+   * version's SHA-256, which needs every byte; callers verify the version with `verify` (or `read`) first.
+   */
+  async readRange(db: Db, v: VersionLocation, offset: number, length: number): Promise<Buffer> {
+    if (!Number.isSafeInteger(offset) || !Number.isSafeInteger(length) || offset < 0 || length < 0) throw new Error("invalid byte range");
+    const start = Math.min(offset, v.size);
+    const want = Math.min(length, v.size - start);
+    const bytes = await this.located(db, v,
+      async () => (await db.query<{ bytes: Buffer }>(
+        "SELECT substring(bytes from $3 for $4) AS bytes FROM staged_blobs WHERE file_version_id=$1 AND workbench_id=$2", [v.id, v.workbench_id, start + 1, want])).rows[0]?.bytes,
+      (key, entry) => this.store.get(key, { offset: (entry?.offset ?? 0) + start, length: want }));
+    if (bytes.length !== want) this.mismatch(v, v.storage_state);
+    return bytes;
   }
 
   // ── Packing ───────────────────────────────────────────────────────────────────────────────────────────────
@@ -292,8 +473,8 @@ export class Storage {
       // 4. Upload, read back and verify.
       await this.store.put(key, pack);
       await this.fault("pack.after_upload", workbenchId, packId);
-      const back = await this.store.get(key);
-      if (back.length !== pack.length || sha256(back) !== digest) throw new Error("pack read-back verification failed");
+      const back = await this.digestObject(key);
+      if (back.size !== pack.length || back.sha256 !== digest) throw new Error("pack read-back verification failed");
       await this.fault("pack.after_verify", workbenchId, packId);
 
       // 5. One transaction: versions become packed, with their entries.
@@ -384,6 +565,50 @@ export class Storage {
     return { removed, unknown };
   }
 
+  /** Releases staging reservations older than the orphan grace period: their writer crashed (or waited that long;
+   * its commit then counts the bytes itself). Returns how many it released. */
+  async releaseStaleReservations(): Promise<number> {
+    const r = (await this.pool.query<{ n: number }>(
+      `WITH r AS (DELETE FROM staging_reservations WHERE created_at <= COALESCE($1::timestamptz, now()) - make_interval(secs => $2) RETURNING size),
+            t AS (UPDATE staging_total SET bytes = bytes - (SELECT sum(size) FROM r) WHERE EXISTS (SELECT 1 FROM r))
+       SELECT count(*)::int AS n FROM r`, [this.options.now?.() ?? null, this.policy.orphanGraceSeconds])).rows[0]!;
+    if (r.n) this.log("storage: released stale staging reservations", { count: r.n });
+    return r.n;
+  }
+
+  /**
+   * Recomputes staging counters that differ from the rows they count (`staging_counter_mismatches` in `metrics`).
+   * Runs in one REPEATABLE READ snapshot: a writer that changes a counter it rewrites makes it fail with a
+   * serialisation error, and it tries again, so it never overwrites a concurrent change. Returns the counters fixed.
+   */
+  async repairStagingCounters(attempts = 5): Promise<number> {
+    for (let attempt = 1; ; attempt++) {
+      const client = await this.pool.connect();
+      try {
+        await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ");
+        const usage = await client.query(
+          `WITH actual AS (SELECT workbench_id, sum(size) AS s FROM staged_blobs GROUP BY workbench_id)
+           INSERT INTO staging_usage(workbench_id, bytes)
+           SELECT COALESCE(a.workbench_id, u.workbench_id), COALESCE(a.s, 0) FROM actual a FULL JOIN staging_usage u USING (workbench_id)
+           WHERE COALESCE(a.s, 0) <> COALESCE(u.bytes, 0) ORDER BY 1
+           ON CONFLICT (workbench_id) DO UPDATE SET bytes = EXCLUDED.bytes`);
+        const total = await client.query(
+          `WITH actual AS (SELECT (SELECT COALESCE(sum(size), 0) FROM staged_blobs) + (SELECT COALESCE(sum(size), 0) FROM staging_reservations) AS bytes)
+           INSERT INTO staging_total(bytes) SELECT bytes FROM actual
+           ON CONFLICT (singleton) DO UPDATE SET bytes = EXCLUDED.bytes WHERE staging_total.bytes <> EXCLUDED.bytes`);
+        await client.query("COMMIT");
+        const fixed = (usage.rowCount ?? 0) + (total.rowCount ?? 0);
+        if (fixed) this.log("storage: repaired staging counters", { counters: fixed });
+        return fixed;
+      } catch (e) {
+        await client.query("ROLLBACK").catch(() => {});
+        if ((e as { code?: string }).code !== "40001" || attempt >= attempts) throw e;
+      } finally {
+        client.release();
+      }
+    }
+  }
+
   // ── Monitoring (AR-8.7–8.9) ───────────────────────────────────────────────────────────────────────────────
 
   async metrics(): Promise<StorageMetrics> {
@@ -394,8 +619,14 @@ export class Storage {
               count(DISTINCT b.workbench_id) FILTER (WHERE b.staged_at <= $1) AS over_sla
        FROM staged_blobs b JOIN file_versions v ON v.id=b.file_version_id WHERE v.storage_state='staged'`,
       [new Date(now.getTime() - p.retentionSlaSeconds * 1000)])).rows[0]!;
-    const staging = (await this.pool.query<{ total: string; largest: string }>(
-      "SELECT COALESCE(sum(s),0) AS total, COALESCE(max(s),0) AS largest FROM (SELECT sum(size) AS s FROM staged_blobs GROUP BY workbench_id) t")).rows[0]!;
+    // One statement, so the counters and the rows they count come from one snapshot (no false mismatch).
+    const staging = (await this.pool.query<{ total: string; largest: string; reserved: string; mismatches: string }>(
+      `WITH actual AS (SELECT workbench_id, sum(size) AS s FROM staged_blobs GROUP BY workbench_id),
+            reserved AS (SELECT COALESCE(sum(size), 0) AS r FROM staging_reservations)
+       SELECT COALESCE((SELECT sum(s) FROM actual), 0) AS total, COALESCE((SELECT max(s) FROM actual), 0) AS largest, (SELECT r FROM reserved) AS reserved,
+              (SELECT count(*) FROM actual a FULL JOIN staging_usage u USING (workbench_id) WHERE COALESCE(a.s, 0) <> COALESCE(u.bytes, 0))
+              + (SELECT count(*) FROM staging_total t WHERE t.bytes <> COALESCE((SELECT sum(s) FROM actual), 0) + (SELECT r FROM reserved))
+              + CASE WHEN EXISTS (SELECT 1 FROM staging_total) THEN 0 ELSE 1 END AS mismatches`)).rows[0]!;
     const objects = (await this.pool.query<{ uploading: string; orphaned: string }>(
       "SELECT count(*) FILTER (WHERE status='uploading') AS uploading, count(*) FILTER (WHERE status='orphaned') AS orphaned FROM storage_objects WHERE status IN ('uploading','orphaned')")).rows[0]!;
     if (this.damagedStaged.size) {
@@ -403,14 +634,15 @@ export class Storage {
         "SELECT id FROM file_versions WHERE id = ANY($1::uuid[]) AND storage_state='staged'", [[...this.damagedStaged]])).rows.map(r => r.id));
       for (const id of this.damagedStaged) if (!still.has(id)) this.damagedStaged.delete(id);
     }
-    const total = Number(staging.total), largest = Number(staging.largest);
+    const total = Number(staging.total), largest = Number(staging.largest), reserved = Number(staging.reserved);
     const oldestAge = backlog.oldest ? Math.max(0, Math.floor((now.getTime() - backlog.oldest.getTime()) / 1000)) : 0;
     const m: StorageMetrics = {
       staged_versions: Number(backlog.n),
       staged_bytes: Number(backlog.bytes),
       staging_bytes_total: total,
       staging_max_bytes: p.stagingMaxBytes,
-      staging_utilisation: total / p.stagingMaxBytes,
+      // Admission counts reservations too, so the capacity alert does.
+      staging_utilisation: (total + reserved) / p.stagingMaxBytes,
       largest_workbench_staging_bytes: largest,
       staging_workbench_max_bytes: p.stagingWorkbenchMaxBytes,
       oldest_staged_age_seconds: oldestAge,
@@ -419,12 +651,15 @@ export class Storage {
       uploading_objects: Number(objects.uploading),
       orphaned_objects: Number(objects.orphaned),
       damaged_staged_versions: this.damagedStaged.size,
+      staging_reserved_bytes: reserved,
+      staging_counter_mismatches: Number(staging.mismatches),
       alerts: [],
     };
     if (m.staging_utilisation >= CAPACITY_ALERT_RATIO || largest / p.stagingWorkbenchMaxBytes >= CAPACITY_ALERT_RATIO) m.alerts.push("staging_capacity_high");
     if (m.workbenches_over_retention_sla > 0) m.alerts.push("retention_sla_breached");
     if (m.orphaned_objects > 0) m.alerts.push("orphaned_objects");
     if (m.damaged_staged_versions > 0) m.alerts.push("staged_bytes_damaged");
+    if (m.staging_counter_mismatches > 0) m.alerts.push("staging_counters_mismatch");
     return m;
   }
 }

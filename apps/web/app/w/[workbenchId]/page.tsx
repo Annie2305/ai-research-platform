@@ -16,6 +16,7 @@ import { ResultViewer, useViewerTabs } from "@/components/viewer/result-viewer";
 import { WorkbenchSwitcher } from "@/components/workbench/workbench-switcher";
 import { ApiRequestError, api } from "@/lib/api";
 import { safeStorage, storageKeys } from "@/lib/browser-storage";
+import { refreshesExplorer, useWorkbenchEvents } from "@/lib/workbench-events";
 
 type State =
   | { kind: "loading" }
@@ -57,6 +58,9 @@ export default function WorkbenchPage() {
     setConfirmLeave(null);
   };
   const [filesChanged, setFilesChanged] = useState(0);
+  const bumpFiles = useCallback(() => setFilesChanged((n) => n + 1), []);
+  // Simulation outputs arrive without a user action: the workbench event stream refreshes the Explorer (ticket 22).
+  useWorkbenchEvents(workbenchId, (signal) => { if (refreshesExplorer(signal)) bumpFiles(); });
   /** Counts files opened from the explorer; the compact layout then shows Results (HC-02). */
   const [viewerReveals, setViewerReveals] = useState(0);
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
@@ -157,6 +161,7 @@ export default function WorkbenchPage() {
       explorer={(
         <FileExplorer
           workbenchId={current.id}
+          workbenchName={current.name}
           canWrite={canWrite}
           onOpenFile={(file) => { viewerTabs.open(file); setViewerReveals((n) => n + 1); }}
           onOpenVersions={(file) => { viewerTabs.openVersions(file); setViewerReveals((n) => n + 1); }}
@@ -177,7 +182,7 @@ export default function WorkbenchPage() {
         />
       }
       viewer={<ResultViewer workbenchId={current.id} canWrite={canWrite} tabs={viewerTabs} onSaved={() => setFilesChanged((n) => n + 1)} />}
-      chat={<ChatPanel workbenchId={current.id} sessionId={activeSessionId} canWrite={canWrite} refreshSignal={sessionsChanged} onCreate={() => void createChat()} onSessionChanged={bumpSessions} />}
+      chat={<ChatPanel workbenchId={current.id} workbenchName={current.name} onFilesChanged={bumpFiles} sessionId={activeSessionId} canWrite={canWrite} refreshSignal={sessionsChanged} onCreate={() => void createChat()} onSessionChanged={bumpSessions} />}
     />
   );
 }

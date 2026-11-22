@@ -8,7 +8,8 @@ const common = { kind: { type: "string" }, name: { type: "string", minLength: 1,
 const { skills, tools, prompts, parameters, limits } = snapshotInputSchema.properties;
 const manifestProperties = { skills, tools, prompts, parameters, limits };
 const manifestSchema = { type: "object", additionalProperties: false, required: ["skills", "tools", "prompts"], properties: manifestProperties } as const;
-const itemInput = {
+/** The request body of every Library authoring route; the built-in bundle seed validates its items against it too. */
+export const itemInput = {
   oneOf: [
     { type: "object", additionalProperties: false, required: ["kind", "tool_kind", "name", "description", "version", "base_tool", "fixed_arguments", "input_schema"], properties: {
       ...common, kind: { const: "tool" }, tool_kind: { const: "preset" }, name: { type: "string", pattern: "^[a-z][a-z0-9_]{2,47}$" },

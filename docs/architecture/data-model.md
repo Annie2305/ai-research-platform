@@ -37,7 +37,7 @@ PostgreSQL is authoritative for all metadata, lineage, job state, transcripts an
 | `skill_visibility` | skill_id, workbench_id | Present only for `visibility = listed` |
 | **`prompts`** | prompt_id, version, owner_workbench_id (WB, NULL = platform scope), kind (`system\|message`), name, description, body, variables text[] (named variables, message only), content_sha256, status (`approved\|withdrawn`), created_by, created_at | PK(prompt_id, version). Content immutable after insert; status may become withdrawn. Fork provenance is stored on the Library identity. |
 | **`library_items`** | item_id, kind (`skill\|prompt\|tool\|bundle`), owner_workbench_id (WB, NULL = platform scope), forked_from JSONB (`item_id`, `version`; nullable), created_by, created_at | One immutable identity across all versions. Existing skills/tools are registered as identities; each workbench-scope identity, including a withdrawn one, consumes one D-09 item slot. |
-| **`domain_bundles`** | bundle_id, version, owner_workbench_id (WB, NULL = platform scope), domain (for example `underfill`), name, description, **manifest JSONB**, manifest_sha256, status (`approved\|withdrawn`), created_by, created_at | PK(bundle_id, version). Immutable after insert. The manifest is validated on insert: every reference exists, is approved, and is visible to the bundle's scope. A platform-scope bundle references platform-scope items only. |
+| **`domain_bundles`** | bundle_id, version, owner_workbench_id (WB, NULL = platform scope), domain (for example `underfill`), name, description, **manifest JSONB**, manifest_sha256, status (`approved\|withdrawn`), created_by, created_at | PK(bundle_id, version). Immutable after insert. The manifest is validated on insert: every reference exists, is approved, and is visible to the bundle's scope. A platform-scope bundle references platform-scope items only. Built-in bundles and their items are seeded from `apps/api/domain-bundles` by the job-worker (`created_by` NULL; ticket 34). |
 | **`agent_config_versions`** | id, workbench_id (WB), version (int), **snapshot JSONB**, snapshot_sha256, created_by, created_at | UNIQUE(workbench_id, version). Immutable: no UPDATE or DELETE grants for the application role. |
 
 **Snapshot shape** (normative; validated on insert by `agent-runtime.validateConfigSnapshot`):
@@ -82,9 +82,14 @@ PostgreSQL is authoritative for all metadata, lineage, job state, transcripts an
 | `files` | id, workbench_id (WB), folder_id, name, **latest_version** int, created_at, deleted_at, deleted_by | Partial UNIQUE(folder_id, name) WHERE deleted_at IS NULL |
 | `file_versions` | id, file_id, workbench_id (WB), version, size, media_type, sha256, storage_state (`staged\|packed\|standalone`), created_by_user, created_by_kind (`user\|agent_run\|simulation_run\|sandbox_execution\|restore\|copy`), created_by_ref, idempotency_key, created_at | **UNIQUE(file_id, version)**; UNIQUE(id, workbench_id), the target of composite FKs |
 | `staged_blobs` | file_version_id, workbench_id, bytes BYTEA, size, staged_at | PK(file_version_id); FK(file_version_id, workbench_id) → file_versions(id, workbench_id) |
-| `storage_objects` | id, **workbench_id (NOT NULL for every object; R-13)**, kind (`pack\|standalone`), object_key, size, sha256, compression (`none` in the MVP; R-11), status (`uploading\|verified\|orphaned\|deleted`), created_at | UNIQUE(id, workbench_id) |
+| `storage_objects` | id, **workbench_id (NOT NULL for every object; R-13)**, kind (`pack\|standalone`), object_key, size, sha256 (NULL until a streamed standalone upload has ended; required once `verified`, migration 0012), compression (`none` in the MVP; R-11), status (`uploading\|verified\|orphaned\|deleted`), created_at | UNIQUE(id, workbench_id) |
 | `pack_entries` | pack_id, file_version_id, workbench_id, offset, length, sha256 | PK(pack_id, file_version_id); FK(pack_id, workbench_id) → storage_objects(id, workbench_id); FK(file_version_id, workbench_id) → file_versions(id, workbench_id). **These make cross-workbench packs impossible** (ADR-004). |
 | `standalone_entries` | file_version_id, object_id, workbench_id | Composite FKs as for `pack_entries` |
+| `staging_usage` | workbench_id, bytes | PK(workbench_id). Equals `sum(staged_blobs.size)` for the workbench, kept by `staged_blobs` triggers (migration 0013). No FK to `workbenches` here or on `staging_reservations`: an FK check would wait for a version transaction's workbench lock |
+| `staging_reservations` | id, workbench_id, size, created_at | Global staging capacity a small write took before its version transaction; deleted by that transaction, released on failure, or released as stale after the orphan grace period |
+| `staging_total` | bytes (one row) | Equals `sum(staged_blobs.size) + sum(staging_reservations.size)`; the global staging limit is checked against it |
+
+**Paths (migration 0013).** A folder's path is derived on read by `folder_path(folder_id)`, walking *up* from that folder (one primary-key lookup per level, no depth cutoff; a cycle fails loudly). A folder move is refused when the moved folder is an ancestor of the destination, checked by ID; there is no stored path and no view over every workbench's tree (audit #3). A listing resolves its folder's path once; search walks only its own workbench's tree.
 
 **Version allocation (R-12).** A new version is created with `SELECT … FROM files WHERE id = $1 FOR UPDATE`, then `latest_version + 1` is inserted. Two concurrent writers to the same file get N+1 and N+2. `write_file` without a base version never gets a conflict. A UI save with a stale base version gets `version_conflict`.
 
@@ -92,8 +97,9 @@ PostgreSQL is authoritative for all metadata, lineage, job state, transcripts an
 
 | Table | Columns | Constraints |
 |---|---|---|
-| `jobs` | id, workbench_id (WB), type (`agent_run\|simulation\|python_execution\|storage_pack\|storage_gc`), status, idempotency_key, payload JSONB, attempt, max_attempts, progress, timeout_at, lease_until, **cancel_requested_at**, failure_code, error JSONB, created_by_user, agent_run_id, tool_execution_id, request_id, created_at, started_at, ended_at | UNIQUE(workbench_id, type, idempotency_key) |
-| `simulation_runs` | id, job_id, workbench_id (WB), tool_execution_id (nullable for direct API runs), initiated_by_user, simulator_version, simulator_run_id, parameters JSONB, status, error JSONB, created_at, started_at, ended_at | — |
+| `jobs` | id, workbench_id (WB), type (`agent_run\|simulation\|python_execution\|storage_pack\|storage_gc`), status, idempotency_key (`submitSimulation:<user>:<key>`), idempotency_expires_at, payload JSONB, attempt, max_attempts, progress, timeout_at, lease_until, submitted_attempt (the attempt last sent), lease_owner (the claim holding it), polled_at, next_attempt_at, transient_failures (backoff, AR-6.4), **cancel_requested_at**, cancel_status (`accepted\|rejected`: the executor's answer), failure_code, error JSONB, created_by_user, agent_run_id, tool_execution_id, request_id, created_at, started_at, ended_at | UNIQUE(idempotency_key) where set. Migration 0015 (ticket 22); only `simulation` jobs use it so far. |
+| `simulation_runs` | id, job_id, workbench_id (WB), tool_execution_id (nullable for direct API runs), initiated_by_user, label, simulator_version, simulator_run_id, parameters JSONB, output_folder, status, error JSONB, created_at, started_at, ended_at | UNIQUE(job_id) |
+| `simulator_capabilities` | backend, capabilities JSONB (the simulator's `Capabilities`), refreshed_at | Written by the job-worker; submissions validate against it (ticket 22) |
 | `simulation_run_inputs` | simulation_run_id, file_version_id, input_name, sha256 | PK(simulation_run_id, input_name) |
 | **`sandbox_executions`** | id, job_id, workbench_id (WB), tool_execution_id, **tool_id**, **tool_version** (`run_python`, or the `script` tool that supplied the code; ADR-023), runtime (`python`), **image_digest**, python_version, package_manifest_sha256, **code_text**, **code_sha256**, limits JSONB, status, exit_code, failure_code (`timeout\|oom\|output_quota_exceeded\|cancelled\|sandbox_lost\|worker_lost\|access_revoked\|nonzero_exit`), stdout_bytes, stderr_bytes, log_file_version_id, output_folder_id, rejected_outputs JSONB, created_at, started_at, ended_at | Code is stored on this internal record, not as a workbench file (owner decision, 2026-11-13) |
 | `sandbox_execution_inputs` | sandbox_execution_id, file_version_id, mount_name, sha256 | PK(sandbox_execution_id, mount_name) |
@@ -133,7 +139,7 @@ Python code and environment aren't separate nodes. They're attributes of the `sa
 
 | Table | Columns | Notes |
 |---|---|---|
-| `idempotency_keys` | key, actor_user_id, endpoint, request_sha256, response_ref JSONB, expires_at | PK(actor_user_id, endpoint, key) |
+| `idempotency_keys` | key, actor_user_id, endpoint, request_sha256, request_fields JSONB, response_ref JSONB, owner_token, locked_until, expires_at, created_at | PK(actor_user_id, endpoint, key). `endpoint` is the contract operationId. While the first request runs: `owner_token` + `locked_until` (a renewed lease), no result. After success: per-field SHA-256 digests (`request_fields`), `response_ref` `{status, body}` (exact JSON text), `expires_at` = 24 h later. Failures leave no row (ticket 38, migration 0014). |
 | `access_tokens` | token_sha256, user_id, file_version_id, purpose (`preview\|download`), expires_at, used_at | Download: single use. Preview: multi-use within the TTL. Re-authorised on every use. |
 | `audit_events` | id, actor_user_id, actor_kind (`user\|agent_run\|system`), action, workbench_id, resource_type, resource_id, outcome, request_id, details JSONB, created_at | Append-only |
 
@@ -141,8 +147,10 @@ Python code and environment aren't separate nodes. They're attributes of the `sa
 
 | Operation | Single transaction covers |
 |---|---|
-| Small-file write | `file_versions` row, `staged_blobs` row, `files.latest_version`, lineage edges |
+| Small-file write | `file_versions` row, `staged_blobs` row (with its `staging_usage` change), claiming its `staging_reservations` row, `files.latest_version`, lineage edges. The reservation itself is taken in a short transaction *before* (it adds to `staging_total`), so the write transaction never locks anything shared between workbenches. |
 | Pack commit | storage state `staged → packed` for every entry, plus `pack_entries`. Deleting staged bytes is a **separate, idempotent cleanup step** (R-11). |
 | Turn commit | `tool_result` entries, status update to `committed` for the turn |
+| Simulation commit | All output `file_versions` (`created_by_kind = simulation_run`), their `generated_by` edges, and the terminal `simulation_runs` and `jobs` status (`Files.writeMany`, ticket 22) |
+| Simulation submission | The `jobs`, `simulation_runs` and `simulation_run_inputs` rows and the `used`/`invoked` edges |
 | Python execution commit | All output `file_versions` (with staged bytes, or standalone references uploaded beforehand), the log file version, lineage edges, and the terminal `sandbox_executions` and `jobs` status |
 | Config update | New `agent_config_versions` row, moving `workbenches.current_agent_config_version_id` |

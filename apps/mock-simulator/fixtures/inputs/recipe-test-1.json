@@ -1,0 +1,10 @@
+{
+  "synthetic": true,
+  "note": "Synthetic Mock Simulator fixture (ticket 21, content from ticket 35). M1 test pair, Test 1: more balanced flow front.",
+  "kind": "recipe",
+  "name": "M1 test pair, Test 1",
+  "passes": [
+    { "pass": 1, "volume_mg": 9.0, "dispense_s": 4.0, "dwell_s": 2.0 },
+    { "pass": 2, "volume_mg": 8.0, "dispense_s": 4.0, "dwell_s": 2.0 }
+  ]
+}

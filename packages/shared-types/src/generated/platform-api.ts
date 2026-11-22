@@ -436,7 +436,14 @@ export interface paths {
         /** @description [C] route. Lists one folder (root by default). */
         get: operations["listFolderContents"];
         put?: never;
-        /** @description [C] route. Creates a file, or a new version when `path` exists. Media type is assigned by the server (sniffed), never taken from the client. */
+        /**
+         * @description [C] route. Creates a file, or a new version when `path` exists. Media type is assigned by the server (sniffed), never
+         *     taken from the client. Missing folders along `path` are created. `expected_version` makes the write conditional on the
+         *     file's latest version number: `0` is **create-only** (the path must not hold a live file yet), `n ≥ 1` requires the
+         *     latest version to be `n`. Otherwise the answer is 409 `version_conflict` and nothing is written; concurrent create-only
+         *     uploads of one path therefore commit exactly one file. A folder at `path` (or a file blocking a folder on it) is 409
+         *     `conflict`.
+         */
         post: operations["uploadFile"];
         delete?: never;
         options?: never;
@@ -605,7 +612,12 @@ export interface paths {
             };
             cookie?: never;
         };
-        /** @description Version bytes, **always as an attachment**. Supports `Range`. */
+        /**
+         * @description Version bytes, **always as an attachment**, with `Accept-Ranges: bytes`. A single `Range: bytes=…` range gets
+         *     206 with `Content-Range` (still an attachment, same safety headers); only those bytes are fetched from storage,
+         *     after the whole version has been verified. Several ranges, an unreadable `Range` or any `If-Range` get the whole
+         *     version (200). A range starting at or past the end is 416 `range_not_satisfiable` with `Content-Range: bytes *\/<size>`.
+         */
         get: operations["downloadVersionContent"];
         put?: never;
         post?: never;
@@ -746,7 +758,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** @description [C] route. Editor or owner. */
+        /** @description [C] route. Editor or owner. Accepts `Idempotency-Key` since 0.4.13 (a creating operation, AR-11.4). */
         post: operations["createSession"];
         delete?: never;
         options?: never;
@@ -879,7 +891,13 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** @description [C] route. Idempotent. Propagates to running `run_python` jobs (ADR-022). Doesn't cancel submitted simulations. */
+        /**
+         * @description [C] route. Idempotent. Propagates to running `run_python` jobs (ADR-022). Simulations the run submitted keep running
+         *     unless `cancel_simulations` is true (D-06, decided 2026-11-18; 0.4.14): then each of the run's active simulation jobs is
+         *     cancelled through the job cancel path (`cancelJob`), subject to the simulator's capability (ADR-024). `simulations` lists
+         *     every active simulation of the run with what happened to it, so the client can say which keep running. Simulations kept
+         *     running can still be cancelled on their own later (`cancelSimulation`).
+         */
         post: operations["cancelAgentRun"];
         delete?: never;
         options?: never;
@@ -899,6 +917,7 @@ export interface paths {
             };
             cookie?: never;
         };
+        /** @description Newest first, at most 200. `agent_run_id` narrows to one run's jobs (only for the run's own user). */
         get: operations["listJobs"];
         put?: never;
         post?: never;
@@ -937,6 +956,12 @@ export interface paths {
         };
         get?: never;
         put?: never;
+        /**
+         * @description Idempotent (AR-6.3). A job the simulator hasn't accepted yet is `cancelled` at once. Otherwise the request is recorded
+         *     (`cancel_requested`) and the job-worker forwards it; the executor confirms (`cancel_status: accepted`, then `cancelled`)
+         *     or rejects it (`cancel_status: rejected`, `not_cancellable`: the job keeps running). A simulator without cancellation
+         *     (ADR-024) answers 409 `not_cancellable` here: the simulation will continue.
+         */
         post: operations["cancelJob"];
         delete?: never;
         options?: never;
@@ -953,7 +978,12 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** @description [C] route. Inputs are immutable version IDs (PR-7.2). */
+        /**
+         * @description [C] route. Inputs are immutable version IDs in the same workbench (PR-7.2), pinned with their SHA-256. `parameters` and
+         *     input names are validated against the simulator's capabilities, which the job-worker reports (the API never reaches the
+         *     simulator); before the first report the answer is 503 `simulator_unavailable` (retryable). Outputs are committed to
+         *     `output_folder` (default `/simulations/<simulation id>`) as workbench files. Owners and editors only (PR-1.4).
+         */
         post: operations["submitSimulation"];
         delete?: never;
         options?: never;
@@ -988,6 +1018,7 @@ export interface paths {
             };
             cookie?: never;
         };
+        /** @description The output file versions (each with its `path`), once the simulation has succeeded; otherwise 409 `conflict` with `details.status`. */
         get: operations["getSimulationResults"];
         put?: never;
         post?: never;
@@ -1008,6 +1039,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
+        /** @description The simulation's job through `cancelJob` (same states and errors). */
         post: operations["cancelSimulation"];
         delete?: never;
         options?: never;
@@ -1046,7 +1078,9 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * @description Causes of a file version, breadth first to `depth` hops along effect → cause edges (data-model §7). Visible node keys are
+         * @description Causes of a file version, breadth first to `depth` hops along effect → cause edges (data-model §7). A simulation run's
+         *     invoking tool execution (`tool_execution invoked simulation_run`) is part of the simulation run's hop, so a simulation
+         *     output reaches its run, inputs, tool execution, agent run and snapshot within the default depth (0.4.14). Visible node keys are
          *     `<entity_type>:<id>`; nodes in workbenches the caller can't read are redacted references, never expanded (ADR-020; grants
          *     extend visibility in ticket 25). Agent runs and tool executions are visible only to the run's user (chat sessions are private).
          *     An unreadable root is 404. At most 500 nodes (`truncated`).
@@ -1071,6 +1105,7 @@ export interface paths {
             };
             cookie?: never;
         };
+        /** @description Like file lineage from the simulation run, plus its outputs (`generated_by`) pointing at the root. `runId` is the simulation ID. */
         get: operations["getSimulationLineage"];
         put?: never;
         post?: never;
@@ -1132,7 +1167,13 @@ export interface paths {
             };
             cookie?: never;
         };
-        /** @description SSE for automatic explorer updates (PR-5.7). Events never carry content. */
+        /**
+         * @description SSE for automatic explorer updates (PR-5.7). Events never carry content. Each event's `id` is a cursor; an unknown or
+         *     expired `Last-Event-ID` gets one `cursor_expired` event and the response ends (re-list the folders). Since 0.4.14 the
+         *     job-worker publishes `job_status_changed` (`data`: job_id, type, status, progress, simulation_id) and, for committed
+         *     simulation outputs, `file_version_created` (`data`: file_id, version_id, version, path, provenance). Other writes don't
+         *     publish yet.
+         */
         get: operations["streamWorkbenchEvents"];
         put?: never;
         post?: never;
@@ -1159,7 +1200,7 @@ export interface components {
         JobStatus: "queued" | "running" | "succeeded" | "failed" | "cancelled";
         Error: {
             /** @enum {string} */
-            code: "unauthenticated" | "forbidden" | "not_found" | "validation_failed" | "conflict" | "version_conflict" | "run_active" | "run_terminal" | "not_cancellable" | "context_exceeded" | "config_invalid" | "idempotency_key_reused" | "staging_capacity_exceeded" | "access_revoked" | "unsupported_media_type" | "payload_too_large" | "last_owner" | "simulator_unavailable" | "internal";
+            code: "unauthenticated" | "forbidden" | "not_found" | "validation_failed" | "conflict" | "version_conflict" | "run_active" | "run_terminal" | "not_cancellable" | "context_exceeded" | "config_invalid" | "idempotency_key_reused" | "idempotency_request_in_progress" | "staging_capacity_exceeded" | "access_revoked" | "unsupported_media_type" | "payload_too_large" | "range_not_satisfiable" | "last_owner" | "simulator_unavailable" | "internal";
             message: string;
             request_id: string;
             retryable?: boolean;
@@ -1637,16 +1678,41 @@ export interface components {
             type?: components["schemas"]["JobType"];
             status?: components["schemas"]["JobStatus"];
             progress?: number | null;
+            /** @description For a failed simulation, the error category (for example `timeout`, `simulator_failure`, `infrastructure`) */
             failure_code?: string | null;
+            error?: null | components["schemas"]["JobError"];
             agent_run_id?: string | null;
+            simulation_id?: string | null;
+            cancel_requested?: boolean;
+            /**
+             * @description pending: recorded, not yet answered by the executor
+             * @enum {string|null}
+             */
+            cancel_status?: null | "pending" | "accepted" | "rejected";
+            attempt?: number;
             /** Format: date-time */
             created_at?: string;
             /** Format: date-time */
+            started_at?: string | null;
+            /** Format: date-time */
             ended_at?: string | null;
+        };
+        /** @description Structured job error (AR-6.3). Simulator errors keep the Simulator Service category and code. */
+        JobError: {
+            /** @enum {string} */
+            category: "input_validation" | "simulator_failure" | "timeout" | "cancelled" | "infrastructure" | "authentication" | "conflict" | "not_found" | "access_revoked";
+            /** @description For example `solver_diverged`, `timeout`, `worker_lost`, `job_lost`, `checksum_mismatch`, `not_cancellable` */
+            code: string;
+            message: string;
+            retryable?: boolean;
+            details?: {
+                [key: string]: unknown;
+            };
         };
         Simulation: {
             id?: components["schemas"]["Uuid"];
             job_id?: components["schemas"]["Uuid"];
+            workbench_id?: components["schemas"]["Uuid"];
             status?: components["schemas"]["JobStatus"];
             progress?: number | null;
             simulator_version?: string | null;
@@ -1658,9 +1724,33 @@ export interface components {
                 version_id?: components["schemas"]["Uuid"];
                 sha256?: string;
             }[];
-            error?: {
-                [key: string]: unknown;
-            } | null;
+            output_folder?: components["schemas"]["Path"];
+            label?: string | null;
+            agent_run_id?: string | null;
+            tool_execution_id?: string | null;
+            cancel_requested?: boolean;
+            /** @enum {string|null} */
+            cancel_status?: null | "pending" | "accepted" | "rejected";
+            failure_code?: string | null;
+            error?: null | components["schemas"]["JobError"];
+            /** Format: date-time */
+            created_at?: string;
+            /** Format: date-time */
+            started_at?: string | null;
+            /** Format: date-time */
+            ended_at?: string | null;
+        };
+        /** @description cancelAgentRun's answer (0.4.14): the run, plus what happened to each of its active simulations (D-06). */
+        AgentRunCancellation: components["schemas"]["AgentRun"] & {
+            simulations: {
+                simulation_id: components["schemas"]["Uuid"];
+                job_id: components["schemas"]["Uuid"];
+                /**
+                 * @description kept_running: `cancel_simulations` was false; not_cancellable: the simulator can't stop it, so it will finish
+                 * @enum {string}
+                 */
+                outcome: "kept_running" | "cancel_requested" | "cancelled" | "not_cancellable";
+            }[];
         };
         PythonExecution: {
             id?: components["schemas"]["Uuid"];
@@ -1732,9 +1822,34 @@ export interface components {
                 "application/json": components["schemas"]["Error"];
             };
         };
+        /** @description `idempotency_request_in_progress` (retryable): the first request with this `Idempotency-Key` is still running */
+        IdempotencyInProgress: {
+            headers: {
+                [name: string]: unknown;
+            };
+            content: {
+                "application/json": components["schemas"]["Error"];
+            };
+        };
         /** @description File bytes, served as an attachment. */
         FileBytes: {
             headers: {
+                "Content-Disposition": string;
+                "X-Content-Type-Options": "nosniff";
+                "Content-Security-Policy": "sandbox; default-src 'none'";
+                "Cache-Control": "private, no-store";
+                "Digest-SHA256"?: string;
+                [name: string]: unknown;
+            };
+            content: {
+                "application/octet-stream": string;
+                "*/*": string;
+            };
+        };
+        /** @description One byte range of the version (`Range`), served as an attachment. `Digest-SHA256` is the whole version's. */
+        FileBytesPart: {
+            headers: {
+                "Content-Range": string;
                 "Content-Disposition": string;
                 "X-Content-Type-Options": "nosniff";
                 "Content-Security-Policy": "sandbox; default-src 'none'";
@@ -1758,6 +1873,7 @@ export interface components {
         Cursor: string;
         Limit: number;
         Depth: number;
+        /** @description Retry safety (AR-11.4): see the conventions in `info.description`. One key per logical request; reuse it only to retry that request. */
         IdempotencyKey: string;
     };
     requestBodies: never;
@@ -1832,6 +1948,7 @@ export interface operations {
         parameters: {
             query?: never;
             header?: {
+                /** @description Retry safety (AR-11.4): see the conventions in `info.description`. One key per logical request; reuse it only to retry that request. */
                 "Idempotency-Key"?: components["parameters"]["IdempotencyKey"];
             };
             path?: never;
@@ -1854,7 +1971,16 @@ export interface operations {
                     "application/json": components["schemas"]["Workbench"];
                 };
             };
-            422: components["responses"]["Error"];
+            409: components["responses"]["IdempotencyInProgress"];
+            /** @description `validation_failed`, or `idempotency_key_reused` */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
         };
     };
     getWorkbench: {
@@ -2077,6 +2203,7 @@ export interface operations {
         parameters: {
             query?: never;
             header?: {
+                /** @description Retry safety (AR-11.4): see the conventions in `info.description`. One key per logical request; reuse it only to retry that request. */
                 "Idempotency-Key"?: components["parameters"]["IdempotencyKey"];
             };
             path?: never;
@@ -2107,7 +2234,16 @@ export interface operations {
                 };
             };
             403: components["responses"]["Error"];
-            422: components["responses"]["Error"];
+            409: components["responses"]["IdempotencyInProgress"];
+            /** @description `validation_failed`, or `idempotency_key_reused` */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
         };
     };
     revokeGrant: {
@@ -2713,6 +2849,7 @@ export interface operations {
         parameters: {
             query?: never;
             header?: {
+                /** @description Retry safety (AR-11.4): see the conventions in `info.description`. One key per logical request; reuse it only to retry that request. */
                 "Idempotency-Key"?: components["parameters"]["IdempotencyKey"];
             };
             path: {
@@ -2724,6 +2861,7 @@ export interface operations {
             content: {
                 "multipart/form-data": {
                     path: components["schemas"]["Path"];
+                    /** @description 0 = create-only; n ≥ 1 = the latest version must be n */
                     expected_version?: number;
                     /** Format: binary */
                     file: string;
@@ -2740,8 +2878,25 @@ export interface operations {
                     "application/json": components["schemas"]["FileVersion"];
                 };
             };
-            409: components["responses"]["Error"];
+            /** @description `version_conflict` (the `expected_version` condition failed, including create-only on an existing file), `conflict` (a folder occupies the path) or `idempotency_request_in_progress` */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
             413: components["responses"]["Error"];
+            /** @description `validation_failed`, or `idempotency_key_reused` (compared fields: `workbenchId`, `path`, `expected_version`, `file` by SHA-256) */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
             /** @description `staging_capacity_exceeded` (retryable) */
             503: {
                 headers: {
@@ -2974,6 +3129,7 @@ export interface operations {
         parameters: {
             query?: never;
             header: {
+                /** @description Retry safety (AR-11.4): see the conventions in `info.description`. One key per logical request; reuse it only to retry that request. */
                 "Idempotency-Key"?: components["parameters"]["IdempotencyKey"];
                 "If-Match": string;
             };
@@ -2998,8 +3154,17 @@ export interface operations {
                 };
             };
             403: components["responses"]["Error"];
-            /** @description `version_conflict` */
+            /** @description `version_conflict` or `idempotency_request_in_progress` */
             409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description `validation_failed`, or `idempotency_key_reused` (compared fields: `fileId`, `If-Match`, `body` by SHA-256) */
+            422: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -3022,6 +3187,7 @@ export interface operations {
         parameters: {
             query?: never;
             header?: {
+                /** @description Retry safety (AR-11.4): see the conventions in `info.description`. One key per logical request; reuse it only to retry that request. */
                 "Idempotency-Key"?: components["parameters"]["IdempotencyKey"];
             };
             path: {
@@ -3046,6 +3212,24 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["FileVersion"];
+                };
+            };
+            /** @description `conflict`, `version_conflict` or `idempotency_request_in_progress` */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description `validation_failed`, or `idempotency_key_reused` */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
                 };
             };
             /** @description `staging_capacity_exceeded` (retryable) */
@@ -3084,7 +3268,9 @@ export interface operations {
     downloadVersionContent: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                Range?: string;
+            };
             path: {
                 fileId: components["parameters"]["FileId"];
                 versionId: components["parameters"]["VersionId"];
@@ -3094,14 +3280,25 @@ export interface operations {
         requestBody?: never;
         responses: {
             200: components["responses"]["FileBytes"];
-            206: components["responses"]["FileBytes"];
+            206: components["responses"]["FileBytesPart"];
             404: components["responses"]["Error"];
+            /** @description `range_not_satisfiable` */
+            416: {
+                headers: {
+                    "Content-Range": string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
         };
     };
     restoreVersion: {
         parameters: {
             query?: never;
             header?: {
+                /** @description Retry safety (AR-11.4): see the conventions in `info.description`. One key per logical request; reuse it only to retry that request. */
                 "Idempotency-Key"?: components["parameters"]["IdempotencyKey"];
             };
             path: {
@@ -3122,6 +3319,16 @@ export interface operations {
                 };
             };
             403: components["responses"]["Error"];
+            409: components["responses"]["IdempotencyInProgress"];
+            /** @description `idempotency_key_reused` */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
             /** @description `staging_capacity_exceeded` (retryable) */
             503: {
                 headers: {
@@ -3257,7 +3464,10 @@ export interface operations {
     createSession: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Retry safety (AR-11.4): see the conventions in `info.description`. One key per logical request; reuse it only to retry that request. */
+                "Idempotency-Key"?: components["parameters"]["IdempotencyKey"];
+            };
             path?: never;
             cookie?: never;
         };
@@ -3280,6 +3490,16 @@ export interface operations {
                 };
             };
             403: components["responses"]["Error"];
+            409: components["responses"]["IdempotencyInProgress"];
+            /** @description `validation_failed`, or `idempotency_key_reused` */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
         };
     };
     getSession: {
@@ -3394,6 +3614,7 @@ export interface operations {
         parameters: {
             query?: never;
             header?: {
+                /** @description Retry safety (AR-11.4): see the conventions in `info.description`. One key per logical request; reuse it only to retry that request. */
                 "Idempotency-Key"?: components["parameters"]["IdempotencyKey"];
             };
             path: {
@@ -3422,7 +3643,7 @@ export interface operations {
                 };
             };
             403: components["responses"]["Error"];
-            /** @description `run_active` or `context_exceeded` */
+            /** @description `run_active`, `context_exceeded` or `idempotency_request_in_progress` */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -3431,7 +3652,7 @@ export interface operations {
                     "application/json": components["schemas"]["Error"];
                 };
             };
-            /** @description `config_invalid`, or `validation_failed` for an invalid `file_refs` entry */
+            /** @description `config_invalid`, `validation_failed` for an invalid `file_refs` entry, or `idempotency_key_reused` */
             422: {
                 headers: {
                     [name: string]: unknown;
@@ -3498,7 +3719,17 @@ export interface operations {
             };
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody?: {
+            content: {
+                "application/json": {
+                    /**
+                     * @description Also stop the run's active simulations (default: keep them running).
+                     * @default false
+                     */
+                    cancel_simulations?: boolean;
+                };
+            };
+        };
         responses: {
             /** @description Cancellation requested */
             202: {
@@ -3506,7 +3737,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["AgentRun"];
+                    "application/json": components["schemas"]["AgentRunCancellation"];
                 };
             };
             /** @description `run_terminal` */
@@ -3525,6 +3756,7 @@ export interface operations {
             query?: {
                 type?: components["schemas"]["JobType"];
                 cursor?: components["parameters"]["Cursor"];
+                agent_run_id?: components["schemas"]["Uuid"];
             };
             header?: never;
             path: {
@@ -3543,6 +3775,7 @@ export interface operations {
                     "application/json": components["schemas"]["Job"][];
                 };
             };
+            404: components["responses"]["Error"];
         };
     };
     getJob: {
@@ -3565,6 +3798,7 @@ export interface operations {
                     "application/json": components["schemas"]["Job"];
                 };
             };
+            404: components["responses"]["Error"];
         };
     };
     cancelJob: {
@@ -3587,6 +3821,8 @@ export interface operations {
                     "application/json": components["schemas"]["Job"];
                 };
             };
+            403: components["responses"]["Error"];
+            404: components["responses"]["Error"];
             /** @description `run_terminal` or `not_cancellable` */
             409: {
                 headers: {
@@ -3602,6 +3838,7 @@ export interface operations {
         parameters: {
             query?: never;
             header?: {
+                /** @description Retry safety (AR-11.4): see the conventions in `info.description`. One key per logical request; reuse it only to retry that request. */
                 "Idempotency-Key"?: components["parameters"]["IdempotencyKey"];
             };
             path?: never;
@@ -3619,6 +3856,7 @@ export interface operations {
                         [key: string]: unknown;
                     };
                     output_folder?: components["schemas"]["Path"];
+                    label?: string;
                 };
             };
         };
@@ -3630,6 +3868,27 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["Simulation"];
+                };
+            };
+            403: components["responses"]["Error"];
+            404: components["responses"]["Error"];
+            409: components["responses"]["IdempotencyInProgress"];
+            /** @description `validation_failed` (an input, name or parameter the simulator doesn't accept), or `idempotency_key_reused` */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description `simulator_unavailable` (retryable): the simulator's capabilities aren't known yet */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
                 };
             };
         };
@@ -3654,6 +3913,7 @@ export interface operations {
                     "application/json": components["schemas"]["Simulation"];
                 };
             };
+            404: components["responses"]["Error"];
         };
     };
     getSimulationResults: {
@@ -3680,6 +3940,7 @@ export interface operations {
                     };
                 };
             };
+            404: components["responses"]["Error"];
             409: components["responses"]["Error"];
         };
     };
@@ -3703,7 +3964,17 @@ export interface operations {
                     "application/json": components["schemas"]["Simulation"];
                 };
             };
-            409: components["responses"]["Error"];
+            403: components["responses"]["Error"];
+            404: components["responses"]["Error"];
+            /** @description `run_terminal` or `not_cancellable` */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
         };
     };
     getPythonExecution: {
@@ -3776,6 +4047,7 @@ export interface operations {
                     "application/json": components["schemas"]["LineageGraph"];
                 };
             };
+            404: components["responses"]["Error"];
         };
     };
     getAgentRunLineage: {

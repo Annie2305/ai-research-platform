@@ -131,6 +131,10 @@ describe("migrations (AR-9.1)", () => {
         { version: "0009", name: "0009_object_storage.sql" },
         { version: "0010", name: "0010_access_tokens.sql" },
         { version: "0011", name: "0011_lineage.sql" },
+        { version: "0012", name: "0012_streamed_object_digest.sql" },
+        { version: "0013", name: "0013_file_query_scale.sql" },
+        { version: "0014", name: "0014_idempotency_keys.sql" },
+        { version: "0015", name: "0015_simulation_jobs.sql" },
       ]);
     } finally {
       await pool.end();

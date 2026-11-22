@@ -67,8 +67,8 @@ export class Lineage {
     if (type === "file_version") {
       const r = (await this.pool.query(
         `SELECT v.workbench_id, v.version, v.sha256, v.size, v.media_type, v.created_at, v.created_by_kind, f.id AS file_id, f.name, f.deleted_at,
-                rtrim(p.path,'/') || '/' || f.name AS path
-         FROM file_versions v JOIN files f ON f.id=v.file_id JOIN folder_paths p ON p.id=f.folder_id WHERE v.id=$1`, [id])).rows[0];
+                rtrim(folder_path(f.folder_id),'/') || '/' || f.name AS path
+         FROM file_versions v JOIN files f ON f.id=v.file_id WHERE v.id=$1`, [id])).rows[0];
       return r && { workbenchId: r.workbench_id, attributes: { file_id: r.file_id, name: r.name, path: r.path, version: r.version, sha256: r.sha256, size: r.size, media_type: r.media_type, created_by_kind: r.created_by_kind, created_at: r.created_at.toISOString(), deleted: !!r.deleted_at } };
     }
     if (type === "agent_run") {
@@ -83,7 +83,15 @@ export class Lineage {
       const r = (await this.pool.query("SELECT r.workbench_id, r.user_id, t.tool_id, t.tool_version, t.tool_call_id, t.status, t.started_at FROM tool_executions t JOIN agent_runs r ON r.id=t.agent_run_id WHERE t.id=$1", [id])).rows[0];
       return r && { workbenchId: r.workbench_id, ownerUserId: r.user_id, attributes: { tool_id: r.tool_id, tool_version: r.tool_version, tool_call_id: r.tool_call_id, status: r.status, started_at: r.started_at.toISOString() } };
     }
-    return undefined; // simulation_run and sandbox_execution nodes arrive with Phases 4 and 5
+    if (type === "simulation_run") {
+      const r = (await this.pool.query(
+        `SELECT s.workbench_id, s.job_id, s.status, s.simulator_version, s.parameters, s.label, s.output_folder, s.error, s.created_at, s.ended_at,
+                COALESCE((SELECT jsonb_agg(jsonb_build_object('name', i.input_name, 'version_id', i.file_version_id, 'sha256', i.sha256) ORDER BY i.input_name)
+                          FROM simulation_run_inputs i WHERE i.simulation_run_id = s.id), '[]'::jsonb) AS inputs
+         FROM simulation_runs s WHERE s.id=$1`, [id])).rows[0];
+      return r && { workbenchId: r.workbench_id, attributes: { job_id: r.job_id, status: r.status, simulator_version: r.simulator_version, parameters: r.parameters, label: r.label, output_folder: r.output_folder, inputs: r.inputs, error_code: r.error?.code ?? null, created_at: r.created_at.toISOString(), ended_at: r.ended_at?.toISOString() ?? null } };
+    }
+    return undefined; // sandbox_execution nodes arrive with Phase 5
   }
 
   private async graph(user: string, rootType: EntityType, rootId: string, depth: number, incomingAtRoot: Relation[] = []): Promise<LineageGraph> {
@@ -145,6 +153,20 @@ export class Lineage {
           addEdge(n.key, e.relation, t.key);
           if (t.expand) next.push({ type: e.target_type, id: e.target_id, key: t.key });
         }
+        // The tool execution that invoked a simulation (or sandbox) run is one of its causes, though the edge points
+        // tool_execution → run. It is part of the run's hop (expanded in this level), so a simulation output reaches
+        // its tool execution, agent run and snapshot within the default depth.
+        if ((n.type === "simulation_run" || n.type === "sandbox_execution") && budget() > 0) {
+          const invokers = (await this.pool.query<{ source_type: EntityType; source_id: string }>(
+            "SELECT source_type, source_id FROM lineage_edges WHERE target_type=$1 AND target_id=$2 AND relation='invoked' ORDER BY created_at, id LIMIT $3",
+            [n.type, n.id, budget() + 1])).rows;
+          if (invokers.length > budget()) truncated = true;
+          for (const e of invokers.slice(0, budget())) {
+            const t = await visit(e.source_type, e.source_id);
+            addEdge(t.key, "invoked", n.key);
+            if (t.expand) frontier.push({ type: e.source_type, id: e.source_id, key: t.key });
+          }
+        }
       }
       frontier = next;
     }
@@ -163,4 +185,5 @@ export class Lineage {
 
   fileVersion(user: string, versionId: string, depth = 3) { return this.graph(user, "file_version", versionId, depth); }
   agentRun(user: string, runId: string, depth = 3) { return this.graph(user, "agent_run", runId, depth, ["executed_in", "generated_by"]); }
+  simulation(user: string, simulationId: string, depth = 3) { return this.graph(user, "simulation_run", simulationId, depth, ["generated_by"]); }
 }

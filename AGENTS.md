@@ -14,9 +14,17 @@ Issues live as local markdown files under `.scratch/<feature-slug>/` in this rep
 
 Five triage roles (`needs-triage`, `needs-info`, `ready-for-agent`, `ready-for-human`, `wontfix`) plus `done` for finished tickets, recorded as a `Status:` line in each ticket file. Set `Status: done` in the same commit that finishes a ticket. See `docs/agents/triage-labels.md`.
 
+### Version control
+
+`main` changes only through a PR the Product Owner merges. Use one branch per phase during the MVP, mark phases with annotated tags, and never squash or rewrite merged history, because the docs cite commit hashes. Commit only your own paths. See `docs/agents/version-control.md`.
+
 ### Domain docs
 
 Single-context: the glossary is in spec v0.4 § Glossary, and the ADRs are in `docs/decisions/initial-adrs.md`. See `docs/agents/domain.md`.
+
+### Simulator contract
+
+Read ADR-024 before changing simulator integration. Use `docs/api/simulator-service.openapi.yaml` for the platform HTTP contract, regenerate the TypeScript client with `npm run generate`, and run the AC-14 suite documented in the README. Keep the Mock Simulator on the internal Compose `sim` network with the job-worker as its only client. The mock holds the token's SHA-256 verifier. The production punderfill adapter follows ADR-024.
 
 ### Code navigation: Trail-Code (`trail` / graft)
 
@@ -33,6 +41,6 @@ This repo has a code map. Use it before reading or grepping broadly, whichever a
 
 - The map refreshes itself on the next query when it's behind the code. Run `trail build` after large changes, or if `trail status` says it's stale.
 - Prefix commands with `DO_NOT_TRACK=1` (no telemetry).
-- `trail note` saves what a session worked out to `.trail/learnings/`. Whether `.trail/` is committed is still the Product Owner's decision, so don't commit it yet.
+- `trail note` saves what a session worked out to `.trail/learnings/`. `.trail/` is committed (Product Owner, 2026-11-18), except what `.trail/.gitignore` excludes (`cache/`, `statusline.cjs`); commit a new learning with the change it belongs to.
 - Setup details: `docs/agents/trail-code.md`. Claude Code loads Trail automatically through the SessionStart hook in `.claude/settings.json`; other agents run the commands above directly.
 

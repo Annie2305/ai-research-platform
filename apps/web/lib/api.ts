@@ -1,7 +1,7 @@
 import type { PlatformComponents } from "@arp/shared-types";
 import type { LibraryConfig } from "./library";
 type ConfigSchemas = PlatformComponents["schemas"];
-import type { AgentRun, ApiError, ContentUrl, File, FileVersion, Folder, FolderListing, Session, TranscriptEntry, User, Workbench, WorkbenchPage } from "@arp/shared-types";
+import type { AgentRun, AgentRunCancellation, ApiError, Job, ContentUrl, File, FileVersion, Folder, FolderListing, Session, TranscriptEntry, User, Workbench, WorkbenchPage } from "@arp/shared-types";
 
 /** Typed client for the platform API. Types are generated from platform-api.openapi.yaml (AR-11.5). */
 export class ApiRequestError extends Error {
@@ -81,6 +81,14 @@ export const api = {
       body: JSON.stringify({ destination_workbench_id: destinationWorkbenchId, path }),
     }),
   getFile: (fileId: string) => request<File>(`/api/v1/files/${encodeURIComponent(fileId)}`),
+  /**
+   * Files of one workbench whose path contains `query` (1–200 characters), ordered by path; at most 200. With
+   * `includeShared`, resources shared with the workbench too (marked `shared`, read-only).
+   */
+  searchFiles: (workbenchId: string, query: string, includeShared = false) =>
+    request<File[]>(
+      `/api/v1/workbenches/${encodeURIComponent(workbenchId)}/search?q=${encodeURIComponent(query)}${includeShared ? "&include_shared=true" : ""}`,
+    ),
   listVersions: (fileId: string) => request<FileVersion[]>(`/api/v1/files/${encodeURIComponent(fileId)}/versions`),
   restoreVersion: (fileId: string, versionId: string) =>
     request<FileVersion>(`/api/v1/files/${encodeURIComponent(fileId)}/versions/${encodeURIComponent(versionId)}/restore`, { method: "POST" }),
@@ -106,12 +114,15 @@ export const api = {
       throw new InvalidTextEncodingError();
     }
   },
-  /** Saves a new version; `baseVersion` goes in If-Match, so a stale base fails with `version_conflict` (PR-4.4). */
-  saveContent: (fileId: string, baseVersion: number, body: string) =>
+  /**
+   * Saves a new version; `baseVersion` goes in If-Match, so a stale base fails with `version_conflict` (PR-4.4).
+   * With `idempotencyKey`, a retry of the same save returns the version first saved instead of adding one (ticket 38).
+   */
+  saveContent: (fileId: string, baseVersion: number, body: string | Blob, idempotencyKey?: string) =>
     request<FileVersion>(`/api/v1/files/${encodeURIComponent(fileId)}/content`, {
       method: "PUT",
       body,
-      headers: { "content-type": "application/octet-stream", "if-match": String(baseVersion) },
+      headers: { "content-type": "application/octet-stream", "if-match": String(baseVersion), ...(idempotencyKey ? { "idempotency-key": idempotencyKey } : {}) },
     }),
   // ---------------------------------------------------------------- chat (PR-3.x)
   listSessions: (workbenchId: string) => request<Session[]>(`/api/v1/workbenches/${encodeURIComponent(workbenchId)}/sessions`),
@@ -135,17 +146,34 @@ export const api = {
     } while (cursor);
     return { items, next_cursor: null };
   },
-  /** Starts an agent run; `run_active` or `context_exceeded` when admission fails. */
-  sendMessage: (sessionId: string, text: string) =>
-    request<AgentRun>(`/api/v1/sessions/${encodeURIComponent(sessionId)}/messages`, { method: "POST", body: JSON.stringify({ text }) }),
+  /**
+   * Starts an agent run; `run_active` or `context_exceeded` when admission fails. `fileRefs` are committed version IDs
+   * (at most 20), stored as `message.attachments`; a version that isn't a live file of the session's workbench is 422.
+   */
+  sendMessage: (sessionId: string, text: string, fileRefs: readonly string[] = []) =>
+    request<AgentRun>(`/api/v1/sessions/${encodeURIComponent(sessionId)}/messages`, {
+      method: "POST",
+      body: JSON.stringify(fileRefs.length ? { text, file_refs: fileRefs.map((version_id) => ({ version_id })) } : { text }),
+    }),
   getRun: (runId: string) => request<AgentRun>(`/api/v1/agent-runs/${encodeURIComponent(runId)}`),
-  cancelRun: (runId: string) => request<AgentRun>(`/api/v1/agent-runs/${encodeURIComponent(runId)}/cancel`, { method: "POST" }),
+  /** D-06 (ticket 22): without `cancelSimulations` the run's active simulations keep running (the server default). */
+  cancelRun: (runId: string, cancelSimulations?: boolean) =>
+    request<AgentRunCancellation>(`/api/v1/agent-runs/${encodeURIComponent(runId)}/cancel`, cancelSimulations === undefined ? { method: "POST" } : { method: "POST", body: JSON.stringify({ cancel_simulations: cancelSimulations }) }),
+  /** The jobs one of the caller's runs started (its simulations), newest first. */
+  runJobs: (workbenchId: string, runId: string, cursor?: string) =>
+    request<Job[]>(`/api/v1/workbenches/${encodeURIComponent(workbenchId)}/jobs?agent_run_id=${encodeURIComponent(runId)}${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`),
+  workbenchEventsUrl: (workbenchId: string) => `/api/v1/workbenches/${encodeURIComponent(workbenchId)}/events`,
   runEventsUrl: (runId: string) => `/api/v1/agent-runs/${encodeURIComponent(runId)}/events`,
-  /** Creates the file at `path`, or a new version when it exists. The server assigns the media type (ADR-017). */
-  uploadFile: (workbenchId: string, path: string, file: Blob) => {
+  /**
+   * Creates the file at `path`, or a new version when it exists. The server assigns the media type (ADR-017).
+   * `expectedVersion` makes it conditional: 0 creates only (409 `version_conflict` when the path holds a file).
+   * With `idempotencyKey`, a retry of the same upload returns the version first committed instead of adding one (ticket 38).
+   */
+  uploadFile: (workbenchId: string, path: string, file: Blob, expectedVersion?: number, idempotencyKey?: string) => {
     const form = new FormData();
     form.set("path", path);
+    if (expectedVersion !== undefined) form.set("expected_version", String(expectedVersion));
     form.set("file", file);
-    return request<FileVersion>(`/api/v1/workbenches/${encodeURIComponent(workbenchId)}/files`, { method: "POST", body: form });
+    return request<FileVersion>(`/api/v1/workbenches/${encodeURIComponent(workbenchId)}/files`, { method: "POST", body: form, headers: idempotencyKey ? { "idempotency-key": idempotencyKey } : undefined });
   },
 };

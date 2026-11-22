@@ -24,6 +24,10 @@ export type TranscriptEntry = Schemas["TranscriptEntry"];
 export type AgentRun = Schemas["AgentRun"];
 export type RunEvent = Schemas["RunEvent"];
 export type WorkbenchEvent = Schemas["WorkbenchEvent"];
+export type Job = Schemas["Job"];
+export type JobError = Schemas["JobError"];
+export type Simulation = Schemas["Simulation"];
+export type AgentRunCancellation = Schemas["AgentRunCancellation"];
 
 export type ApiPath = keyof paths;
 

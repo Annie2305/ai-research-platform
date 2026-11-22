@@ -1,10 +1,14 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState, type DragEvent, type KeyboardEvent, type ReactNode } from "react";
+import { createPortal } from "react-dom";
 import type { File as ApiFile, Folder, FolderListing } from "@arp/shared-types";
 import {
   ChevronDown,
   ChevronRight,
+  CircleAlert,
+  CircleCheck,
+  Clock,
   Copy,
   Ellipsis,
   FileText,
@@ -13,7 +17,9 @@ import {
   FolderOpen,
   FolderPlus,
   History,
+  LoaderCircle,
   Pencil,
+  RotateCcw,
   Trash2,
   Upload,
   X,
@@ -33,18 +39,23 @@ import { ApiRequestError, api } from "@/lib/api";
 import { safeStorage } from "@/lib/browser-storage";
 import { openContextMenuFromKeyboard } from "@/lib/context-menu-key";
 import { copyName, fileErrorText as errorText } from "@/lib/file-actions";
+import { attemptKey, destinationGone, replayable, retryNeedsWarning, tooLarge, UPLOAD_LIMIT_BYTES, uploadFailure, uploadItemText, uploadStatusText, type UploadItem } from "@/lib/uploads";
 import { cn } from "@/lib/utils";
 import { DeleteDialog } from "./delete-dialog";
+import { FileSearchControls, FileSearchResults, useFileSearch } from "./file-search";
 import { NameDialog } from "./name-dialog";
 
 /**
  * File Explorer (PR-5.1 to PR-5.6, PR-5.9): the current workbench's logical folder tree, loaded one folder at a time,
- * and a read-only "Shared with this workbench" section.
+ * and a read-only "Shared with this workbench" section. A scoped name/path search with type filters (HC-07) covers the
+ * tree with its results while active; the tree stays mounted, so clearing the search returns to it unchanged.
  * Owners and editors upload, create, rename, move (drag and drop or the Move action), copy and delete.
  * Viewers and shared items are read-only. Every write is re-checked by the API.
  */
 interface Props {
   workbenchId: string;
+  /** Named in upload progress, so the destination is unambiguous. */
+  workbenchName?: string;
   canWrite: boolean;
   /** Opens a file in the Result Viewer (Enter or double-click on a file). */
   onOpenFile?: (file: ApiFile) => void;
@@ -86,7 +97,17 @@ interface Entry {
 type DialogState = { kind: "new-folder" } | { kind: "rename" | "copy" | "delete"; entry: Entry } | null;
 type Notice = { kind: "status" | "error"; text: string } | null;
 
-export function FileExplorer({ workbenchId, canWrite, onOpenFile, onOpenVersions, layoutStorageKey, refreshSignal = 0 }: Props) {
+/** One set of files chosen or dropped together (HC-05). `pass` is the keys sent in the current or last pass. */
+interface UploadBatch {
+  id: number;
+  into: Place;
+  destination: string;
+  items: UploadItem[];
+  pass: number[];
+  running: boolean;
+}
+
+export function FileExplorer({ workbenchId, workbenchName, canWrite, onOpenFile, onOpenVersions, layoutStorageKey, refreshSignal = 0 }: Props) {
   const [listings, setListings] = useState<Record<string, FolderListing>>({});
   const [loadError, setLoadError] = useState<string | null>(null);
   const [expanded, setExpanded] = useState<ReadonlySet<string>>(new Set());
@@ -96,21 +117,63 @@ export function FileExplorer({ workbenchId, canWrite, onOpenFile, onOpenVersions
   const [dropKey, setDropKey] = useState<string | null>(null);
   const [notice, setNotice] = useState<Notice>(null);
   const [busy, setBusy] = useState(false);
+  const [uploads, setUploads] = useState<UploadBatch | null>(null);
+  /** The batch whose updates still apply; bumped when the workbench changes or the Explorer unmounts, which stops it. */
+  const uploadBatch = useRef(0);
+  const uploadRunning = useRef(false);
+  const uploading = !!uploads?.running;
+  /** Any write in flight: the move/rename/folder operations' own flag, or the upload batch's state (never shared). */
+  const locked = busy || uploading;
+  const uploadButton = useRef<HTMLButtonElement>(null);
+  /** The live region sits outside the panes (portalled to body), so a hidden compact pane can't silence it. */
+  const [liveRoot, setLiveRoot] = useState<HTMLElement | null>(null);
+  useEffect(() => setLiveRoot(document.body), []);
+  /** The workbench whose listings may still be applied, and the latest request per folder: older responses are dropped. */
+  const currentWorkbench = useRef(workbenchId);
+  const listingRequest = useRef(new Map<string, number>());
   const [dialog, setDialog] = useState<DialogState>(null);
-  const [shared, setShared] = useState<FolderListing | null>(null);
   const [sharedChildren, setSharedChildren] = useState<Record<string, FolderListing>>({});
   const fileInput = useRef<HTMLInputElement>(null);
   const loadedKeys = useRef<Set<string>>(new Set());
   /** Entries rendered in this pass, by ID, so a right-click can find the item it landed on. */
   const entryIndex = useRef(new Map<string, Entry>());
   const split = useDefaultLayout({ id: layoutStorageKey, panelIds: ["own", "shared"], storage: safeStorage });
+  /** Bumped when a loaded folder is re-fetched (after a write here, or a change signalled from elsewhere). */
+  const [filesRevision, setFilesRevision] = useState(0);
+  const [shared, setShared] = useState<FolderListing | null>(null);
+  /** The shared listing failed: "nothing shared" is unknown, so the shared scope still searches. */
+  const [sharedFailed, setSharedFailed] = useState(false);
+  /** A write succeeded: an open search asks again, whether or not the tree's follow-up listing works. */
+  const filesChanged = () => setFilesRevision((n) => n + 1);
+  const search = useFileSearch({
+    workbenchId,
+    revision: filesRevision,
+    onOpenFile,
+    sharedEmpty: !!shared && !sharedFailed && (shared.folders?.length ?? 0) + (shared.files?.length ?? 0) === 0,
+  });
+  const searchScopeName = workbenchName ?? "this workbench";
 
   /** Re-fetches one folder of this workbench. */
   const refresh = useCallback(
     async (key: string) => {
-      const listing = await api.listFolder(workbenchId, key === ROOT ? undefined : key);
+      const request = (listingRequest.current.get(key) ?? 0) + 1;
+      listingRequest.current.set(key, request);
+      // Only the newest response for this folder, in the workbench still shown, may replace the listing. A stale
+      // failure is dropped too, so it can't remove a newer listing (refreshLoaded's catch) or report an error.
+      const stale = () => currentWorkbench.current !== workbenchId || listingRequest.current.get(key) !== request;
+      const refetch = loadedKeys.current.has(key);
+      let listing: FolderListing;
+      try {
+        listing = await api.listFolder(workbenchId, key === ROOT ? undefined : key);
+      } catch (e) {
+        if (stale()) return;
+        throw e;
+      }
+      if (stale()) return;
       loadedKeys.current.add(key);
       setListings((prev) => ({ ...prev, [key]: listing }));
+      // Files may have changed: an open search asks again.
+      if (refetch) setFilesRevision((n) => n + 1);
     },
     [workbenchId],
   );
@@ -123,14 +186,17 @@ export function FileExplorer({ workbenchId, canWrite, onOpenFile, onOpenVersions
     await Promise.all(
       [...loadedKeys.current].map((k) =>
         refresh(k).catch(() => {
+          if (currentWorkbench.current !== workbenchId) return;
           loadedKeys.current.delete(k);
           setListings((prev) => Object.fromEntries(Object.entries(prev).filter(([key]) => key !== k)));
         }),
       ),
     );
-  }, [refresh]);
+  }, [refresh, workbenchId]);
 
   useEffect(() => {
+    currentWorkbench.current = workbenchId;
+    listingRequest.current = new Map();
     loadedKeys.current = new Set();
     setListings({});
     setExpanded(new Set());
@@ -139,9 +205,25 @@ export function FileExplorer({ workbenchId, canWrite, onOpenFile, onOpenVersions
     setNotice(null);
     setLoadError(null);
     setShared(null);
+    setSharedFailed(false);
     setSharedChildren({});
-    refresh(ROOT).catch((e: unknown) => setLoadError(errorText(e)));
-    api.listShared(workbenchId).then(setShared, () => setShared({ folders: [], files: [], next_cursor: null }));
+    setUploads(null);
+    setBusy(false);
+    const current = () => currentWorkbench.current === workbenchId;
+    refresh(ROOT).catch((e: unknown) => current() && setLoadError(errorText(e)));
+    api.listShared(workbenchId).then(
+      (listing) => current() && setShared(listing),
+      () => {
+        if (!current()) return;
+        setShared({ folders: [], files: [], next_cursor: null });
+        setSharedFailed(true);
+      },
+    );
+    return () => {
+      // Leaving the workbench (or unmounting) stops its upload batch: files not yet sent stay unsent.
+      uploadBatch.current++;
+      uploadRunning.current = false;
+    };
   }, [refresh, workbenchId]);
 
   // Changes made elsewhere (for example a save in the Result Viewer) show up without a reload.
@@ -172,27 +254,133 @@ export function FileExplorer({ workbenchId, canWrite, onOpenFile, onOpenVersions
     if (!isOpen && !loaded) load().catch((e: unknown) => setNotice({ kind: "error", text: `Couldn't open ${entry.path}: ${errorText(e)}` }));
   };
 
-  async function uploadFiles(files: readonly globalThis.File[], into: Place) {
+  /** Starts uploading files chosen or dropped together. One batch at a time: more files wait until it finishes. */
+  function uploadFiles(files: readonly globalThis.File[], into: Place) {
+    if (fileInput.current) fileInput.current.value = "";
     if (files.length === 0) return;
-    setBusy(true);
-    setNotice(null);
-    const done: string[] = [];
-    try {
-      for (const file of files) {
-        const version = await api.uploadFile(workbenchId, joinPath(into.path, file.name), file);
-        done.push(`${file.name} (v${version.version})`);
-      }
-      setNotice({ kind: "status", text: `Uploaded ${done.join(", ")} to ${into.path}.` });
-    } catch (e) {
-      const prefix = done.length ? `Uploaded ${done.join(", ")}, then the upload stopped: ` : "Upload failed: ";
-      setNotice({ kind: "error", text: prefix + errorText(e) });
-    } finally {
-      setBusy(false);
-      if (fileInput.current) fileInput.current.value = "";
-      await refresh(into.key).catch(() => undefined);
-      expand(into.key);
+    if (uploadRunning.current) {
+      setNotice({ kind: "error", text: "An upload is already in progress. Add these files again when it finishes." });
+      return;
     }
+    const batch: UploadBatch = {
+      id: ++uploadBatch.current,
+      into,
+      destination: destinationText(into),
+      items: files.map((file, key) => ({ key, file, name: file.name, status: "waiting" })),
+      pass: [],
+      running: true,
+    };
+    void runUploads(batch, batch.items.map((i) => i.key), false);
   }
+
+  const destinationText = (place: Place) => (workbenchName ? `${place.path} in ${workbenchName}` : place.path);
+
+  /**
+   * The destination folder as it is now, by ID: a retry must follow a rename or move, never recreate the old path.
+   * Null when the folder is unavailable (deleted, or no longer accessible); "unknown" when it exists but its path can't
+   * be found from here (moved somewhere not loaded, and empty).
+   */
+  async function currentPlace(into: Place): Promise<Place | null | "unknown" | "unchecked"> {
+    if (into.key === ROOT) return ROOT_PLACE;
+    const gone = (e: unknown) => e instanceof ApiRequestError && (e.status === 404 || e.status === 403);
+    let own: FolderListing;
+    try {
+      own = await api.listFolder(workbenchId, into.key);
+    } catch (e) {
+      return gone(e) ? null : "unchecked";
+    }
+    // A loaded folder that's gone can't hold the destination; any other failure means the search is incomplete.
+    let incomplete = false;
+    const loaded = await Promise.all(
+      [...loadedKeys.current]
+        .filter((k) => k !== into.key)
+        .map((k) => api.listFolder(workbenchId, k === ROOT ? undefined : k).catch((e: unknown) => ((incomplete ||= !gone(e)), null))),
+    );
+    const listed = loaded.flatMap((l) => l?.folders ?? []).find((f) => f.id === into.key)?.path;
+    const child = [...(own.folders ?? []), ...(own.files ?? [])].find((c) => c.path && c.name)?.path;
+    const path = listed ?? (child ? child.slice(0, -(child.split("/").pop()!.length + 1)) || "/" : undefined);
+    return path ? { key: into.key, path } : incomplete ? "unchecked" : "unknown";
+  }
+
+  /**
+   * Sends the files in `keys` one at a time, continuing past failures; a finished file's folder refreshes at once (not
+   * awaited, so the next file starts; `refresh` drops any response older than the newest). A retry re-sends the failed
+   * files to where their folder is now, with each file's own Idempotency-Key (ticket 38): a retry after a lost answer
+   * gets the version first committed instead of adding one; after the folder moved, the server refuses the changed
+   * path (422 `idempotency_key_reused`) and the message says where to look.
+   */
+  async function runUploads(start: UploadBatch, keys: number[], retry: boolean) {
+    const { id } = start;
+    let batch = start;
+    const live = () => uploadBatch.current === id;
+    if (retry) {
+      // A file whose exact-retry promise lapsed (its key is past the replay window) is told so before anything is sent;
+      // the next Retry sends it with a fresh key (ticket 38).
+      const now = Date.now();
+      const warn = keys.filter((k) => retryNeedsWarning(start.items.find((i) => i.key === k)!, now));
+      if (warn.length) {
+        setUploads({ ...start, items: start.items.map((i) => (warn.includes(i.key) ? { ...i, error: i.staleError, warned: true } : i)), running: false });
+        return;
+      }
+    }
+    let items = batch.items.map((i): UploadItem => (keys.includes(i.key) ? { ...i, status: "waiting", error: undefined, retryable: undefined, staleError: undefined } : i));
+    const publish = (running: boolean) => live() && setUploads({ ...batch, items, pass: keys, running });
+    const update = (key: number, change: Partial<UploadItem>) => {
+      items = items.map((i) => (i.key === key ? { ...i, ...change } : i));
+      publish(true);
+    };
+    uploadRunning.current = true;
+    setNotice(null);
+    publish(true);
+    if (retry) {
+      // Never fall back to the captured path: it may have been renamed, and the API would recreate it.
+      const place = await currentPlace(batch.into).catch(() => "unchecked" as const);
+      if (!live()) return;
+      if (place === null || place === "unknown" || place === "unchecked") {
+        const reason = destinationGone(batch.into.path, place === null ? "unavailable" : place === "unknown" ? "moved" : "unchecked");
+        for (const key of keys) update(key, { status: "failed", error: reason, retryable: place === "unchecked" });
+        keys = [];
+      } else if (place.path !== batch.into.path) {
+        batch = { ...batch, into: place, destination: destinationText(place) };
+        publish(true);
+      }
+    }
+    const { into } = batch;
+    for (const key of keys) {
+      if (!live()) return;
+      const item = items.find((i) => i.key === key)!;
+      if (item.file.size > UPLOAD_LIMIT_BYTES) {
+        update(key, { status: "failed", error: tooLarge(item.file.size).message, retryable: false });
+        continue;
+      }
+      // One Idempotency-Key per file, reused by its retries while the server can still replay it (ticket 38).
+      const sent = attemptKey(item.attemptKey);
+      update(key, { status: "uploading", attemptKey: sent });
+      try {
+        const version = await api.uploadFile(workbenchId, joinPath(into.path, item.name), item.file, undefined, sent.key);
+        update(key, { status: "done", version: version.version });
+        filesChanged();
+        void refresh(into.key).catch(() => undefined);
+      } catch (e) {
+        const failure = uploadFailure(e, item.name, item.file.size, into.path, replayable(sent));
+        update(key, { status: "failed", error: failure.message, retryable: failure.retryable, staleError: failure.stale, warned: false });
+      }
+    }
+    if (!live()) return;
+    uploadRunning.current = false;
+    publish(false);
+    // A retry may have followed a rename or move: re-list everything loaded so the tree shows where the files went.
+    await (retry ? refreshLoaded() : refresh(into.key).catch(() => undefined));
+    expand(into.key);
+  }
+
+  /** Retry and Dismiss disappear when used: focus moves to the Upload file button, which stays in place. */
+  const focusUploadButton = () => requestAnimationFrame(() => uploadButton.current?.focus());
+
+  // A later action's message replaces a fully successful upload's results; failures stay until dismissed or retried.
+  useEffect(() => {
+    if (notice) setUploads((u) => (u && !u.running && u.items.every((i) => i.status === "done") ? null : u));
+  }, [notice]);
 
   /** Why `entry` can't go into `dest`, or null when the move is allowed. */
   const moveProblem = (entry: Entry, dest: Place): string | null => {
@@ -213,6 +401,7 @@ export function FileExplorer({ workbenchId, canWrite, onOpenFile, onOpenVersions
     try {
       if (entry.kind === "file") await api.moveFile(entry.id, destId);
       else await api.moveFolder(entry.id, destId);
+      filesChanged();
       setSelected({ ...entry, path: joinPath(dest.path, entry.name), parent: dest });
       setMoving(null);
       setNotice({ kind: "status", text: `Moved ${entry.name} to ${dest.path}.` });
@@ -413,7 +602,7 @@ export function FileExplorer({ workbenchId, canWrite, onOpenFile, onOpenVersions
     if (!entry) {
       return canWrite ? (
         <>
-          <Item onSelect={() => fileInput.current?.click()}>
+          <Item disabled={locked} onSelect={() => fileInput.current?.click()}>
             <Upload aria-hidden /> Upload file…
           </Item>
           <Item onSelect={() => setDialog({ kind: "new-folder" })}>
@@ -440,7 +629,7 @@ export function FileExplorer({ workbenchId, canWrite, onOpenFile, onOpenVersions
     if (editableEntry) {
       if (entry.kind === "folder") {
         items.push(
-          <Item key="upload" onSelect={() => fileInput.current?.click()}>
+          <Item key="upload" disabled={locked} onSelect={() => fileInput.current?.click()}>
             <Upload aria-hidden /> Upload file here…
           </Item>,
           <Item key="new" onSelect={() => setDialog({ kind: "new-folder" })}>
@@ -518,14 +707,23 @@ export function FileExplorer({ workbenchId, canWrite, onOpenFile, onOpenVersions
   return (
     <div className="flex h-full flex-col text-sm">
       <div className="flex flex-col gap-1 border-b px-2 py-1.5">
+        <FileSearchControls search={search} workbenchName={searchScopeName} />
         <div className="flex flex-wrap items-center gap-1">
           {canWrite && (
             <>
-              <Button variant="ghost" size="sm" disabled={busy} onClick={() => fileInput.current?.click()}>
-                <Upload aria-hidden />
-                Upload file
+              {/* aria-disabled, not disabled, so focus stays on the button while its files upload. */}
+              <Button
+                ref={uploadButton}
+                variant="ghost"
+                size="sm"
+                aria-disabled={locked || undefined}
+                className="aria-disabled:opacity-50"
+                onClick={() => !locked && fileInput.current?.click()}
+              >
+                {uploads?.running ? <LoaderCircle aria-hidden className="animate-spin motion-reduce:animate-none" /> : <Upload aria-hidden />}
+                {uploads?.running ? "Uploading…" : "Upload file"}
               </Button>
-              <Button variant="ghost" size="sm" disabled={busy} onClick={() => setDialog({ kind: "new-folder" })}>
+              <Button variant="ghost" size="sm" disabled={locked} onClick={() => setDialog({ kind: "new-folder" })}>
                 <FolderPlus aria-hidden />
                 New folder
               </Button>
@@ -536,7 +734,7 @@ export function FileExplorer({ workbenchId, canWrite, onOpenFile, onOpenVersions
               <Button
                 variant="ghost"
                 size="sm"
-                disabled={busy || !!moving || (!!selected && !canEditSelected && !showHistory)}
+                disabled={locked || !!moving || (!!selected && !canEditSelected && !showHistory)}
                 aria-disabled={!selected || undefined}
                 aria-label={selected ? `Actions for ${selected.name}` : "Actions: select a file or folder first"}
                 title={selected ? undefined : "Select a file or folder first"}
@@ -599,6 +797,19 @@ export function FileExplorer({ workbenchId, canWrite, onOpenFile, onOpenVersions
         </div>
       )}
 
+      <UploadPanel
+        batch={uploads}
+        liveRoot={liveRoot}
+        onRetry={(keys) => {
+          if (uploads) void runUploads(uploads, keys, true);
+          focusUploadButton();
+        }}
+        onDismiss={() => {
+          setUploads(null);
+          focusUploadButton();
+        }}
+      />
+
       <div className="empty:hidden">
         {notice && (
           <p
@@ -610,9 +821,11 @@ export function FileExplorer({ workbenchId, canWrite, onOpenFile, onOpenVersions
         )}
       </div>
 
+      <div className="relative min-h-0 flex-1">
       <ContextMenu>
         <ContextMenuTrigger asChild>
-          <div className="min-h-0 flex-1" onContextMenuCapture={onContextMenuCapture} data-testid="explorer-body">
+          {/* Hidden (not unmounted) under search results: expansion, selection and scroll survive a search. */}
+          <div className={cn("h-full", search.covering && "invisible")} onContextMenuCapture={onContextMenuCapture} data-testid="explorer-body">
             {hasShared ? (
               <Group id="explorer-split" orientation="vertical" className="h-full" defaultLayout={split.defaultLayout} onLayoutChanged={split.onLayoutChanged}>
                 <Panel id="own" defaultSize="70%" minSize="20%">
@@ -654,6 +867,8 @@ export function FileExplorer({ workbenchId, canWrite, onOpenFile, onOpenVersions
           {actionItems(menuEntry, { Item: ContextMenuItem, Separator: ContextMenuSeparator, Shortcut: ContextMenuShortcut })}
         </ContextMenuContent>
       </ContextMenu>
+      <FileSearchResults search={search} workbenchName={searchScopeName} liveRoot={liveRoot} />
+      </div>
 
       {canWrite && (
         <NameDialog
@@ -668,6 +883,7 @@ export function FileExplorer({ workbenchId, canWrite, onOpenFile, onOpenVersions
           onSubmit={async (name) => {
             const t = target;
             await api.createFolder(workbenchId, t.key === ROOT ? undefined : t.key, name);
+            filesChanged();
             setNotice({ kind: "status", text: `Created folder ${joinPath(t.path, name)}.` });
             await refresh(t.key);
             expand(t.key);
@@ -690,6 +906,7 @@ export function FileExplorer({ workbenchId, canWrite, onOpenFile, onOpenVersions
             const { entry } = dialog;
             if (entry.kind === "file") await api.renameFile(entry.id, name);
             else await api.renameFolder(entry.id, name);
+            filesChanged();
             setSelected({ ...entry, name, path: joinPath(entry.parent.path, name) });
             setNotice({ kind: "status", text: `Renamed ${entry.name} to ${name}.` });
             await refreshLoaded();
@@ -710,6 +927,7 @@ export function FileExplorer({ workbenchId, canWrite, onOpenFile, onOpenVersions
           onSubmit={async (name) => {
             const { entry } = dialog;
             await api.copyFile(entry.id, workbenchId, joinPath(entry.parent.path, name));
+            filesChanged();
             setNotice({ kind: "status", text: `Copied ${entry.name} to ${name}.` });
             await refresh(entry.parent.key);
           }}
@@ -725,6 +943,7 @@ export function FileExplorer({ workbenchId, canWrite, onOpenFile, onOpenVersions
             const { entry } = dialog;
             if (entry.kind === "file") await api.deleteFile(entry.id);
             else await api.deleteFolder(entry.id);
+            filesChanged();
             setSelected(null);
             setExpanded((prev) => new Set([...prev].filter((k) => k !== entry.id)));
             setNotice({ kind: "status", text: `Deleted ${entry.name}.` });
@@ -735,6 +954,83 @@ export function FileExplorer({ workbenchId, canWrite, onOpenFile, onOpenVersions
 
     </div>
   );
+}
+
+/**
+ * Upload activity and per-file outcomes (HC-05). The status line is a polite live region that stays mounted, so each
+ * change (a new file, the summary) is announced once; the per-file list isn't live, and the bar animates in CSS only.
+ */
+function UploadPanel({
+  batch,
+  liveRoot,
+  onRetry,
+  onDismiss,
+}: {
+  batch: UploadBatch | null;
+  liveRoot: HTMLElement | null;
+  onRetry: (keys: number[]) => void;
+  onDismiss: () => void;
+}) {
+  const text = batch ? uploadStatusText(batch.items, batch.pass, batch.running, batch.destination) : "";
+  const failed = batch?.items.filter((i) => i.status === "failed") ?? [];
+  const retryable = failed.filter((i) => i.retryable).map((i) => i.key);
+  const showList = !!batch && (batch.items.length > 1 || failed.length > 0);
+  return (
+    <div data-testid="upload-panel" className={cn(batch ? "flex flex-col gap-1.5 border-b px-3 py-1.5 text-xs" : "contents")}>
+      <div className={cn(batch ? "flex min-w-0 items-start gap-1" : "contents")}>
+        {/* The visible copy isn't live; the portalled region below announces, so nothing is announced twice. */}
+        <p data-upload-status className={cn(batch ? "min-w-0 flex-1 break-words" : "hidden", failed.length && !batch?.running ? "text-destructive" : "text-muted-foreground")}>
+          {text}
+        </p>
+        {liveRoot &&
+          createPortal(
+            <div role="status" aria-label="Upload status" className="sr-only">
+              {text}
+            </div>,
+            liveRoot,
+          )}
+        {batch && !batch.running && (
+          <Button variant="ghost" size="icon-xs" aria-label="Dismiss upload results" onClick={onDismiss}>
+            <X aria-hidden />
+          </Button>
+        )}
+      </div>
+      {batch?.running && (
+        <div role="progressbar" aria-label="Upload in progress" className="h-1 overflow-hidden rounded-full bg-muted">
+          <div className="upload-indeterminate h-full rounded-full bg-primary/70" />
+        </div>
+      )}
+      {showList && (
+        <ul aria-label="Upload results" className="flex max-h-32 flex-col gap-0.5 overflow-auto">
+          {batch.items.map((i) => (
+            <li key={i.key} className="flex min-w-0 items-start gap-1.5">
+              <UploadIcon status={i.status} />
+              <span className="min-w-0 break-words">
+                <span className="font-medium text-foreground">{i.name}</span>
+                <span className={i.status === "failed" ? "text-destructive" : "text-muted-foreground"}>: {uploadItemText(i)}</span>
+              </span>
+            </li>
+          ))}
+        </ul>
+      )}
+      {batch && !batch.running && retryable.length > 0 && (
+        <div>
+          <Button size="xs" variant="outline" onClick={() => onRetry(retryable)}>
+            <RotateCcw aria-hidden />
+            {retryable.length === 1 ? "Retry failed upload" : `Retry ${retryable.length} failed uploads`}
+          </Button>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function UploadIcon({ status }: { status: UploadItem["status"] }) {
+  const common = "mt-px size-3.5 shrink-0";
+  if (status === "done") return <CircleCheck aria-hidden className={cn(common, "text-muted-foreground")} />;
+  if (status === "failed") return <CircleAlert aria-hidden className={cn(common, "text-destructive")} />;
+  if (status === "uploading") return <LoaderCircle aria-hidden className={cn(common, "animate-spin text-muted-foreground motion-reduce:animate-none")} />;
+  return <Clock aria-hidden className={cn(common, "text-muted-foreground")} />;
 }
 
 /** The pieces of a menu, so one item list renders in both a dropdown and a context menu. */

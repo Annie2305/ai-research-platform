@@ -10,7 +10,9 @@ import type { File, FileVersion, Folder, FolderListing, Role, User, Workbench } 
 
 export { Conflict, Forbidden, NotFound, ValidationFailed } from "./errors.ts";
 import { Conflict, Forbidden, NotFound, ValidationFailed } from "./errors.ts";
-import { ChatService } from "./chat.ts";
+import { MockSimulations } from "./simulations.ts";
+import { MockWorkbenchEvents } from "./workbench-events.ts";
+import { ChatService, type Attachment } from "./chat.ts";
 
 /** Contract `Name` schema: 1..255 characters, no slash, backslash or NUL. */
 export function validateName(name: string): string {
@@ -35,7 +37,7 @@ interface StoredVersion {
   created_by: string;
   provenance: { kind: ProvenanceKind; ref: string | null };
 }
-type ProvenanceKind = "user" | "restore" | "copy";
+type ProvenanceKind = "user" | "restore" | "copy" | "simulation_run";
 interface StoredGrant {
   id: string;
   owner_workbench_id: string;
@@ -60,9 +62,31 @@ export interface StoreOptions {
 export class Store {
   /** Chat sessions and scripted agent runs (ticket 05). */
   readonly chat: ChatService;
+  /** Simulations and their jobs (ticket 22). */
+  readonly simulations: MockSimulations;
+  /** The workbench event stream (ticket 22): only simulations publish. */
+  readonly events = new MockWorkbenchEvents();
 
   constructor(options: StoreOptions = {}) {
-    this.chat = new ChatService({ roleOf: (u, w) => this.roleOf(u, w), stepMs: options.runStepMs ?? 120 });
+    this.chat = new ChatService({
+      roleOf: (u, w) => this.roleOf(u, w),
+      stepMs: options.runStepMs ?? 120,
+      attachments: (w, refs) => this.attachments(w, refs),
+      readAttachment: (u, a) => this.readAttachment(u, a),
+    });
+    this.simulations = new MockSimulations({
+      roleOf: (u, w) => this.roleOf(u, w),
+      runContext: (r) => this.chat.runContext(r),
+      version: (w, id) => {
+        const v = this.versions.get(id);
+        return v && this.files.get(v.file_id)?.workbench_id === w ? { sha256: v.sha256 } : undefined;
+      },
+      writeOutput: (u, w, path, bytes, simulationId) => {
+        const v = this.writeFile(u, w, path, bytes, undefined, { kind: "simulation_run", ref: simulationId });
+        return { file_id: v.file_id!, version_id: v.id!, version: v.version!, size: v.size!, media_type: v.media_type!, sha256: v.sha256! };
+      },
+      publish: (w, type, data) => this.events.publish(w, type, data),
+    });
   }
 
   private users = new Map<string, StoredUser>();
@@ -91,6 +115,14 @@ export class Store {
   roleOf(userId: string, workbenchId: string): Role | undefined {
     if (this.workbenches.get(workbenchId)?.deleted) return undefined;
     return this.members.get(workbenchId)?.get(userId);
+  }
+
+  /** Access checks of the write routes, for Idempotency-Key replays (ticket 38): NotFound or Forbidden as the route. */
+  assertWorkbenchWrite(userId: string, workbenchId: string): void { this.requireRole(userId, workbenchId, ["owner", "editor"]); }
+  assertFileWrite(userId: string, fileId: string): void { this.requireFileWrite(userId, this.liveFile(fileId)); }
+  assertCopy(userId: string, fileId: string, destinationWorkbenchId: string): void {
+    this.fileReadAccess(userId, this.liveFile(fileId));
+    this.requireRole(userId, destinationWorkbenchId, ["owner", "editor"]);
   }
 
   private requireRole(userId: string, workbenchId: string, allowed: readonly Role[]): Role {
@@ -138,6 +170,10 @@ export class Store {
 
   addMember(workbenchId: string, userId: string, role: Role): void {
     this.members.get(workbenchId)!.set(userId, role);
+  }
+  /** Test seam (no member routes in the mock yet). */
+  removeMember(workbenchId: string, userId: string): void {
+    this.members.get(workbenchId)?.delete(userId);
   }
 
   private toWorkbench(userId: string, id: string): Workbench {
@@ -210,7 +246,7 @@ export class Store {
    * Saves a file at `path` (uploadFile, seed data): creates the file, or a new version when the path exists.
    * Missing folders along the path are created. Media type is sniffed, never taken from the client (ADR-017).
    */
-  writeFile(userId: string, workbenchId: string, path: string, bytes: Buffer, expectedVersion?: number): FileVersion {
+  writeFile(userId: string, workbenchId: string, path: string, bytes: Buffer, expectedVersion?: number, provenance: StoredVersion["provenance"] = { kind: "user", ref: null }): FileVersion {
     this.requireRole(userId, workbenchId, ["owner", "editor"]);
     const { folderId, name } = this.resolveFilePath(workbenchId, path, expectedVersion);
     let file = this.childFile(folderId, name);
@@ -218,7 +254,7 @@ export class Store {
       throw new Conflict("version_conflict", `expected version ${expectedVersion}, latest is ${file?.latest_version ?? 0}`);
     }
     file ??= this.newFile(workbenchId, folderId, name);
-    return this.appendVersion(file, bytes, userId, { kind: "user", ref: null });
+    return this.appendVersion(file, bytes, userId, provenance);
   }
 
   /** saveContent (PR-4.4): a new version only when `baseVersion` is still the latest, else `version_conflict`. */
@@ -292,9 +328,10 @@ export class Store {
       existingParent = this.childFolder(existingParent, segment)?.id;
     }
     const existing = existingParent ? this.childFile(existingParent, name) : undefined;
+    // A folder at the destination is a name clash whatever expected_version says (contract 0.4.12).
+    if (existingParent && this.childFolder(existingParent, name)) throw new Conflict("conflict", "a folder occupies the destination");
     if (expectedVersion !== undefined && (existing?.latest_version ?? 0) !== expectedVersion) throw new Conflict("version_conflict", "the file version changed");
     if (copying && existing) throw new Conflict("conflict", "the destination exists");
-    if (existingParent && this.childFolder(existingParent, name)) throw new Conflict("conflict", "a folder occupies the destination");
     const folderId = this.ensureFolderPath(workbenchId, segments.join("/"));
     if (this.childFolder(folderId, name)) throw new Conflict("conflict", `a folder named ${name} already exists here`);
     return { folderId, name };
@@ -456,6 +493,69 @@ export class Store {
       .sort((a, b) => a.name.localeCompare(b.name))
       .map((f) => this.toFile(f, shared));
     return { folders, files, next_cursor: null };
+  }
+
+  /**
+   * searchFiles: live files of one workbench whose path contains `query` (case-insensitive), by path, at most 200.
+   * With `includeShared`, also the live files `listShared` reaches (granted files, and every file below a granted
+   * folder), marked shared (read-only); their paths are in the owning workbench.
+   */
+  searchFiles(userId: string, workbenchId: string, query: string, includeShared = false): File[] {
+    if (!this.roleOf(userId, workbenchId)) throw new NotFound();
+    const q = query.toLowerCase();
+    const own = [...this.files.values()]
+      .filter((f) => f.workbench_id === workbenchId && !f.deleted && !this.inDeletedFolder(f))
+      .map((f) => this.toFile(f));
+    const shared = includeShared ? this.sharedFiles(userId, workbenchId) : [];
+    return [...own, ...shared]
+      .filter((f) => f.path!.toLowerCase().includes(q))
+      .sort((a, b) => a.path!.localeCompare(b.path!) || a.id!.localeCompare(b.id!))
+      .slice(0, 200);
+  }
+
+  /** Every live file reached by the grants `listShared` shows (to this workbench or the caller), once each. */
+  private sharedFiles(userId: string, workbenchId: string): File[] {
+    const { folders = [], files = [] } = this.listShared(userId, workbenchId);
+    const byId = new Map<string, File>(files.map((f) => [f.id!, f]));
+    if (folders.length === 0) return [...byId.values()];
+    // Only the granted folders' own workbenches are looked at; a file counts when a granted folder is an ancestor.
+    const roots = new Set(folders.map((f) => f.id!));
+    const sources = new Set(folders.map((f) => f.workbench_id!));
+    for (const f of this.files.values()) {
+      if (!sources.has(f.workbench_id) || f.deleted || this.inDeletedFolder(f)) continue;
+      for (let folder = this.folders.get(f.folder_id); folder; folder = folder.parent_id ? this.folders.get(folder.parent_id) : undefined) {
+        if (roots.has(folder.id)) {
+          byId.set(f.id, this.toFile(f, true));
+          break;
+        }
+      }
+    }
+    return [...byId.values()];
+  }
+
+  private inDeletedFolder(f: StoredFile): boolean {
+    for (let folder = this.folders.get(f.folder_id); folder; folder = folder.parent_id ? this.folders.get(folder.parent_id) : undefined) {
+      if (folder.deleted) return true;
+    }
+    return false;
+  }
+
+  /** Chat attachments (file_refs, ticket 18 contract): versions of live files in the session's workbench, else 422. */
+  private attachments(workbenchId: string, refs: string[]): Attachment[] {
+    return [...new Set(refs)].map((id) => {
+      const v = this.versions.get(id);
+      const f = v && this.files.get(v.file_id);
+      if (!v || !f || f.deleted || f.workbench_id !== workbenchId) throw new ValidationFailed("file_refs must be versions of live files in this workbench", { field: "file_refs" });
+      return { version_id: v.id, file_id: f.id, version: v.version, name: f.name, path: this.toFile(f).path!, media_type: v.media_type, size: v.bytes.length, sha256: v.sha256 };
+    });
+  }
+
+  /** What the scripted agent's read_file returns for an attachment, re-authorised at read time (a removed member can't read). */
+  private readAttachment(userId: string, a: Attachment): string {
+    const { version } = this.readVersion(userId, a.file_id, a.version_id);
+    return version.media_type.startsWith("text/") || version.media_type === "application/json"
+      ? version.bytes.toString("utf8").slice(0, 4000)
+      : `${version.media_type}, ${version.bytes.length} bytes (binary)`;
   }
 
   getFile(userId: string, fileId: string): File {

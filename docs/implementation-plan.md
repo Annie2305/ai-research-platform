@@ -171,6 +171,41 @@ Open, not blocking the exit: the unpackable-file fallback (F-05/F-51) stays exte
 
 Exit: AC-09, AC-10, AC-14 (mock run), AC-19, and the preset parts of AC-20.
 
+**Ticket 22 (done 2026-11-22; four review rounds, full suites, real E2E, AC-14 and a Compose smoke passed).** Items 1–4 are done; item 5 is ticket 34.
+
+**Ticket 34 (done 2026-11-22; two review rounds; full suites, S3, real E2E, SIGKILL and a Compose seeding smoke passed).** AC-19 and the preset parts of AC-20 are recorded below, with placeholder bundle content until ticket 35.
+
+| Item | Status (2026-11-22) | Evidence |
+|---|---|---|
+| 1. Simulator client generated from `simulator-service.openapi.yaml` | Done | Ticket 21 (types); ticket 22: `HttpSimulatorClient` behind the platform `Simulator` interface (`apps/api/src/simulation/simulator.ts`, ADR-024), cancel as an optional capability. `npm run generate` reproduces both generated files byte for byte. |
+| 2. Mock Simulator with service-token authentication on the `sim` network | Done | Ticket 21 (`d14ec3c`) |
+| 3. Simulation jobs, tools, status streaming, output commit and lineage | Done (ticket 22) | Migration 0015 (`jobs`, `simulation_runs`, `simulation_run_inputs`, `simulator_capabilities`); contract 0.4.14; job-worker simulation pass (`simulation/worker.ts`); `streamWorkbenchEvents` on the real API |
+| 4. Contract suite | Done | Ticket 21 (AC-14 on the mock) |
+| 5. Preset tools over the simulation tools, the seeded `underfill` bundle | Done (ticket 34, 2026-11-22; placeholder content until ticket 35) | `apps/api/domain-bundles/underfill` (data), seeded by the job-worker through `apps/api/src/library/seed.ts`; preset registration checks fixed `parameters` against the simulator's reported schema (`checkPresetSimulatorParameters`). No migration, no contract change. |
+
+| AC | Evidence (ticket 22) |
+|---|---|
+| AC-09 | `apps/api/test/simulations.test.ts`: a scripted agent run calls `run_simulation` on pinned Recipe A v3 inputs (returns `queued` at once) and `get_simulation_status`; the job-worker pass runs it on the Python Mock Simulator; a second run polls and calls `get_simulation_results`. Outputs are workbench files on the workbench event stream (`file_version_created`, `job_status_changed`) and in the folder listing the File Explorer uses, with verified bytes. `simulation-job-worker-process.test.ts`: the same through the real job-worker process configured only by `SIMULATOR_URL`/`SIMULATOR_TOKEN`/`REDIS_URL`. |
+| AC-10, simulation parts | Same test: from an output version (default depth) the lineage has `generated_by` → the simulation run (simulator version, parameters, job, input hashes), `used` → each pinned input version with its SHA-256 (v1 although v2 exists), `invoked` ← the `run_simulation` tool execution, `executed_in` → the agent run, `configured_by` → the snapshot; `/lineage/simulations/{id}` adds the outputs. |
+| Cancel and failure fixtures | Same file: `solver_diverged` (failed, `simulator_failure`), `timeout_s` (failed, `timeout`), `worker_lost` resubmitted to 3 attempts (failed, `infrastructure`), a corrupted artefact (failed, `checksum_mismatch`, nothing committed), a lost run after a mock restart (failed, "simulation service restarted; job lost"), queued cancel (at once), running cancel (via the simulator), refused cancel (`not_cancellable`, it finishes), no cancel capability (409 `not_cancellable`). |
+| D-06 | Same file and `apps/mock-api/test/api.test.ts`: `cancelAgentRun` without a body and with `cancel_simulations: false` keeps the run's simulations running (`kept_running`), each then cancelled on its own; with `true` they are cancelled through the job cancel path; a refusal is reported as `not_cancellable`. E2E `tests/e2e/simulations.spec.ts` (mock): Cancel on a run with an active simulation asks **Stop the simulations too?** with **Keep simulations running** focused; each choice sends `cancel_simulations` false/true with the expected simulation state; Escape leaves the run going; a run without simulations is cancelled without asking. |
+| Outputs in the File Explorer | Same E2E spec: a simulation's output folder and `result.json` appear in the Explorer from the workbench event stream without a reload (the real API publishes the same events; `simulations.test.ts`). |
+
+| AC (ticket 34) | Evidence |
+|---|---|
+| PR-2.10, seeding | `apps/api/test/domain-bundles.test.ts`: the directory seeds 8 versions (1 skill, 4 prompts, 2 presets, the bundle) on a fresh database; seeding again inserts nothing and leaves every row's `xmin` unchanged; two concurrent seeds serialise (one inserts, one finds all unchanged); changed content at an existing version is refused; a seed whose new preset fails the simulator's schema writes nothing; a stale capabilities row with an unreachable simulator never seeds, a successful refresh in the process does (`DomainBundleSeeder`); items are validated against the authoring routes' request schema; symbolic links are refused. `simulation-job-worker-process.test.ts`: the real job-worker process seeds once it has recorded the Mock Simulator's capabilities. Compose smoke (separate project): first start logs 8 inserted, a restart logs `inserted: [], unchanged: 8`. |
+| AC-19, seeded bundle | `domain-bundles.test.ts`: applying `underfill` 0.1.0 to a fresh workbench and saving gives a schema-2 snapshot with `bundles: [{ bundle_id: "underfill", version: "0.1.0", customised: false }]`, the skill and `system` prompt in the system text (message templates not); removing `write_file` makes it `customised: true`; removing a preset the skill requires is `config_invalid`. |
+| AC-20, presets over `run_simulation` | `domain-bundles.test.ts`: a scripted agent run on the snapshot saved exactly as applied (raw `run_simulation` not enabled) calls `underfill_quick_preview` on pinned Recipe A v3 inputs; the job-worker submits to the Mock Simulator through a recorder, which receives exactly `{ detail: "summary" }`; a call that passes `parameters` is refused (`parameters: unknown field`) and submits nothing. The tool execution records the preset ID, version 0.1.0 and the merged input. The output's lineage graph equals that of a `run_simulation` call with the same parameters in a second run on a second snapshot (the bundle plus `run_simulation`) (same edges, parameters and inputs; same `result.json` hash), except the tool execution's tool. Registration: fixed parameters the reported schema rejects (unknown `detail`, an extra property, an out-of-range number) are `config_invalid`; without reported capabilities a simulation preset is refused. Chains, shadowing, duplicate names and the handler allowlist: `presets.test.ts` (ticket 32). |
+| Domain boundary | `apps/api/test/domain-boundary.test.ts`: none of the identifiers read from `apps/api/domain-bundles` (the domain and bundle ID as words; skill, prompt and tool IDs and tool names as word sequences) occurs in any identifier, split at camelCase, `_` and `-` (`buildUnderfillPreset`, `UNDERFILL_DEFAULTS`, `my_underfill_tool` are caught; `punderfill` isn't), in `apps/api/src`, `apps/api/migrations`, `apps/web` or the shared packages (generated contract types excluded). |
+
+Known limits (`docs/conventions.md` › Simulations): only simulation jobs publish workbench events (ordinary writes don't refresh other open Explorers yet); a simulator that forgets its idempotency keys can't deduplicate a retried submit (a crash, or a worker pausing between its pre-POST lease check and the POST); a simulation submitted after the browser's job listing isn't asked about (the default keeps it running); a job-worker crash between the output commit and its first publish leaves a connected Explorer stale until the next event or reconnect; a crash-recovery replay returns the job's current state rather than the original 202 body; a structured 401 past the deadline is reported as `timeout`; after a listing failure the dialog can't register IDs for an early refusal; outputs are buffered per run up to the 200 MiB cap; the mock's results path goes stale after an output is renamed.
+
+Known limits (ticket 34): job-workers pointed at different simulators share one capabilities row, so during such a rollout a preset can be checked against the other simulator's schema (submission re-validates); a symlinked subdirectory that points inside the same bundle is accepted; the bundle content is placeholder (0.1.0) until ticket 35.
+
+**Phase 4 exit: met on 2026-11-22.** AC-09, AC-10 (simulation parts) and AC-14 on the Mock Simulator (tickets 21 and 22), AC-19 and the preset parts of AC-20 (ticket 34), and D-06 (ticket 22). The underfill content stays placeholder until ticket 35, and the punderfill adapter handoff doc (ADR-024) comes next.
+
+The punderfill adapter handoff doc exists: [punderfill-adapter-handoff.md](integrations/punderfill-adapter-handoff.md) (2026-11-22).
+
 ## Phase 5 — Security, sandbox and Python analysis
 
 1. Full role matrix (PR-1.4), grants (ADR-009), lineage redaction (ADR-020), audit events.
@@ -190,7 +225,7 @@ These gates must close before production:
 - a production sandbox runtime ADR and IT approval;
 - a Kubernetes no-network staging mechanism;
 - re-running AC-13 and the sandbox parts of AC-15 and AC-16 on the production runtime (**RA-01 closure**);
-- the real Simulator Service AC-14 run;
+- punderfill adapter verification against recorded vendor responses in the company environment (AC-14, ADR-024);
 - the content-origin domain (D-08);
 - the attribution policy (D-01);
 - SSO (F-29);

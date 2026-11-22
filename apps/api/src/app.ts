@@ -24,6 +24,10 @@ import { streamRunEvents } from "./chat/run-events.ts";
 import { ApiProblem, envelope, validationFailed } from "./errors.ts";
 import type { Authenticator, Principal } from "./identity/dev-auth.ts";
 import { Workbenches } from "./workbench/workbenches.ts";
+import { Idempotency, idempotencyHeaders, idempotencySecret, jsonOperation, sendIdempotent } from "./idempotency/idempotency.ts";
+import { Simulations } from "./simulation/simulations.ts";
+import { registerSimulationRoutes } from "./simulation/routes.ts";
+import { WorkbenchEvents } from "./events/workbench-events.ts";
 
 declare module "fastify" {
   interface FastifyRequest {
@@ -48,6 +52,8 @@ export interface AppDeps {
   content?: ContentConfig;
   /** HMAC key for redacted lineage references (ADR-020). */
   lineageRedactionKey?: string;
+  /** Idempotency-Key store (ticket 38); defaults to one on `pool` with digests keyed from the lineage secret. */
+  idempotency?: Idempotency;
 }
 
 export const DEFAULT_CONTENT_CONFIG: ContentConfig = { contentOrigin: "http://localhost:8081", appOrigin: "http://localhost:3000" };
@@ -88,7 +94,7 @@ function tokenSafeLogger(logger: AppDeps["logger"]): AppDeps["logger"] {
  * The app API listener (component-architecture §1). Conventions from the contract header:
  * every response carries `X-Request-Id`, errors use the `Error` envelope, and every `/api/v1` route is authenticated.
  */
-export function buildApp({ pool, redis, agentQueue, authenticate, modelPolicy, logger = false, libraryCaps = loadLibraryCaps(), storage, content = DEFAULT_CONTENT_CONFIG, lineageRedactionKey = DEV_LINEAGE_REDACTION_KEY }: AppDeps): FastifyInstance {
+export function buildApp({ pool, redis, agentQueue, authenticate, modelPolicy, logger = false, libraryCaps = loadLibraryCaps(), storage, content = DEFAULT_CONTENT_CONFIG, lineageRedactionKey = DEV_LINEAGE_REDACTION_KEY, idempotency = new Idempotency(pool, { secret: idempotencySecret(lineageRedactionKey) }) }: AppDeps): FastifyInstance {
   const app = Fastify({
     logger: tokenSafeLogger(logger),
     requestIdHeader: false,
@@ -159,10 +165,12 @@ export function buildApp({ pool, redis, agentQueue, authenticate, modelPolicy, l
       v1.addHook("onRequest", async (req) => {
         req.principal = await authenticate(req.headers);
       });
-      registerFileRoutes(v1, files, tokens);
+      registerFileRoutes(v1, files, tokens, idempotency);
       registerLineageRoutes(v1, new Lineage(pool, lineageRedactionKey));
-      registerRoutes(v1, new Workbenches(pool));
-      registerChatRoutes(v1, new Chat(pool, agentQueue, redis, modelPolicy, libraryCaps), redis);
+      registerRoutes(v1, new Workbenches(pool), idempotency);
+      const simulations = new Simulations(pool, { events: new WorkbenchEvents(redis), idempotencySecret: idempotency.secret });
+      registerChatRoutes(v1, new Chat(pool, agentQueue, redis, modelPolicy, libraryCaps), redis, idempotency, simulations);
+      registerSimulationRoutes(v1, simulations, idempotency, { pool, redis });
       registerCatalogRoutes(v1, new Catalog(pool, modelPolicy));
       registerAgentConfigRoutes(v1, new AgentConfigs(pool, modelPolicy, libraryCaps));
       registerLibraryRoutes(v1, new Library(pool, libraryCaps), new AgentConfigs(pool, modelPolicy, libraryCaps));
@@ -176,12 +184,8 @@ export function buildApp({ pool, redis, agentQueue, authenticate, modelPolicy, l
 const me = (req: { principal: Principal | null }): Principal => req.principal!;
 
 const nameSchema = { type: "string", minLength: 1, maxLength: 120 } as const;
-const idempotencyHeaders = {
-  type: "object",
-  properties: { "idempotency-key": { type: "string", minLength: 8, maxLength: 128 } },
-} as const;
 
-function registerRoutes(v1: FastifyInstance, workbenches: Workbenches) {
+function registerRoutes(v1: FastifyInstance, workbenches: Workbenches, idempotency: Idempotency) {
   v1.get("/me", async (req): Promise<User> => {
     const p = me(req);
     return { id: p.id, display_name: p.display_name, is_platform_admin: p.is_platform_admin };
@@ -205,7 +209,14 @@ function registerRoutes(v1: FastifyInstance, workbenches: Workbenches) {
         body: { type: "object", required: ["name"], additionalProperties: false, properties: { name: nameSchema } },
       },
     },
-    async (req, reply) => reply.status(201).send(await workbenches.create(me(req).id, req.body.name)),
+    async (req, reply) =>
+      sendIdempotent(idempotency, req, reply, jsonOperation(
+        "createWorkbench", 201, { name: req.body.name }, {},
+        // A replay shows the workbench only while the caller can still read it (not removed, still a member).
+        async (target) => { await workbenches.get(me(req).id, String(target.workbenchId)); },
+        ({ guard }) => workbenches.create(me(req).id, req.body.name, guard),
+        (body) => ({ workbenchId: (body as { id: string }).id }),
+      )),
   );
 
   v1.get<{ Params: { workbenchId: string } }>("/workbenches/:workbenchId", async (req) => workbenches.get(me(req).id, req.params.workbenchId));
@@ -237,7 +248,7 @@ const limitOf = (raw: string | undefined) => {
 };
 
 /** Chat sessions, messages and agent runs (contract tags `sessions` and `agent-runs`; ticket 10). */
-function registerChatRoutes(v1: FastifyInstance, chat: Chat, redis: Redis) {
+function registerChatRoutes(v1: FastifyInstance, chat: Chat, redis: Redis, idempotency: Idempotency, simulations: Simulations) {
   const titleSchema = { type: "string", maxLength: 200 } as const;
 
   v1.get<{ Params: { workbenchId: string } }>("/workbenches/:workbenchId/sessions", async (req) => chat.listSessions(me(req).id, req.params.workbenchId));
@@ -255,7 +266,12 @@ function registerChatRoutes(v1: FastifyInstance, chat: Chat, redis: Redis) {
         },
       },
     },
-    async (req, reply) => reply.status(201).send(await chat.createSession(me(req).id, req.body.workbench_id, req.body.title)),
+    async (req, reply) =>
+      sendIdempotent(idempotency, req, reply, jsonOperation(
+        "createSession", 201, { workbench_id: req.body.workbench_id, title: req.body.title }, { workbench_id: req.body.workbench_id },
+        (target) => chat.authorizeCreateSession(me(req).id, String(target.workbench_id)),
+        (hooks) => chat.createSession(me(req).id, req.body.workbench_id, req.body.title, hooks),
+      )),
   );
 
   v1.get<{ Params: { sessionId: string } }>("/sessions/:sessionId", async (req) => chat.getSession(me(req).id, req.params.sessionId));
@@ -304,13 +320,37 @@ function registerChatRoutes(v1: FastifyInstance, chat: Chat, redis: Redis) {
     async (req, reply) => {
       // Attachments are committed as workbench files first (upload), then referenced here by version (PR-3.4).
       const fileRefs = (req.body.file_refs ?? []).map((r) => r.version_id);
-      return reply.status(202).send(await chat.sendMessage(me(req).id, req.params.sessionId, req.body.text, req.id, fileRefs));
+      // A replay returns the run first created (202 with its status then); no second run is admitted or queued.
+      // An enqueue failure after the run committed is stored too (503), so a retry with the key never adds a second run.
+      return sendIdempotent(idempotency, req, reply, jsonOperation(
+        "sendMessage", 202, { sessionId: req.params.sessionId, text: req.body.text, file_refs: fileRefs }, { sessionId: req.params.sessionId },
+        (target) => chat.authorizeSend(me(req).id, String(target.sessionId)),
+        (hooks) => chat.sendMessage(me(req).id, req.params.sessionId, req.body.text, req.id, fileRefs, hooks),
+      ));
     },
   );
 
   v1.get<{ Params: { runId: string } }>("/agent-runs/:runId", async (req) => chat.getRun(me(req).id, req.params.runId));
 
-  v1.post<{ Params: { runId: string } }>("/agent-runs/:runId/cancel", async (req, reply) => reply.status(202).send(await chat.cancelRun(me(req).id, req.params.runId)));
+  // D-06 (ticket 22): the run's active simulations keep running unless `cancel_simulations`; then each goes through the
+  // job cancel path, in the run cancel's transaction. A running `run_simulation` holds the run row, so the list taken
+  // after the cancel is recorded includes it, and nothing is submitted afterwards.
+  v1.post<{ Params: { runId: string }; Body: { cancel_simulations?: boolean } | undefined }>(
+    "/agent-runs/:runId/cancel",
+    async (req, reply) => {
+      // The body is optional (a bodyless cancel is the default choice), so it is checked here rather than by a schema.
+      const body: unknown = req.body;
+      if (body !== undefined && (typeof body !== "object" || body === null || Array.isArray(body) || Object.keys(body).some((k) => k !== "cancel_simulations")
+        || ((body as { cancel_simulations?: unknown }).cancel_simulations !== undefined && typeof (body as { cancel_simulations?: unknown }).cancel_simulations !== "boolean"))) {
+        throw validationFailed("Request is invalid", { issues: [{ at: "/cancel_simulations", problem: "the body may only hold a boolean cancel_simulations" }] });
+      }
+      let outcomes: Awaited<ReturnType<Simulations["forRunCancel"]>> = [];
+      const stop = (body as { cancel_simulations?: boolean } | undefined)?.cancel_simulations === true;
+      const run = await chat.cancelRun(me(req).id, req.params.runId, async (tx) => { outcomes = await simulations.forRunCancel(me(req).id, req.params.runId, stop, tx); });
+      await simulations.announceCancelled(outcomes);
+      return reply.status(202).send({ ...run, simulations: outcomes });
+    },
+  );
 
   v1.get<{ Params: { runId: string } }>("/agent-runs/:runId/events", async (req, reply) => streamRunEvents({ chat, redis }, req, reply, me(req).id));
 }
@@ -444,4 +484,6 @@ function registerLineageRoutes(v1: FastifyInstance, lineage: Lineage) {
     lineage.fileVersion(me(req).id, req.params.versionId, Number(req.query.depth ?? 3)));
   v1.get<{ Params: { runId: string } } & Q>("/lineage/agent-runs/:runId", { schema: { querystring: depth } }, async (req) =>
     lineage.agentRun(me(req).id, req.params.runId, Number(req.query.depth ?? 3)));
+  v1.get<{ Params: { runId: string } } & Q>("/lineage/simulations/:runId", { schema: { querystring: depth } }, async (req) =>
+    lineage.simulation(me(req).id, req.params.runId, Number(req.query.depth ?? 3)));
 }

@@ -23,26 +23,35 @@ npm run typecheck
 npm test
 
 npm run dev:mock      # mock API on :8080, mock content origin on :8081
-npm run dev:web       # web app on :3000 (proxies /api to the mock)
+npm run dev:web -- -H 127.0.0.1   # web app on 127.0.0.1:3000 (proxies /api to the mock)
 ```
 
 ### Real API (identity and workbenches)
 
-The web app proxies `/api`. Routes the real API implements (`REAL_API_ROUTES` in `apps/web/next.config.ts`) go to
-`PLATFORM_API_URL` when it's set; the rest go to the mock at `MOCK_API_URL`. Both backends seed the same users and
+The web app proxies `/api`. Routes the real API implements (`REAL_API_ROUTES` in `apps/web/lib/api-backend.ts`) go to
+`PLATFORM_API_URL` when it's set; the rest go to the mock at `MOCK_API_URL`. Both are read per request, not at build time. Both backends seed the same users and
 workbenches with the same IDs (`DEV_SEED` in `@arp/shared-types`). Real workbenches start with an empty file tree;
 mock fixture files are separate. File metadata, bytes, preview tokens and download links always go to the same backend.
 With `PLATFORM_API_URL` set, point `NEXT_PUBLIC_CONTENT_ORIGIN` at the real API's content origin (below) so the app's
 CSP allows its preview frames.
 
-**With Docker:** `docker compose up --build` starts PostgreSQL, Redis, an S3-compatible store (SeaweedFS) with a
-one-shot bucket job, a one-shot migrate-and-seed job, the job-worker and the API on `:8080` (`ARP_API_PORT` changes
-the host port). Then run the mock on another port and point the web app at both:
+**With Docker:** `docker compose up --build` runs the whole app: the web app on http://localhost:3000 (dev auth as
+`researcher`), the API on `:8080` with its content origin on `:8081`, the agent-worker and job-worker, PostgreSQL,
+Redis and an S3-compatible store (SeaweedFS), plus one-shot jobs for the bucket and for migrations and the seed.
+`ARP_WEB_PORT`, `ARP_API_PORT` and `ARP_CONTENT_PORT` change the host ports. `docker compose down -v` removes it and
+its data. Images, environment variables and Kubernetes notes: [docs/architecture/deployment.md](docs/architecture/deployment.md).
+To work on the web app against the Compose API instead, stop the `web` service, run the mock on another port and
+point `next dev` at both:
 
 ```sh
-MOCK_API_PORT=8090 npm run dev:mock
-MOCK_API_URL=http://localhost:8090 PLATFORM_API_URL=http://localhost:8080 npm run dev:web
+docker compose stop web
+MOCK_API_PORT=8090 MOCK_CONTENT_PORT=8092 CONTENT_ORIGIN=http://localhost:8092 npm run dev:mock   # 8081 is the API's content origin
+MOCK_API_URL=http://localhost:8090 PLATFORM_API_URL=http://localhost:8080 NEXT_PUBLIC_CONTENT_ORIGIN=http://localhost:8081 npm run dev:web -- -H 127.0.0.1
 ```
+
+Dev auth and the mock act as the default user for any request without an identity header, so keep every
+listener loopback-only. The mock has no host option and listens on all interfaces; run it only on a trusted machine
+or behind a firewall.
 
 **Without Docker** (needs the PostgreSQL 17 server binaries, for example `brew install postgresql@17`; set `PG_BIN` if they aren't found):
 
@@ -64,6 +73,39 @@ without it, the user is `DEV_AUTH_DEFAULT_USER`.
 binaries, or the server at `TEST_DATABASE_URL` (a URL without a database name). Each run creates and drops its own
 database. `npm run test:e2e` runs the E2E suite on the mock alone; `E2E_DATABASE_URL=<url> npm run test:e2e:real`
 runs the switcher tests against the real API (that database is wiped and re-seeded).
+
+### Mock Simulator contract tests (AC-14)
+
+Compose starts the deterministic Python Mock Simulator on its internal `sim` network with the job-worker.
+The simulator publishes no host port. `GET /v1/health` needs no token. Every other operation requires the
+job-worker bearer token. Compose has a synthetic local token and its SHA-256 verifier. To override them, set
+`SIMULATOR_TOKEN` and its matching hex SHA-256 in `SIMULATOR_TOKEN_SHA256`. The server receives the verifier.
+
+Run the HTTP contract suite from the repository root with Python 3.11 or newer:
+
+```sh
+python3 -m venv apps/mock-simulator/.venv
+apps/mock-simulator/.venv/bin/python -m pip install -r tests/simulator-contract/requirements.txt
+PYTHONPATH=apps/mock-simulator apps/mock-simulator/.venv/bin/python -m unittest discover -s tests/simulator-contract -v
+```
+
+The suite starts its own loopback mock and checks every declared response status against
+[`simulator-service.openapi.yaml`](docs/api/simulator-service.openapi.yaml). Regenerate TypeScript client types
+with `npm run generate` after changing that contract. The mock returns synthetic fixtures and keeps runs in
+memory until deletion, expiry, or restart.
+
+### Simulations (ticket 22)
+
+The agent's `run_simulation`, `get_simulation_status` and `get_simulation_results` tools, and the `simulations` and
+`jobs` routes, record simulation jobs in PostgreSQL. The **job-worker** is the only simulator client: give it
+`SIMULATOR_URL`, `SIMULATOR_TOKEN` and `REDIS_URL` (Compose does). It reports the simulator's capabilities first;
+until then submissions answer `simulator_unavailable`. Outputs land in `/simulations/<simulation id>/` as workbench
+files, traced to the simulation run, its pinned inputs, the tool execution, the agent run and its snapshot.
+Cancelling an agent run keeps its simulations running unless the request says `{"cancel_simulations": true}` (D-06).
+
+The API tests in `simulations.test.ts` and `simulation-job-worker-process.test.ts` start the Python mock on loopback:
+they use `MOCK_SIMULATOR_PYTHON`, else `apps/mock-simulator/.venv/bin/python` (created as above), else `python3`,
+which needs the packages in `tests/simulator-contract/requirements.txt`.
 
 ### Models and agent configuration (ticket 13)
 
@@ -141,7 +183,12 @@ Small versions (below `STORAGE_MIN_OBJECT_BYTES + STORAGE_OBJECT_MARGIN_BYTES`, 
 their bytes staged in PostgreSQL and are readable at once. The **job-worker** packs each workbench's staged versions,
 oldest first, into one S3 object of at least that size (never mixing workbenches), reads it back, verifies it, flips
 the versions to packed in one transaction and then deletes the staged bytes. Larger versions are uploaded and verified
-as standalone objects before their metadata commits. Every read verifies SHA-256; packed reads are ranged GETs.
+as standalone objects before their metadata commits: uploads stream to S3 while they are hashed (multipart, 8 MiB
+parts) and are verified by a streamed read, so a 50 MiB upload never sits in memory whole (ticket 47). Every read
+verifies SHA-256; packed reads are ranged GETs. `read_file` and `Range` downloads fetch only the bytes asked for, after
+the whole version has been verified by a streamed hash (once per agent run for `read_file`). A process killed mid-upload
+can leave an incomplete multipart upload, which is not an object and is invisible to orphan GC: give the production
+bucket a lifecycle rule that aborts incomplete multipart uploads (for example after one day).
 
 | Variable | Default | Meaning |
 |---|---|---|
@@ -152,13 +199,16 @@ as standalone objects before their metadata commits. Every read verifies SHA-256
 | `STORAGE_PACK_MAX_BYTES` | 64 MiB | Largest pack |
 | `STORAGE_STAGING_MAX_BYTES`, `STORAGE_STAGING_WORKBENCH_MAX_BYTES` | 2 GiB, 256 MiB | Staging capacity; beyond it small writes get retryable 503 `staging_capacity_exceeded` |
 | `STORAGE_RETENTION_SLA_SECONDS` | 86400 | Staged age that raises the `retention_sla_breached` alert (the fallback, F-05, is still open) |
-| `STORAGE_ORPHAN_GRACE_SECONDS` | 3600 | Age at which an uncommitted upload is an orphan for GC |
+| `STORAGE_ORPHAN_GRACE_SECONDS` | 3600 | Age at which an uncommitted upload is an orphan for GC, and a small write's staging reservation is released as stale |
 | `STORAGE_PACK_INTERVAL_MS` | 10000 | job-worker pass interval |
 
 Set the **same storage values for the API, agent-worker and job-worker**. Every job-worker pass logs a JSON
 `storage metrics` line (backlog versions/bytes, oldest staged age, staging utilisation, orphans, damaged staged
-versions); alerts (`staging_capacity_high` at 80 %, `retention_sla_breached`, `orphaned_objects`,
-`staged_bytes_damaged`) are logged at `warn`. Only workbenches whose staged backlog can fill a pack are tried, and
+versions, reserved staging bytes, staging counter mismatches); alerts (`staging_capacity_high` at 80 %,
+`retention_sla_breached`, `orphaned_objects`, `staged_bytes_damaged`, `staging_counters_mismatch`) are logged at
+`warn`. Staging limits are checked against running counters (migration 0013); a pass that finds a counter differing
+from the rows it counts alerts, then recomputes it (`staging_counters_repaired`), and releases staging reservations
+left by crashed writers once they are older than the orphan grace period. Only workbenches whose staged backlog can fill a pack are tried, and
 each pass re-verifies 32 staged versions (rolling), so damaged staged bytes are found even when no pack is due. Development
 defaults are documented here because the spec leaves them open; production values need storage-policy approval.
 
@@ -221,7 +271,16 @@ would require a separate decision to ship licensed font assets; the current stac
 Domain Bundles use the same authoring/version/history routes with `kind: "bundle"`, `domain`, `name`, `description`,
 `version` and `manifest: { skills: [], tools: [], prompts: [], parameters?, limits? }`. Every reference must be
 approved and visible to the bundle scope; platform bundles cannot reference local or restricted platform items.
-Manifests contain no model or nested bundles. The real underfill content is delivered in ticket 34.
+Manifests contain no model or nested bundles.
+
+**Built-in bundles (ticket 34).** `apps/api/domain-bundles/<name>/bundle.json` (plus Markdown bodies) defines each
+platform-scope bundle and its skills, prompts and presets as data. The job-worker seeds them once the simulator has
+reported its parameter schema (log `domain bundles seeded`); re-seeding an unchanged version does nothing, and changed
+content at an existing version fails the seed, so give every change a new version. The `underfill` bundle (0.1.0) is
+**placeholder content** until ticket 35: a workflow skill, a `system` prompt drafted for review, three `message`
+templates, the file and simulation status/results tools, and two presets over `run_simulation`:
+`underfill_quick_preview` (`detail: summary`) and `underfill_detailed_run` (`detail: detailed`), from the Mock
+Simulator's parameter schema. `domain-boundary.test.ts` fails if a bundle identifier appears in platform code.
 
 An owner calls `POST /api/v1/workbenches/{id}/library/items/{itemId}/apply` with `{ version, draft? }`.
 It merges into the supplied unsaved draft or the current snapshot and returns `{ draft, base_etag }`; it saves nothing.
@@ -238,8 +297,10 @@ existing runs continue using copied item references (individual item withdrawal 
 
 Preset tools use those Library routes with `kind: "tool"`, `tool_kind: "preset"`, `name`, `description`, `version`,
 `base_tool: { tool_id, version }`, `fixed_arguments`, and `input_schema`. Owners/editors author local presets;
-Platform Admins register platform presets. The base must be an approved builtin (Phase 2: `mock_lookup`),
-never another preset or script. A preset inherits its base's permission, replay policy, timeout and output schema.
+Platform Admins register platform presets. The base must be an approved builtin, never another preset or script.
+A preset over `run_simulation` that fixes `parameters` is checked against the simulator's parameter schema (as the
+job-worker last read it from `GET /v1/capabilities`) when it is registered; before a job-worker has reported one,
+it is refused with `config_invalid`. A preset inherits its base's permission, replay policy, timeout and output schema.
 
 The input schema is a closed object excluding fixed properties and retaining all unfixed required fields.
 Supported narrowing uses recursive objects/arrays, matching types, tighter bounds, enum/const restrictions,
@@ -251,7 +312,8 @@ merged input. Duplicate exposed names, builtin shadowing, and withdrawn bases re
 The Phase 2 handler allowlist contains `mock_lookup` and the preset dispatcher; the eight production builtins
 and script dispatcher arrive with their implementation phases.
 
-D-09 limits are deployment settings. Set the **same values for API and agent-worker**, then restart both:
+D-09 limits are deployment settings. Set the **same values for API, agent-worker and job-worker** (it registers the
+built-in bundles; ticket 34), then restart all three:
 
 | Environment setting | Default |
 |---|---:|

@@ -1,0 +1,11 @@
+{
+  "synthetic": true,
+  "note": "Synthetic Mock Simulator fixture (ticket 21, content from ticket 35). Recipe A v3: compared with a static inspection at a matched observation point.",
+  "kind": "recipe",
+  "name": "Recipe A",
+  "version": 3,
+  "passes": [
+    { "pass": 1, "volume_mg": 10.0, "dispense_s": 4.0, "dwell_s": 2.0 },
+    { "pass": 2, "volume_mg": 7.0, "dispense_s": 4.0, "dwell_s": 2.0 }
+  ]
+}

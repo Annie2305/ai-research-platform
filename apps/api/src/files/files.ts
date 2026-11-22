@@ -7,16 +7,30 @@ import { isUuid, uuidv7 } from "../ids.ts";
 import { authorize } from "../workbench/authorization.ts";
 import { defaultStorage } from "../storage/default.ts";
 import { recordEdges, versionsUsedByRun, type Edge } from "../lineage/lineage.ts";
-import { InjectedFault, sha256, type Placement, type Storage, type StorageState } from "../storage/storage.ts";
+import { InjectedFault, type Placement, type Storage, type StorageState } from "../storage/storage.ts";
 
 type Db = Pick<pg.Pool, "query"> | pg.PoolClient;
 interface FileRow { id: string; workbench_id: string; folder_id: string; name: string; latest_version: number; deleted_at: Date | null; path: string; media_type: string }
 interface FolderRow { id: string; workbench_id: string; parent_id: string | null; name: string; path: string; deleted_at: Date | null }
-interface VersionRow { id: string; file_id: string; workbench_id: string; version: number; size: number; media_type: string; sha256: string; created_at: Date; created_by_user: string; created_by_kind: "user" | "agent_run" | "restore" | "copy"; created_by_ref: string | null; storage_state: StorageState }
-interface Provenance { kind: VersionRow["created_by_kind"]; ref: string | null }
+interface VersionRow { id: string; file_id: string; workbench_id: string; version: number; size: number; media_type: string; sha256: string; created_at: Date; created_by_user: string; created_by_kind: "user" | "agent_run" | "simulation_run" | "restore" | "copy"; created_by_ref: string | null; storage_state: StorageState }
+export interface Provenance { kind: VersionRow["created_by_kind"]; ref: string | null }
 export const MAX_FILE_BYTES = 50 * 1024 * 1024;
 /** Most rows one file search returns (contract `searchFiles`; audit #12). */
 export const SEARCH_LIMIT = 200;
+/** Bytes to store: in memory (tool writes, small saves) or streamed (uploads, copies, restores; audit #2). */
+export type FileBody = Buffer | AsyncIterable<Uint8Array>;
+/** Runs inside a write's transaction before it commits (an Idempotency-Key claim check, ticket 38). */
+export type Guard = (tx: pg.PoolClient) => Promise<void>;
+const tooLarge = () => new ApiProblem(413, "payload_too_large", "File is too large");
+/** Passes `source` through, failing with 413 as soon as it exceeds MAX_FILE_BYTES (before the excess is stored). */
+async function* capped(source: AsyncIterable<Uint8Array>): AsyncGenerator<Uint8Array> {
+  let size = 0;
+  for await (const chunk of source) {
+    size += chunk.length;
+    if (size > MAX_FILE_BYTES) throw tooLarge();
+    yield chunk;
+  }
+}
 const conflict = () => new ApiProblem(409, "conflict", "An item with that name already exists");
 const versionConflict = () => new ApiProblem(409, "version_conflict", "This file changed. Reload the latest version before saving.");
 
@@ -33,7 +47,37 @@ export function pathSegments(path: string): string[] {
 const toFolder = (f: FolderRow): Folder => ({ id: f.id, workbench_id: f.workbench_id, parent_id: f.parent_id, name: f.name, path: f.path });
 const toFile = (f: FileRow): File => ({ id: f.id, workbench_id: f.workbench_id, folder_id: f.folder_id, name: f.name, path: f.path, latest_version: f.latest_version, media_type: f.media_type, deleted: !!f.deleted_at, shared: false });
 const toVersion = (v: VersionRow): FileVersion => ({ id: v.id, file_id: v.file_id, version: v.version, size: v.size, media_type: v.media_type, sha256: v.sha256, created_at: v.created_at.toISOString(), provenance: { kind: v.created_by_kind, ref: v.created_by_ref, user_id: v.created_by_user } });
-const FILE_SELECT = `SELECT f.*, rtrim(p.path,'/') || '/' || f.name AS path, COALESCE(v.media_type,'application/octet-stream') AS media_type FROM files f JOIN folder_paths p ON p.id=f.folder_id LEFT JOIN file_versions v ON v.file_id=f.id AND v.version=f.latest_version`;
+/**
+ * Files with their path and latest media type. Paths resolve upward from the file's own folder (`folder_path`,
+ * migration 0013), never from a tree of every workbench (audit #3); a listing passes its folder's path once instead.
+ */
+const fileSelect = (folderPath = "folder_path(f.folder_id)") => `SELECT f.*, rtrim(${folderPath},'/') || '/' || f.name AS path, COALESCE(v.media_type,'application/octet-stream') AS media_type FROM files f LEFT JOIN file_versions v ON v.file_id=f.id AND v.version=f.latest_version`;
+const FILE_SELECT = fileSelect();
+/** A workbench's live folders with their paths, top-down from its root: search needs every path, but only its own. */
+const WORKBENCH_TREE = `WITH RECURSIVE tree AS (
+  SELECT id, '/'::text AS path FROM folders WHERE workbench_id=$1 AND parent_id IS NULL
+  UNION ALL
+  SELECT c.id, rtrim(t.path,'/') || '/' || c.name FROM folders c JOIN tree t ON c.parent_id=t.id WHERE c.deleted_at IS NULL
+)`;
+
+/** Runs read-only queries in one REPEATABLE READ snapshot. */
+async function snapshot<T>(pool: pg.Pool, fn: (db: pg.PoolClient) => Promise<T>): Promise<T> {
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
+    const result = await fn(client);
+    await client.query("COMMIT");
+    return result;
+  } catch (e) {
+    await client.query("ROLLBACK").catch(() => undefined);
+    throw e;
+  } finally {
+    client.release();
+  }
+}
+
+/** Bytes placed by `Files.upload`, waiting for `writeUpload` (or `discard`). */
+export interface Upload { readonly workbenchId: string; readonly placement: Placement }
 
 /** Logical files and immutable versions. Physical placement (staging, packs, standalone objects) belongs to `Storage`. */
 export class Files {
@@ -43,8 +87,11 @@ export class Files {
   private get storage(): Storage { return this.resolvedStorage ??= defaultStorage(this.pool); }
 
   /** Large bytes are uploaded before the version transaction; a failed transaction abandons them to orphan GC. */
-  private async placed<T>(wb: string, bytes: Buffer, fn: (placement: Placement) => Promise<T>): Promise<T> {
-    const placement = await this.storage.prepare(wb, bytes);
+  private async placed<T>(wb: string, body: FileBody, fn: (placement: Placement) => Promise<T>): Promise<T> {
+    if (Buffer.isBuffer(body) && body.length > MAX_FILE_BYTES) throw tooLarge();
+    return this.committing(await this.storage.prepare(wb, Buffer.isBuffer(body) ? body : capped(body)), fn);
+  }
+  private async committing<T>(placement: Placement, fn: (placement: Placement) => Promise<T>): Promise<T> {
     try {
       return await fn(placement);
     } catch (e) {
@@ -62,17 +109,18 @@ export class Files {
   }
   private async folder(db: Db, wb: string, id: string): Promise<FolderRow> {
     if (!isUuid(id)) throw notFound();
-    const f = (await db.query<FolderRow>("SELECT * FROM folder_paths WHERE id=$1 AND workbench_id=$2 AND deleted_at IS NULL", [id, wb])).rows[0];
+    const f = (await db.query<FolderRow>("SELECT f.*, folder_path(f.id) AS path FROM folders f WHERE id=$1 AND workbench_id=$2 AND deleted_at IS NULL", [id, wb])).rows[0];
     if (!f) throw notFound();
     return f;
   }
   /** Serialize namespace changes (including cross-table file/folder name checks) with workbench deletion.
    * Each version is additionally allocated under its file row lock, per R-12. */
-  private async mutation<T>(user: string, wb: string, fn: (tx: pg.PoolClient) => Promise<T>): Promise<T> {
+  private async mutation<T>(user: string, wb: string, fn: (tx: pg.PoolClient) => Promise<T>, guard?: Guard): Promise<T> {
     return inTransaction(this.pool, async tx => {
       await authorize(tx, user, wb, "file.write");
       await tx.query("SELECT id FROM workbenches WHERE id=$1 FOR UPDATE", [wb]);
       await authorize(tx, user, wb, "file.write");
+      await guard?.(tx);
       return fn(tx);
     });
   }
@@ -95,15 +143,15 @@ export class Files {
     }
     return parent;
   }
-  private async append(tx: pg.PoolClient, user: string, fileId: string, bytes: Buffer, expected: number | undefined, provenance: Provenance, placement: Placement): Promise<FileVersion> {
+  private async append(tx: pg.PoolClient, user: string, fileId: string, expected: number | undefined, provenance: Provenance, placement: Placement): Promise<FileVersion> {
     const f = (await tx.query<FileRow>("SELECT * FROM files WHERE id=$1 AND deleted_at IS NULL FOR UPDATE", [fileId])).rows[0];
     if (!f) throw notFound();
     if (expected !== undefined && expected !== f.latest_version) throw versionConflict();
     const id = uuidv7();
     const v = (await tx.query<VersionRow>(`INSERT INTO file_versions(id,file_id,workbench_id,version,size,media_type,sha256,created_by_user,created_by_kind,created_by_ref,storage_state)
       VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING *`,
-    [id, f.id, f.workbench_id, f.latest_version + 1, bytes.length, sniffMediaType(f.name, bytes), sha256(bytes), user, provenance.kind, provenance.ref, placement.kind])).rows[0]!;
-    await this.storage.commit(tx, v, bytes, placement);
+    [id, f.id, f.workbench_id, f.latest_version + 1, placement.size, sniffMediaType(f.name, placement.head), placement.sha256, user, provenance.kind, provenance.ref, placement.kind])).rows[0]!;
+    await this.storage.commit(tx, v, placement);
     await recordEdges(tx, await this.provenanceEdges(tx, v, provenance)); // same transaction as the version (data-model §9)
     await tx.query("UPDATE files SET latest_version=$2 WHERE id=$1", [f.id, v.version]);
     return toVersion(v);
@@ -115,6 +163,8 @@ export class Files {
     if (!provenance.ref) return [];
     if (provenance.kind === "copy") return [{ ...from, relation: "copied_from", targetType: "file_version", targetId: provenance.ref }];
     if (provenance.kind === "restore") return [{ ...from, relation: "restored_from", targetType: "file_version", targetId: provenance.ref }];
+    // A simulation output is generated by its simulation run; the run's `used` edges lead to the pinned inputs.
+    if (provenance.kind === "simulation_run") return [{ ...from, relation: "generated_by", targetType: "simulation_run", targetId: provenance.ref }];
     if (provenance.kind === "agent_run") {
       const used = (await versionsUsedByRun(tx, provenance.ref)).filter(id => id !== v.id);
       return [
@@ -130,10 +180,7 @@ export class Files {
     await recordEdges(this.pool, [{ sourceType: "agent_run", sourceId: runId, relation: "used", targetType: "file_version", targetId: versionId, workbenchId }]);
   }
 
-  private checkBytes(bytes: Buffer) {
-    if (bytes.length > MAX_FILE_BYTES) throw new ApiProblem(413, "payload_too_large", "File is too large");
-  }
-  private async writeAt(tx: pg.PoolClient, user: string, wb: string, path: string, bytes: Buffer, placement: Placement, expected?: number, provenance: Provenance = { kind: "user", ref: null }, copy = false) {
+  private async writeAt(tx: pg.PoolClient, user: string, wb: string, path: string, placement: Placement, expected?: number, provenance: Provenance = { kind: "user", ref: null }, copy = false) {
     const parts = pathSegments(path);
     const name = parts.pop();
     if (!name) throw validationFailed("Path must name a file");
@@ -141,31 +188,79 @@ export class Files {
     let f = (await tx.query<{ id: string }>("SELECT id FROM files WHERE folder_id=$1 AND name=$2 AND deleted_at IS NULL", [parent, name])).rows[0];
     if (copy && f) throw conflict();
     if (!f) {
-      if (expected !== undefined && expected !== 0) throw versionConflict();
+      // A folder at the path is a name clash whatever expected_version says (contract 0.4.12), so check it first.
       await this.available(tx, parent, name);
+      if (expected !== undefined && expected !== 0) throw versionConflict();
       f = { id: uuidv7() };
       await tx.query("INSERT INTO files(id,workbench_id,folder_id,name) VALUES($1,$2,$3,$4)", [f.id, wb, parent, name]);
     }
-    return this.append(tx, user, f.id, bytes, expected, provenance, placement);
+    return this.append(tx, user, f.id, expected, provenance, placement);
   }
-  async write(user: string, wb: string, path: string, bytes: Buffer, expected?: number, provenance?: Provenance) {
-    this.checkBytes(bytes);
+  async write(user: string, wb: string, path: string, body: FileBody, expected?: number, provenance?: Provenance) {
     pathSegments(path);
-    await authorize(this.pool, user, wb, "file.write"); // before anything is uploaded
-    return this.placed(wb, bytes, placement => this.mutation(user, wb, tx => this.writeAt(tx, user, wb, path, bytes, placement, expected, provenance)));
+    return this.writeUpload(user, await this.upload(user, wb, body), path, expected, provenance);
   }
-  async save(user: string, id: string, expected: number, bytes: Buffer) {
-    this.checkBytes(bytes);
+  /**
+   * The two halves of `write`, for a multipart upload whose `path` field may arrive after the file part: `upload`
+   * authorises and places the bytes (streamed and verified when large); `writeUpload` commits them as a version at
+   * `path`, or abandons the placement when that fails. An upload that is never written is abandoned by `discard`.
+   */
+  async upload(user: string, wb: string, body: FileBody): Promise<Upload> {
+    await authorize(this.pool, user, wb, "file.write"); // before anything is uploaded
+    return this.placed(wb, body, async placement => ({ workbenchId: wb, placement }));
+  }
+  async writeUpload(user: string, upload: Upload, path: string, expected?: number, provenance?: Provenance, guard?: Guard) {
+    const wb = upload.workbenchId;
+    return this.committing(upload.placement, placement => this.mutation(user, wb, tx => this.writeAt(tx, user, wb, path, placement, expected, provenance), guard));
+  }
+  async discard(upload: Upload) { await this.storage.abandon(upload.placement); }
+  /**
+   * Several new versions in one transaction (data-model §9: simulation and Python execution commits): every body is
+   * placed first, then all versions, their lineage and whatever `finalize` records (the terminal job status) commit
+   * together, or nothing does and every placement is abandoned.
+   */
+  async writeMany(user: string, wb: string, items: { path: string; body: Buffer }[], provenance: Provenance, finalize: (tx: pg.PoolClient, versions: (FileVersion & { path: string })[]) => Promise<void>): Promise<(FileVersion & { path: string })[]> {
+    for (const item of items) pathSegments(item.path);
+    await authorize(this.pool, user, wb, "file.write");
+    const placements: Placement[] = [];
+    try {
+      for (const item of items) {
+        if (item.body.length > MAX_FILE_BYTES) throw tooLarge();
+        placements.push(await this.storage.prepare(wb, item.body));
+      }
+      return await this.mutation(user, wb, async tx => {
+        const versions: (FileVersion & { path: string })[] = [];
+        for (const [i, item] of items.entries()) versions.push({ ...await this.writeAt(tx, user, wb, item.path, placements[i]!, undefined, provenance), path: item.path });
+        await finalize(tx, versions);
+        return versions;
+      });
+    } catch (e) {
+      if (!(e instanceof InjectedFault)) for (const p of placements) await this.storage.abandon(p).catch(() => undefined);
+      throw e;
+    }
+  }
+  async save(user: string, id: string, expected: number, body: FileBody, guard?: Guard) {
     const f = await this.file(this.pool, user, id, true);
-    return this.placed(f.workbench_id, bytes, placement => this.mutation(user, f.workbench_id, tx => this.append(tx, user, id, bytes, expected, { kind: "user", ref: null }, placement)));
+    return this.placed(f.workbench_id, body, placement => this.mutation(user, f.workbench_id, tx => this.append(tx, user, id, expected, { kind: "user", ref: null }, placement), guard));
+  }
+  /** Access checks of the write routes, without the effect (an Idempotency-Key replay checks them again; ticket 38). */
+  async authorizeWrite(user: string, wb: string) { await authorize(this.pool, user, wb, "file.write"); }
+  async authorizeFileWrite(user: string, id: string) { await this.file(this.pool, user, id, true); }
+  async authorizeCopy(user: string, id: string, wb: string) {
+    await this.file(this.pool, user, id);
+    await authorize(this.pool, user, wb, "file.write");
   }
   async get(user: string, id: string) { return toFile(await this.file(this.pool, user, id)); }
   async list(user: string, wb: string, folderId?: string): Promise<FolderListing> {
     await authorize(this.pool, user, wb, "workbench.read");
-    const parent = await this.folder(this.pool, wb, folderId || wb);
-    const folders = await this.pool.query<FolderRow>("SELECT * FROM folder_paths WHERE parent_id=$1 AND deleted_at IS NULL ORDER BY name,id", [parent.id]);
-    const files = await this.pool.query<FileRow>(`${FILE_SELECT} WHERE f.folder_id=$1 AND f.deleted_at IS NULL ORDER BY f.name,f.id`, [parent.id]);
-    return { folders: folders.rows.map(toFolder), files: files.rows.map(toFile), next_cursor: null };
+    // One snapshot for the folder's path and its children, so a concurrent rename or move can't combine an old
+    // parent path with a new child name (a path that never existed).
+    return snapshot(this.pool, async db => {
+      const parent = await this.folder(db, wb, folderId || wb);
+      const folders = await db.query<FolderRow>("SELECT f.*, rtrim($2::text,'/') || '/' || f.name AS path FROM folders f WHERE parent_id=$1 AND deleted_at IS NULL ORDER BY name,id", [parent.id, parent.path]);
+      const files = await db.query<FileRow>(`${fileSelect("$2::text")} WHERE f.folder_id=$1 AND f.deleted_at IS NULL ORDER BY f.name,f.id`, [parent.id, parent.path]);
+      return { folders: folders.rows.map(toFolder), files: files.rows.map(toFile), next_cursor: null };
+    });
   }
   async shared(user: string, wb: string): Promise<FolderListing> {
     await authorize(this.pool, user, wb, "workbench.read");
@@ -177,35 +272,60 @@ export class Files {
     await authorize(this.pool, user, wb, "workbench.read");
     if (!query.length || query.length > 200) throw validationFailed("Query must be 1–200 characters");
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > SEARCH_LIMIT) throw validationFailed(`Search limit must be 1–${SEARCH_LIMIT}`);
-    const rows = await this.pool.query<FileRow>(`${FILE_SELECT} WHERE f.workbench_id=$1 AND f.deleted_at IS NULL AND strpos(lower(rtrim(p.path,'/') || '/' || f.name),lower($2)) > 0 ORDER BY path,f.id LIMIT $3`, [wb, query, limit]);
+    const rows = await this.pool.query<FileRow>(`${WORKBENCH_TREE} ${fileSelect("p.path")} JOIN tree p ON p.id=f.folder_id
+      WHERE f.workbench_id=$1 AND f.deleted_at IS NULL AND strpos(lower(rtrim(p.path,'/') || '/' || f.name),lower($2)) > 0 ORDER BY path,f.id LIMIT $3`, [wb, query, limit]);
     return rows.rows.map(toFile);
   }
   async versions(user: string, id: string, historical = false): Promise<FileVersion[]> {
     await this.file(this.pool, user, id, false, historical);
     return (await this.pool.query<VersionRow>("SELECT * FROM file_versions WHERE file_id=$1 ORDER BY version DESC", [id])).rows.map(toVersion);
   }
-  private async readIn(db: Db, user: string, fileId: string, versionId?: string) {
-    const file = await this.file(db, user, fileId, false, !!versionId);
-    if (versionId && !isUuid(versionId)) throw notFound();
-    const v = (await db.query<VersionRow>(`SELECT * FROM file_versions WHERE file_id=$1 AND ${versionId ? "id=$2" : "version=$2"}`, [fileId, versionId ?? file.latest_version])).rows[0];
+  /** Authorises a read and finds the version (by ID, by number, or the latest) from metadata alone. An explicit
+   * version ID may name a version of a deleted file (pinned attachments, earlier reads); otherwise the file is live. */
+  private async locate(db: Db, user: string, fileId: string, sel: { id?: string; number?: number } = {}, historical = sel.id !== undefined) {
+    const file = await this.file(db, user, fileId, false, historical);
+    if (sel.id !== undefined && !isUuid(sel.id)) throw notFound();
+    const v = (await db.query<VersionRow>(`SELECT * FROM file_versions WHERE file_id=$1 AND ${sel.id !== undefined ? "id=$2" : "version=$2"}`, [fileId, sel.id ?? sel.number ?? file.latest_version])).rows[0];
     if (!v) throw notFound();
+    return { file, v };
+  }
+  private async readIn(db: Db, user: string, fileId: string, versionId?: string) {
+    const { file, v } = await this.locate(db, user, fileId, { id: versionId });
     return { file: toFile(file), version: toVersion(v), bytes: await this.storage.read(db, v) };
   }
+  /** Whole version, verified (length and SHA-256) before it is returned. */
   async read(user: string, fileId: string, versionId?: string) { return this.readIn(this.pool, user, fileId, versionId); }
-  async copy(user: string, id: string, wb: string, path: string, version?: number) {
-    pathSegments(path);
-    const source = await this.file(this.pool, user, id);
-    const v = version === undefined ? undefined : (await this.pool.query<{ id: string }>("SELECT id FROM file_versions WHERE file_id=$1 AND version=$2", [source.id, version])).rows[0]?.id;
-    if (version !== undefined && !v) throw notFound();
-    const read = await this.readIn(this.pool, user, id, v);
-    await authorize(this.pool, user, wb, "file.write");
-    // ADR-004: the destination gets its own copy of the bytes, placed in its own workbench's storage.
-    return this.placed(wb, read.bytes, placement => this.mutation(user, wb, tx => this.writeAt(tx, user, wb, path, read.bytes, placement, undefined, { kind: "copy", ref: read.version.id! }, true)));
+  /** Authorises a read and returns the file and version metadata without touching their bytes (audit #7). */
+  async version(user: string, fileId: string, sel: { id?: string; number?: number } = {}, historical?: boolean) {
+    const { file, v } = await this.locate(this.pool, user, fileId, sel, historical);
+    return { file: toFile(file), version: toVersion(v) };
   }
-  async restore(user: string, id: string, versionId: string) {
+  /** Verifies a version's integrity from a streamed read (no full copy in memory). */
+  async verify(user: string, fileId: string, versionId: string) {
+    const { v } = await this.locate(this.pool, user, fileId, { id: versionId });
+    await this.storage.verify(this.pool, v);
+  }
+  /**
+   * `length` bytes from `offset` of a version, fetching only those bytes (audit #6, #8). With `verify`, the whole
+   * version is first checked by a streamed hash; without it, the caller must already have verified this version.
+   */
+  async readRange(user: string, fileId: string, versionId: string, offset: number, length: number, verify: boolean) {
+    const { file, v } = await this.locate(this.pool, user, fileId, { id: versionId });
+    if (verify) await this.storage.verify(this.pool, v);
+    return { file: toFile(file), version: toVersion(v), bytes: await this.storage.readRange(this.pool, v, offset, length) };
+  }
+  async copy(user: string, id: string, wb: string, path: string, version?: number, guard?: Guard) {
+    pathSegments(path);
+    const { v } = await this.locate(this.pool, user, id, version === undefined ? {} : { number: version }, false);
+    await authorize(this.pool, user, wb, "file.write");
+    // ADR-004: the destination gets its own copy of the bytes, placed in its own workbench's storage. They stream
+    // from the source, which is verified as it is read: a mismatch fails the copy before anything commits.
+    return this.placed(wb, this.storage.stream(this.pool, v), placement => this.mutation(user, wb, tx => this.writeAt(tx, user, wb, path, placement, undefined, { kind: "copy", ref: v.id }, true), guard));
+  }
+  async restore(user: string, id: string, versionId: string, guard?: Guard) {
     const file = await this.file(this.pool, user, id, true);
-    const source = await this.readIn(this.pool, user, id, versionId);
-    return this.placed(file.workbench_id, source.bytes, placement => this.mutation(user, file.workbench_id, tx => this.append(tx, user, id, source.bytes, undefined, { kind: "restore", ref: versionId }, placement)));
+    const { v } = await this.locate(this.pool, user, id, { id: versionId });
+    return this.placed(file.workbench_id, this.storage.stream(this.pool, v), placement => this.mutation(user, file.workbench_id, tx => this.append(tx, user, id, undefined, { kind: "restore", ref: v.id }, placement), guard));
   }
   async createFolder(user: string, wb: string, parent: string | undefined, name: string): Promise<Folder> {
     validateName(name);
@@ -238,7 +358,7 @@ export class Files {
   }
   private async ownedFolder(user: string, id: string) {
     if (!isUuid(id)) throw notFound();
-    const f = (await this.pool.query<FolderRow>("SELECT * FROM folder_paths WHERE id=$1 AND deleted_at IS NULL", [id])).rows[0];
+    const f = (await this.pool.query<FolderRow>("SELECT f.*, folder_path(f.id) AS path FROM folders f WHERE id=$1 AND deleted_at IS NULL", [id])).rows[0];
     if (!f) throw notFound();
     await authorize(this.pool, user, f.workbench_id, "file.write");
     if (!f.parent_id) throw validationFailed("The root folder cannot be changed");
@@ -250,7 +370,9 @@ export class Files {
     return this.mutation(user, before.workbench_id, async tx => {
       const f = await this.folder(tx, before.workbench_id, id);
       const parent = await this.folder(tx, f.workbench_id, patch.parent_id || f.parent_id!);
-      if (parent.id === id || parent.path.startsWith(f.path + "/")) throw validationFailed("A folder cannot move into itself or a descendant");
+      // Ancestry by ID, walking up from the destination (UNION stops even on a damaged, cyclic tree).
+      const intoItself = await tx.query("WITH RECURSIVE up AS (SELECT id, parent_id FROM folders WHERE id=$1 UNION SELECT p.id, p.parent_id FROM folders p JOIN up u ON p.id=u.parent_id) SELECT 1 FROM up WHERE id=$2", [parent.id, id]);
+      if (intoItself.rowCount) throw validationFailed("A folder cannot move into itself or a descendant");
       const name = patch.name ?? f.name;
       await this.available(tx, parent.id, name, id);
       await tx.query("UPDATE folders SET name=$2,parent_id=$3 WHERE id=$1", [id, name, parent.id]);
