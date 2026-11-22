@@ -165,10 +165,10 @@ From the agent's point of view, `run_python` is a single synchronous call:
    - polls `GET /v1/runs/{id}` and publishes `job_status_changed` on the workbench event stream,
    - fetches the results manifest and artefacts, verifies each SHA-256,
    - commits every output version, its `generated_by` edge and the terminal status in one transaction, publishes `file_version_created`, and releases the simulator-side run.
-   Transient infrastructure failures are resubmitted up to `max_attempts` (3); a run the simulator no longer knows fails with "simulation service restarted; job lost".
+   Transient call failures (unreachable, or an `infrastructure` error the simulator marks retryable; a structured 5xx with `retryable: false` fails the job at once) back off, and the 8th in a row fails the job with `simulator_unavailable`. A run that reports a retryable `infrastructure` failure is resubmitted, up to `max_attempts` (3, including the first). A run the simulator no longer knows fails with "simulation service restarted; job lost".
 3. The agent polls `get_simulation_status` and then calls `get_simulation_results`.
 
-In production the job-worker's punderfill adapter uses the same platform simulator interface. It transfers pinned inputs and outputs via S3 and translates the vendor's submit, poll and manifest endpoints. Output commit and lineage remain the job-worker's responsibility.
+In production the job-worker's punderfill adapter uses the same platform simulator interface. It transfers pinned inputs and outputs via S3 and translates the vendor's submit, poll and manifest endpoints. Output commit and lineage remain the job-worker's responsibility. The adapter's interface, mapping, vendor questions and acceptance tests are in [punderfill-adapter-handoff.md](../integrations/punderfill-adapter-handoff.md).
 
 ### 4.5 Preview (ADR-017)
 

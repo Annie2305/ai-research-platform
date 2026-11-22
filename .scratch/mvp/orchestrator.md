@@ -22,7 +22,7 @@ Work strictly in this order, one ticket at a time. Before starting one, check th
 | 8 | `21` Mock Simulator and AC-14 | **Done** (2026-11-22). ADR-024 supersedes ADR-005/018 in part. |
 | 9 | `22` | **Done** (2026-11-22). Four review rounds (the fourth approved by the Product Owner). |
 | 10 | `34` | **Done** (2026-11-22). Two review rounds; closes the Phase 4 exit. |
-| 11 | punderfill adapter handoff doc (ADR-024) | Next. |
+| 11 | punderfill adapter handoff doc (ADR-024) | **Done** (2026-11-22): `docs/integrations/punderfill-adapter-handoff.md`, two Codex rounds. Queue complete; Phase 5 starts with 24 (23 needs Product Owner decisions). |
 | — | HC-06 | **Left as is** (Product Owner, 2026-11-19): recovery and purge policy undecided (F-07). |
 
 MVP tickets are in `.scratch/mvp/issues/` (`**Status:**` line); HC tickets in `.scratch/ui-healthcheck/issues/` (`Status:` line, plus the table in `.scratch/ui-healthcheck/tickets.md`). When the queue changes, update this table.

@@ -204,6 +204,8 @@ Known limits (ticket 34): job-workers pointed at different simulators share one 
 
 **Phase 4 exit: met on 2026-11-22.** AC-09, AC-10 (simulation parts) and AC-14 on the Mock Simulator (tickets 21 and 22), AC-19 and the preset parts of AC-20 (ticket 34), and D-06 (ticket 22). The underfill content stays placeholder until ticket 35, and the punderfill adapter handoff doc (ADR-024) comes next.
 
+The punderfill adapter handoff doc exists: [punderfill-adapter-handoff.md](integrations/punderfill-adapter-handoff.md) (2026-11-22).
+
 ## Phase 5 — Security, sandbox and Python analysis
 
 1. Full role matrix (PR-1.4), grants (ADR-009), lineage redaction (ADR-020), audit events.

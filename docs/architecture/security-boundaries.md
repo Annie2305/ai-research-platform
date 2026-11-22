@@ -22,7 +22,7 @@ This document states the trust model, the boundaries that enforce it, and the on
 | Python code passed to `run_python` | **Untrusted** | It's written by the LLM and may be shaped by injected content |
 | `script` tool code (ADR-023) | **Untrusted** | It's written by a user. It runs only in the CPU sandbox, like `run_python` code. |
 | Workbench-scope skill, prompt and tool-description text (ADR-023) | Trusted **only within its own workbench** | Authored by that workbench's owners and editors, and enabled only by an owner's snapshot save. It never reaches another workbench's agent. |
-| Simulator Service responses | Semi-trusted | It's an authenticated internal service, but responses are still schema-validated and size-limited |
+| Simulator Service responses | Semi-trusted | It's an authenticated internal service. The job-worker's client casts JSON responses to the generated types without a runtime schema check (the AC-14 suite validates the mock's responses in CI). At run time it checks artefact sizes from the manifest (per artefact and per run) before downloading, stops reading past the declared size, and verifies each artefact's SHA-256 |
 | Platform services (API, agent-worker, job-worker) | Trusted | They hold credentials, so they must never execute untrusted code |
 | Sandbox Manager | Trusted to control the container runtime; holds **no** application credentials | ADR-016, RA-01 |
 
@@ -79,7 +79,7 @@ Each process holds only the credentials it needs, and each network carries only 
 | web | `edge` | — | anything |
 | api (app and content-origin listeners) | `edge`, `app` | PostgreSQL, Redis, object storage, lineage redaction key, session signing key | LLM keys, Sandbox Manager token, Simulator token |
 | agent-worker | `app` | PostgreSQL, Redis, LLM provider keys (via secret store) | object-storage write keys beyond the storage adapter's needs, Sandbox Manager token, runtime socket |
-| job-worker | `app`, `sim`, `sandbox-control` | PostgreSQL, Redis, object storage, Simulator Service token, Sandbox Manager token | LLM keys, runtime socket |
+| job-worker | `app`, `sim`, `sandbox-control` | PostgreSQL, Redis, object storage, Simulator Service token (the Mock Simulator's; punderfill uses NetworkPolicy, ADR-024), Sandbox Manager token | LLM keys, runtime socket |
 | **sandbox-manager** | `sandbox-control` **only** | **Verifier** for the job-worker token, and the container runtime socket (RA-01) | **DB, S3, Redis, LLM or any application credential** |
 | sandbox container | **none** (`network_mode: none`) | nothing | everything |
 | mock-simulator | `sim` | Verifier for the job-worker token | platform credentials |
