@@ -10,7 +10,7 @@ A multi-workbench agentic research platform built on the Pi agent runtime.
 
 ## Current phase
 
-**Phase 3: Unified file storage** (starting with ticket 15; Phase 2 exited on 2026-11-14). Identity, workbenches, chat, model configuration, the Library and file workflows run on the real API (`apps/api`, PostgreSQL/Redis). File versions are durably staged in PostgreSQL and checksum-verified on read. S3 placement, isolated previews, grants and lineage follow in later tickets. **Synthetic data only.**
+**Phase 5: Security, sandbox and Python analysis** (starting with ticket 24; Phase 4 exited on 2026-11-22). Identity, workbenches, chat, model configuration, the Library, unified file storage (PostgreSQL staging, S3 packing, isolated previews, lineage) and simulations through the Mock Simulator run on the real API (`apps/api`, PostgreSQL/Redis, job-worker). Grants, role enforcement, audit events and the Python sandbox follow in Phase 5. **Synthetic data only.**
 
 ## Development
 

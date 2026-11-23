@@ -1,4 +1,4 @@
-# Orchestrator brief: tickets 47 → 34
+# Orchestrator brief: tickets 47 → 34, then Phase 5
 
 Set up by the Product Owner on 2026-11-18. You are the **orchestrator**. You don't write feature code. You hand one ticket at a time to a fresh Claude worker sub-agent, have a separate Claude **testing** sub-agent run the full verification, get an independent Codex `gpt-6.2-astra` review, judge the results, then commit, push and record it. Work through the queue below in order. The batch through 44 finished on 2026-11-21.
 
@@ -23,6 +23,7 @@ Work strictly in this order, one ticket at a time. Before starting one, check th
 | 9 | `22` | **Done** (2026-11-22). Four review rounds (the fourth approved by the Product Owner). |
 | 10 | `34` | **Done** (2026-11-22). Two review rounds; closes the Phase 4 exit. |
 | 11 | punderfill adapter handoff doc (ADR-024) | **Done** (2026-11-22): `docs/integrations/punderfill-adapter-handoff.md`, two Codex rounds. Queue complete; Phase 5 starts with 24 (23 needs Product Owner decisions). |
+| 12 | `24-role-matrix-audit.md` | Phase 5, branch `feat/phase-5-security` (Product Owner, 2026-11-24: same roles). |
 | — | HC-06 | **Left as is** (Product Owner, 2026-11-19): recovery and purge policy undecided (F-07). |
 
 MVP tickets are in `.scratch/mvp/issues/` (`**Status:**` line); HC tickets in `.scratch/ui-healthcheck/issues/` (`Status:` line, plus the table in `.scratch/ui-healthcheck/tickets.md`). When the queue changes, update this table.
@@ -49,7 +50,7 @@ MVP tickets are in `.scratch/mvp/issues/` (`**Status:**` line); HC tickets in `.
      Codex findings are input, not verdicts: check each one against the code. Send the confirmed ones to the worker with your own; note dismissed ones and why in the ticket's Comments. If Codex fails to run (auth, model unavailable), say so in the report to the Product Owner and continue with your own review.
 3. **If the review finds major problems** (data loss, security, wrong behaviour), send them back to the **same** worker (SendMessage), then review again (testing agent again; Codex again if the fixes were large). At most **three** review rounds in all (Product Owner, 2026-11-19). Minor findings (unlikely, fail-safe, or nice-to-have) don't block: record them in the ticket's Comments as known limits and finish the ticket. Major problems still open after three rounds: stop and ask the Product Owner.
 4. **When it passes, finish the ticket in one commit**: tick the checkboxes, add a `## Comments` entry with the evidence and the date, set `Status: done`, update the audit's Status line when the ticket closes audit findings, record exit evidence in `docs/implementation-plan.md` when the ticket asks for it, and rewrite `.scratch/mvp/handoff.md`. Commit only your own paths: `git commit -- <paths>`. Commit message: `feat|fix(<area>): <what> (<ticket>)`, with the attribution line from the session.
-5. **Push** the branch `feat/phase-4-simulation` (the Product Owner approved pushing after each ticket). Never push to `main`, never open or merge a PR without being asked.
+5. **Push** the phase branch (now `feat/phase-5-security`) (the Product Owner approved pushing after each ticket). Never push to `main`, never open or merge a PR without being asked.
 6. Report to the Product Owner in two or three lines (in Traditional Chinese, plain language), then start the next ticket.
 
 ## Stop and ask the Product Owner when
@@ -63,7 +64,7 @@ Ask in Traditional Chinese, in plain language, one question at a time with your 
 
 ## Worker prompt (fill in the ticket)
 
-> You are the worker for ticket `<NN>` in `~/Desktop/ai-research-platform`, branch `feat/phase-4-simulation`. Read `AGENTS.md`, `.scratch/mvp/handoff.md` (Working a ticket, Gotchas), `docs/conventions.md` and `.scratch/mvp/issues/<NN>-*.md`. Implement the ticket and its tests so every checkbox can be ticked. Follow the handoff's working rules, except: **don't commit, don't push, don't edit the handoff, don't set `Status: done`**. The orchestrator does those after review. If a checkbox can't be met, or a decision is needed that the docs don't answer, stop and say so rather than guess. Finish with a report: files changed; each checkbox with its evidence (command and result, measurements); anything skipped or not verified, stated plainly; open questions.
+> You are the worker for ticket `<NN>` in `~/Desktop/ai-research-platform`, branch `feat/phase-5-security`. Read `AGENTS.md`, `.scratch/mvp/handoff.md` (Working a ticket, Gotchas), `docs/conventions.md` and `.scratch/mvp/issues/<NN>-*.md`. Implement the ticket and its tests so every checkbox can be ticked. Follow the handoff's working rules, except: **don't commit, don't push, don't edit the handoff, don't set `Status: done`**. The orchestrator does those after review. If a checkbox can't be met, or a decision is needed that the docs don't answer, stop and say so rather than guess. Finish with a report: files changed; each checkbox with its evidence (command and result, measurements); anything skipped or not verified, stated plainly; open questions.
 
 ## Restarting
 
