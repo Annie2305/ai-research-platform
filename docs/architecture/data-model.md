@@ -141,7 +141,7 @@ Python code and environment aren't separate nodes. They're attributes of the `sa
 |---|---|---|
 | `idempotency_keys` | key, actor_user_id, endpoint, request_sha256, request_fields JSONB, response_ref JSONB, owner_token, locked_until, expires_at, created_at | PK(actor_user_id, endpoint, key). `endpoint` is the contract operationId. While the first request runs: `owner_token` + `locked_until` (a renewed lease), no result. After success: per-field SHA-256 digests (`request_fields`), `response_ref` `{status, body}` (exact JSON text), `expires_at` = 24 h later. Failures leave no row (ticket 38, migration 0014). |
 | `access_tokens` | token_sha256, user_id, file_version_id, purpose (`preview\|download`), expires_at, used_at | Download: single use. Preview: multi-use within the TTL. Re-authorised on every use. |
-| `audit_events` | id, actor_user_id, actor_kind (`user\|agent_run\|system`), action, workbench_id, resource_type, resource_id, outcome, request_id, details JSONB, created_at | Append-only |
+| `audit_events` | id, actor_user_id, actor_kind (`user\|agent_run\|system`), action, workbench_id, resource_type, resource_id, outcome (`success\|denied\|failed`), request_id, details JSONB, created_at | Append-only: triggers refuse UPDATE, DELETE and TRUNCATE. No foreign keys. Migration 0016 (ticket 24). |
 
 ## 9. Transactions that must be atomic
 

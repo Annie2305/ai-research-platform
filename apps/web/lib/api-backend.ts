@@ -55,6 +55,8 @@ export const REAL_API_ROUTES = [
   "/api/v1/workbenches/:workbenchId/jobs", "/api/v1/jobs/:jobId", "/api/v1/jobs/:jobId/cancel",
   "/api/v1/lineage/simulations/:runId",
   "/api/v1/workbenches/:workbenchId/events",
+  // Ticket 24: workbench membership.
+  "/api/v1/workbenches/:workbenchId/members", "/api/v1/workbenches/:workbenchId/members/:userId",
 ] as const;
 
 const REAL_API_PATTERNS = REAL_API_ROUTES.map(

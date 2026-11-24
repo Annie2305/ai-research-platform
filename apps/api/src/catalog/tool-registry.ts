@@ -6,19 +6,84 @@ import { RunConfigError } from "../agent-config/agent-config.ts";
 import { presetBase, presetDefinition, presetInputValidator, type PresetRow } from "../library/presets.ts";
 import { authorize, type WorkbenchAction } from "../workbench/authorization.ts";
 import { Simulations } from "../simulation/simulations.ts";
+import { recordAudit, type AuditOutcome } from "../audit/audit.ts";
+import { isDenial } from "../errors.ts";
 
 interface Context { userId: string; workbenchId: string; runId?: string; verifiedVersions?: Set<string> }
 type Db = pg.Pool;
 type ToolRow = PresetRow & { tool_id: string; version: string; kind: string; name: string; description: string; required_permission: WorkbenchAction; status: string; owner_workbench_id: string | null };
+
+/**
+ * Tools whose calls are audited whatever their outcome (AR-13.4, AR-4.1 audit metadata). Every other tool records an
+ * event only when authorisation refuses a call. `run_python` joins with ticket 27.
+ */
+export const AUDITED_TOOLS: Readonly<Record<string, string>> = Object.freeze({ run_simulation: "simulation.submit" });
+
+/** Never fails the call: a tool whose effect committed must not report an error because its audit insert failed. */
+async function auditToolCall(db: Db, context: Context, toolId: string, toolCallId: string, outcome: AuditOutcome, action: string, result?: Record<string, unknown>, code?: string): Promise<void> {
+  try { await writeToolAudit(db, context, toolId, toolCallId, outcome, action, result, code); } catch (e) {
+    console.error(JSON.stringify({ msg: "audit event not recorded", tool_id: toolId, agent_run_id: context.runId ?? null, error: (e as Error).message }));
+  }
+}
+async function writeToolAudit(db: Db, context: Context, toolId: string, toolCallId: string, outcome: AuditOutcome, action: string, result?: Record<string, unknown>, code?: string): Promise<void> {
+  // The run's request ID is the `sendMessage` request that admitted it.
+  const requestId = context.runId ? (await db.query<{ request_id: string | null }>("SELECT request_id FROM agent_runs WHERE id = $1", [context.runId])).rows[0]?.request_id ?? null : null;
+  const simulationId = typeof result?.simulation_id === "string" ? result.simulation_id : null;
+  await recordAudit(db, {
+    actorUserId: context.userId, actorKind: "agent_run", action, outcome, workbenchId: context.workbenchId,
+    resourceType: simulationId ? "simulation" : "agent_run", resourceId: simulationId ?? context.runId ?? null, requestId,
+    details: { tool_id: toolId, tool_call_id: toolCallId, ...(context.runId ? { agent_run_id: context.runId } : {}), ...(code ? { code } : {}) },
+  });
+}
+
+/**
+ * ADR-007: every call is held to the run's user's role *now* (a role change or a disabled account after admission
+ * applies to the next call): running the agent at all (owner/editor), then the (base) tool's own permission. A
+ * refusal is audited before it's thrown, and before anything about the arguments is looked at.
+ */
+async function checkCall(db: Db, context: Context, row: ToolRow, toolCallId: string): Promise<void> {
+  try {
+    await authorize(db, context.userId, context.workbenchId, "agent.run");
+    await authorize(db, context.userId, context.workbenchId, row.required_permission);
+  } catch (e) {
+    if (isDenial(e)) await auditToolCall(db, context, row.tool_id, toolCallId, "denied", AUDITED_TOOLS[row.tool_id] ?? "authorization.denied", undefined, (e as { code: string }).code);
+    throw e;
+  }
+}
+
+/**
+ * Builtin dispatch without the access check (`checkCall` runs first). An audited tool's refusals and errors are
+ * recorded here; its success is recorded by the handler inside the transaction that commits the effect
+ * (`run_simulation`: `Simulations.submit`, `toolAudit`), so the effect and its record commit together.
+ */
+function audited(db: Db, context: Context, row: ToolRow, tool: PlatformTool): PlatformTool["execute"] {
+  const action = AUDITED_TOOLS[row.tool_id];
+  return async (args, ctx) => {
+    if (!action) return tool.execute(args, ctx);
+    let result: Awaited<ReturnType<typeof tool.execute>>;
+    try {
+      result = await tool.execute(args, ctx);
+    } catch (e) {
+      await auditToolCall(db, context, row.tool_id, ctx.toolCallId, "failed", action, undefined, "interrupted");
+      throw e;
+    }
+    if (result.isError) {
+      const code = typeof result.details?.code === "string" ? result.details.code : "internal";
+      await auditToolCall(db, context, row.tool_id, ctx.toolCallId, code === "forbidden" ? "denied" : "failed", action, undefined, code);
+    }
+    return result;
+  };
+}
 
 // Dispatchers are platform code; Library data cannot register a handler. Script arrives with the Phase 5 sandbox.
 const HANDLERS = Object.freeze({
   builtin: async (db: Db, row: ToolRow, context: Context, options: BuiltinToolOptions): Promise<PlatformTool> => {
     const tool = builtinTool(row.tool_id, row.version, { ...options, fileContext: { files: new Files(db), ...context }, simulationContext: { simulations: new Simulations(db), pool: db, ...context } });
     if (!tool) throw new RunConfigError(`tool ${row.tool_id} ${row.version} has no builtin handler`);
+    const run = audited(db, context, row, tool);
     return { ...tool, toolId: row.tool_id, execute: async (args, ctx) => {
-      await authorize(db, context.userId, context.workbenchId, row.required_permission);
-      return tool.execute(args, ctx);
+      await checkCall(db, context, row, ctx.toolCallId);
+      return run(args, ctx);
     } };
   },
   preset: async (db: Db, row: ToolRow, context: Context, options: BuiltinToolOptions): Promise<PlatformTool> => {
@@ -27,14 +92,21 @@ const HANDLERS = Object.freeze({
     const validate = presetInputValidator(row.input_schema);
     const validateMerged = presetInputValidator(base.input_schema);
     const merge = (args: Record<string, unknown>) => ({ ...args, ...structuredClone(row.fixed_arguments) });
+    const action = AUDITED_TOOLS[base.tool_id];
+    const invalid = async (text: string, toolCallId: string) => {
+      if (action) await auditToolCall(db, context, base.tool_id, toolCallId, "failed", action, undefined, "validation_failed");
+      return { text, isError: true, details: { code: "validation_failed" } };
+    };
     return {
       ...tool, toolId: row.tool_id, name: row.name, label: row.name, description: row.description,
       version: row.version, parameters: row.input_schema, executionInput: merge,
       execute: async (args, ctx) => {
-        if (!validate(args)) return { text: "Invalid preset arguments", isError: true, details: { code: "validation_failed" } };
+        // Authorised (and a refusal audited) before the arguments are validated (ticket 24).
+        await checkCall(db, context, base, ctx.toolCallId);
+        if (!validate(args)) return invalid("Invalid preset arguments", ctx.toolCallId);
         const merged = merge(args);
-        if (!validateMerged(merged)) return { text: "Invalid merged arguments", isError: true };
-        return tool.execute(merged, ctx);
+        if (!validateMerged(merged)) return invalid("Invalid merged arguments", ctx.toolCallId);
+        return tool.execute(merged, ctx); // the builtin checks again: a role change in between still applies
       },
     };
   },

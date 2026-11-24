@@ -8,6 +8,9 @@ import { appendEntry, loadMessages, repairInterruptedTurns } from "../chat/trans
 import { toJsonb } from "../db/jsonb.ts";
 import { uuidv7 } from "../ids.ts";
 import { recordEdges } from "../lineage/lineage.ts";
+import { recordAudit } from "../audit/audit.ts";
+import { AccessDenied, ApiProblem } from "../errors.ts";
+import { authorize } from "../workbench/authorization.ts";
 
 /**
  * Executes one queued agent run (component-architecture §4.1, pi-integration §6.2).
@@ -46,6 +49,8 @@ export interface ClaimedRun {
   user_id: string;
   workbench_id: string;
   agent_config_version_id: string;
+  /** The `sendMessage` request that admitted it (audit). */
+  request_id?: string | null;
 }
 
 /** What a run executes with, resolved from its snapshot. */
@@ -115,7 +120,7 @@ export async function executeRun(deps: RunnerDeps, runId: string): Promise<RunOu
   const log = deps.log ?? (() => undefined);
   const claimed = await deps.pool.query<ClaimedRun>(
     `UPDATE agent_runs SET status = 'running', started_at = now(), lease_until = now() + make_interval(secs => $2)
-     WHERE id = $1 AND status = 'queued' RETURNING id, session_id, user_id, workbench_id, agent_config_version_id`,
+     WHERE id = $1 AND status = 'queued' RETURNING id, session_id, user_id, workbench_id, agent_config_version_id, request_id`,
     [runId, deps.leaseSeconds],
   );
   const run = claimed.rows[0];
@@ -150,6 +155,21 @@ export async function executeRun(deps: RunnerDeps, runId: string): Promise<RunOu
   let resolved: ResolvedRun | undefined;
   let redact = redactor([]);
   try {
+    // ADR-007, I-6 (ticket 24): the run's user is re-authorised when the run starts, before its transcript or model is
+    // touched: a user removed, demoted or disabled while the run was queued gets no turn. `identity_mismatch` is the
+    // run-start identity check's failure code (AR-3.5): the identity the run acts for is no longer allowed to act.
+    try {
+      await authorize(deps.pool, run.user_id, run.workbench_id, "agent.run");
+    } catch (e) {
+      if (!(e instanceof ApiProblem)) throw e;
+      await recordAudit(deps.pool, {
+        actorUserId: run.user_id, actorKind: "user", action: "authorization.denied", outcome: "denied", workbenchId: run.workbench_id,
+        resourceType: "agent_run", resourceId: runId, requestId: run.request_id ?? null,
+        details: { stage: "run_start", code: e.code, ...(e instanceof AccessDenied ? { denied_action: e.action } : {}) },
+      }).catch((err: Error) => log("audit event not recorded", { run_id: runId, error: err.message }));
+      log("run's user can no longer run the agent", { run_id: runId, code: e.code });
+      throw new ConfigFailure({ status: "failed", failureCode: "identity_mismatch", errorMessage: "The user who sent this message can no longer run the agent in this workbench.", usage: emptyUsage() });
+    }
     try {
       resolved = await deps.resolve(run);
       redact = redactor(resolved.secrets);
@@ -383,7 +403,7 @@ export async function sweepStaleRuns(deps: RunnerDeps, options: SweepOptions): P
   return abandoned.length;
 }
 
-/** Thrown inside executeRun to skip the agent turn once the outcome is already `config_invalid`. */
+/** Thrown inside executeRun to skip the agent turn once the outcome is already known (`config_invalid`, `identity_mismatch`). */
 class ConfigFailure extends Error {
   constructor(readonly outcome: RunOutcome) {
     super("config_invalid");

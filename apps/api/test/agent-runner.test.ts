@@ -287,7 +287,9 @@ describe("cancellation and interrupted turn repair (ADR-013, ADR-022)", () => {
 
     // Simulate the worker dying: its lease lapses and the sweeper (another worker) takes over.
     await pool.query("UPDATE agent_runs SET lease_until = now() - interval '1 second' WHERE id = $1", [run.id]);
-    expect(await sweepStaleRuns(deps(agentModel(scriptedModel(), createScriptedStreamFn([]))), { jobState: async () => "active" })).toBe(1);
+    // The sweep is global and API test files share one database (handoff › Gotchas): other files' abandoned runs may be
+    // swept too, so check this run, not the count.
+    expect(await sweepStaleRuns(deps(agentModel(scriptedModel(), createScriptedStreamFn([]))), { jobState: async () => "active" })).toBeGreaterThanOrEqual(1);
     expect((await pool.query("SELECT status, failure_code FROM agent_runs WHERE id = $1", [run.id])).rows[0]).toEqual({ status: "failed", failure_code: "worker_lost" });
 
     // The stale executor notices through polling and is fenced: no writes, no second terminal event.
@@ -327,7 +329,7 @@ describe("cancellation and interrupted turn repair (ADR-013, ADR-022)", () => {
     const { userId, sessionId } = await sessionFor();
     const queued = await chat.sendMessage(userId, sessionId, "never queued", "sweep-queued");
     await pool.query("UPDATE agent_runs SET created_at = now() - interval '1 minute' WHERE id = $1", [queued.id]);
-    expect(await sweepStaleRuns(deps(agentModel(scriptedModel(), createScriptedStreamFn([]))), { jobState: async (id) => (id === queued.id ? "unknown" : "active"), queuedGraceSeconds: 1 })).toBe(1);
+    expect(await sweepStaleRuns(deps(agentModel(scriptedModel(), createScriptedStreamFn([]))), { jobState: async (id) => (id === queued.id ? "unknown" : "active"), queuedGraceSeconds: 1 })).toBeGreaterThanOrEqual(1); // global sweep: this run's row is what's checked
     expect((await pool.query("SELECT status, failure_code FROM agent_runs WHERE id = $1", [queued.id])).rows[0]).toEqual({ status: "failed", failure_code: "worker_lost" });
     expect((await loadMessages(pool, sessionId)).some((message) => message.role === "custom")).toBe(true);
     expect(await executeRun(deps(agentModel(scriptedModel(), createScriptedStreamFn([]))), queued.id!)).toBe("skipped");
@@ -478,4 +480,24 @@ describe("agent-worker startup", () => {
     expect(code).toBe(78);
     expect(output).toContain("AGENT_PROVIDER_ATTRIBUTION is required");
   });
+});
+
+describe("run-start authorisation (ADR-007, I-6; ticket 24)", () => {
+  for (const lost of ["removed", "disabled"] as const) {
+    it(`a queued run whose user was ${lost} before it started gets no turn, fails with identity_mismatch and records the denial`, async () => {
+      const { userId, sessionId } = await sessionFor();
+      const requestId = `test-run-start-${uuidv7()}`;
+      const run = await chat.sendMessage(userId, sessionId, "hello", requestId);
+      const workbenchId = (await pool.query<{ workbench_id: string }>("SELECT workbench_id FROM agent_runs WHERE id = $1", [run.id])).rows[0]!.workbench_id;
+      if (lost === "removed") await pool.query("DELETE FROM workbench_members WHERE workbench_id = $1 AND user_id = $2", [workbenchId, userId]);
+      else await pool.query("UPDATE users SET status = 'disabled' WHERE id = $1", [userId]);
+      let resolved = false;
+      const outcome = await executeRun({ ...deps(agentModel(scriptedModel(), createScriptedStreamFn([]))), resolve: async () => { resolved = true; throw new Error("must not resolve"); } }, run.id!);
+      expect(resolved).toBe(false);
+      expect(outcome).toMatchObject({ status: "failed", failureCode: "identity_mismatch" });
+      expect((await pool.query("SELECT status, failure_code FROM agent_runs WHERE id = $1", [run.id])).rows[0]).toEqual({ status: "failed", failure_code: "identity_mismatch" });
+      const events = (await pool.query("SELECT action, outcome, actor_user_id, workbench_id, resource_id, details FROM audit_events WHERE request_id = $1", [requestId])).rows;
+      expect(events).toMatchObject([{ action: "authorization.denied", outcome: "denied", actor_user_id: userId, workbench_id: workbenchId, resource_id: run.id, details: { stage: "run_start", code: lost === "removed" ? "not_found" : "forbidden" } }]);
+    });
+  }
 });

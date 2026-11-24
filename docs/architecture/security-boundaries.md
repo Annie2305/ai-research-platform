@@ -45,7 +45,7 @@ These are non-negotiable. A change that would break one needs a superseding ADR 
 2. The tool implementation then authorises every resource it touches through the same module, and validates input against its own schema.
 
 **I-3. The agent acts on behalf of a user.**
-- The user identity in the agent-run job payload is checked against `chat_sessions.user_id` and the run record when the run starts. A mismatch fails the run with `identity_mismatch`.
+- The user identity in the agent-run job payload is checked against `chat_sessions.user_id` and the run record when the run starts. A mismatch fails the run with `identity_mismatch`. The run's user is also re-authorised then (`agent.run`: an active account and an owner or editor role); a user removed, demoted or disabled while the run was queued fails it with `identity_mismatch` too, and the refusal is an audit event (ticket 24).
 - The agent has no standing identity or permissions of its own.
 
 **I-4. Untrusted code runs only in the CPU sandbox.**

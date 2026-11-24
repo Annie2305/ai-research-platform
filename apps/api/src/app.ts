@@ -4,7 +4,7 @@ import type { Queue } from "bullmq";
 import Fastify, { type FastifyError, type FastifyInstance, type FastifyRequest, type FastifyServerOptions } from "fastify";
 import type { Redis } from "ioredis";
 import type pg from "pg";
-import type { User } from "@arp/shared-types";
+import type { Role, User } from "@arp/shared-types";
 import type { AgentRunJob } from "./agent/redis.ts";
 import { AgentConfigs, etagOf, type SnapshotInput } from "./agent-config/agent-config.ts";
 import { Files } from "./files/files.ts";
@@ -21,9 +21,11 @@ import { Catalog } from "./catalog/catalog.ts";
 import type { ModelPolicy } from "./catalog/model-policy.ts";
 import { Chat } from "./chat/chat.ts";
 import { streamRunEvents } from "./chat/run-events.ts";
-import { ApiProblem, envelope, validationFailed } from "./errors.ts";
+import { ApiProblem, envelope, isDenial, validationFailed } from "./errors.ts";
 import type { Authenticator, Principal } from "./identity/dev-auth.ts";
 import { Workbenches } from "./workbench/workbenches.ts";
+import { Members } from "./workbench/members.ts";
+import { registerAuditHook } from "./audit/audit.ts";
 import { Idempotency, idempotencyHeaders, idempotencySecret, jsonOperation, sendIdempotent } from "./idempotency/idempotency.ts";
 import { Simulations } from "./simulation/simulations.ts";
 import { registerSimulationRoutes } from "./simulation/routes.ts";
@@ -119,7 +121,11 @@ export function buildApp({ pool, redis, agentQueue, authenticate, modelPolicy, l
     reply.header("cache-control", "no-store");
   });
 
+  // Audit events (AR-13.4, ticket 24): audited operations and authorisation denials, recorded before the response.
+  registerAuditHook(app, pool);
+
   app.setErrorHandler((err: FastifyError | ApiProblem, req, reply) => {
+    if (isDenial(err)) req.auditDenial = err;
     if (err instanceof ApiProblem) {
       const body = envelope(err.code, err.message, req.id, err.details);
       return reply.status(err.status).send(err.retryable === undefined ? body : { ...body, retryable: err.retryable });
@@ -153,7 +159,7 @@ export function buildApp({ pool, redis, agentQueue, authenticate, modelPolicy, l
   // Single-use download links carry their own authority (the token), so this route sits outside the authenticated
   // v1 scope; redemption re-authorises the token's user (ADR-009, I-6).
   app.get<{ Params: { token: string } }>("/api/v1/downloads/:token", async (req, reply) => {
-    const read = await tokens.redeemDownload(req.params.token);
+    const read = await tokens.redeemDownload(req.params.token, req.id);
     reply.raw.setHeader("x-request-id", req.id);
     reply.hijack();
     sendFileBytesAsAttachment(reply.raw, read.bytes, read.version.media_type!, read.file.name!, read.version.sha256!);
@@ -168,6 +174,7 @@ export function buildApp({ pool, redis, agentQueue, authenticate, modelPolicy, l
       registerFileRoutes(v1, files, tokens, idempotency);
       registerLineageRoutes(v1, new Lineage(pool, lineageRedactionKey));
       registerRoutes(v1, new Workbenches(pool), idempotency);
+      registerMemberRoutes(v1, new Members(pool));
       const simulations = new Simulations(pool, { events: new WorkbenchEvents(redis), idempotencySecret: idempotency.secret });
       registerChatRoutes(v1, new Chat(pool, agentQueue, redis, modelPolicy, libraryCaps), redis, idempotency, simulations);
       registerSimulationRoutes(v1, simulations, idempotency, { pool, redis });
@@ -239,6 +246,37 @@ function registerRoutes(v1: FastifyInstance, workbenches: Workbenches, idempoten
     },
     async (req) => workbenches.update(me(req).id, req.params.workbenchId, req.body),
   );
+}
+
+/** Workbench membership (contract tag `members`, ticket 24). Owners manage members; the last owner stays (PR-1.5).
+ * `Members` records these routes' audit events itself, the success inside the change's transaction. */
+function registerMemberRoutes(v1: FastifyInstance, members: Members) {
+  type P = { workbenchId: string };
+  type PU = P & { userId: string };
+  const role = { type: "string", enum: ["owner", "editor", "viewer"] } as const;
+  v1.get<{ Params: P }>("/workbenches/:workbenchId/members", async (req) => members.list(me(req).id, req.params.workbenchId));
+  v1.post<{ Params: P; Body: { user_id: string; role: Role } }>(
+    "/workbenches/:workbenchId/members",
+    { schema: { body: { type: "object", required: ["user_id", "role"], additionalProperties: false, properties: { user_id: { type: "string" }, role } } } },
+    async (req, reply) => {
+      req.auditRecorded = true;
+      const change = await members.add(me(req).id, req.params.workbenchId, req.body.user_id, req.body.role, { requestId: req.id });
+      return reply.status(201).send(change.member);
+    },
+  );
+  v1.patch<{ Params: PU; Body: { role: Role } }>(
+    "/workbenches/:workbenchId/members/:userId",
+    { schema: { body: { type: "object", required: ["role"], additionalProperties: false, properties: { role } } } },
+    async (req) => {
+      req.auditRecorded = true;
+      return (await members.changeRole(me(req).id, req.params.workbenchId, req.params.userId, req.body.role, { requestId: req.id })).member;
+    },
+  );
+  v1.delete<{ Params: PU }>("/workbenches/:workbenchId/members/:userId", async (req, reply) => {
+    req.auditRecorded = true;
+    await members.remove(me(req).id, req.params.workbenchId, req.params.userId, { requestId: req.id });
+    return reply.status(204).send();
+  });
 }
 
 const limitOf = (raw: string | undefined) => {
@@ -466,11 +504,11 @@ export function buildContentApp({ pool, storage, content = DEFAULT_CONTENT_CONFI
   app.get<{ Params: { token: string } }>("/p/:token", async (req, reply) => {
     reply.hijack();
     try {
-      await tokens.servePreview(req.params.token, reply.raw);
+      await tokens.servePreview(req.params.token, reply.raw, req.id);
     } catch (e) {
       const status = e instanceof ApiProblem && e.status < 500 ? 404 : 500;
       if (status === 500) req.log.error({ err: e }, "content origin error");
-      reply.raw.writeHead(status, { "content-type": "application/json", "cache-control": "no-store", "x-content-type-options": "nosniff" });
+      reply.raw.writeHead(status, { "content-type": "application/json", "cache-control": "no-store", "x-content-type-options": "nosniff", "x-request-id": req.id });
       reply.raw.end(JSON.stringify(envelope(status === 404 ? "not_found" : "internal", status === 404 ? "Not found" : "Internal error", req.id)));
     }
   });

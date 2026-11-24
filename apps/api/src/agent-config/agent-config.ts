@@ -325,6 +325,8 @@ export class AgentConfigs {
     return inTransaction(this.pool, async (tx) => {
       // Lock the workbench row first, then read: a waiter re-reads the committed pointer after the lock is released.
       await tx.query("SELECT 1 FROM workbenches WHERE id = $1 FOR UPDATE", [workbenchId]);
+      // Again under the lock membership changes also take, so an owner demoted meanwhile can't save (ticket 24).
+      await authorize(tx, userId, workbenchId, "agent_config.write");
       const wb = await tx.query<{ current: number | null; latest: number | null }>(
         `SELECT (SELECT v.version FROM workbenches w JOIN agent_config_versions v ON v.id = w.current_agent_config_version_id WHERE w.id = $1) AS current,
                 (SELECT max(version) FROM agent_config_versions WHERE workbench_id = $1) AS latest`,

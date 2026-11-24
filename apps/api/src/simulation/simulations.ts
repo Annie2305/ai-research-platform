@@ -9,6 +9,7 @@ import { ApiProblem, notFound, validationFailed } from "../errors.ts";
 import { pathSegments } from "../files/files.ts";
 import { isUuid, uuidv7 } from "../ids.ts";
 import { recordEdges } from "../lineage/lineage.ts";
+import { recordAudit } from "../audit/audit.ts";
 import { authorize } from "../workbench/authorization.ts";
 import type { SimulatorCapabilities } from "./simulator.ts";
 import type { WorkbenchEvents } from "../events/workbench-events.ts";
@@ -42,6 +43,11 @@ export interface SubmitContext {
   idempotencyKey?: string;
   guard?: Guard;
   committed?: () => void;
+  /**
+   * The `run_simulation` tool call's audit details (ticket 24): its `simulation.submit` success event is written in
+   * the transaction that creates the simulation, with the run's request ID. Refusals are recorded by the tool registry.
+   */
+  toolAudit?: { toolId: string; toolCallId: string };
 }
 export type RunSimulationOutcome = "kept_running" | "cancel_requested" | "cancelled" | "not_cancellable";
 
@@ -157,13 +163,15 @@ export class Simulations {
     const fields = { workbench_id: wb, inputs: input.inputs, parameters: input.parameters, output_folder: input.outputFolder ?? null, label: input.label ?? null };
     const secret = this.options.idempotencySecret ?? "arp-simulation-idempotency";
     const requestFields = Object.fromEntries(Object.entries(fields).map(([k, v]) => [k, createHmac("sha256", secret).update(`${scopedKey}\u0000${k}\u0000${canonicalJson(v)}`).digest("hex")]));
+    let runRequestId: string | null = null;
     const row = await inTransaction(this.pool, async tx => {
       await authorize(tx, user, wb, "simulation.submit");
       // D-06: a run whose cancellation was requested submits nothing more, so cancelling it with
       // `cancel_simulations` sees every simulation it submitted (the cancel holds this row while it lists them).
       if (context.agentRunId) {
-        const run = (await tx.query<{ cancel_requested_at: Date | null; status: string }>("SELECT cancel_requested_at, status FROM agent_runs WHERE id=$1 FOR SHARE", [context.agentRunId])).rows[0];
+        const run = (await tx.query<{ cancel_requested_at: Date | null; status: string; request_id: string | null }>("SELECT cancel_requested_at, status, request_id FROM agent_runs WHERE id=$1 FOR SHARE", [context.agentRunId])).rows[0];
         if (!run || run.cancel_requested_at || run.status !== "running") throw new ApiProblem(409, "run_terminal", "The agent run was cancelled; the simulation wasn't submitted");
+        runRequestId = run.request_id; // a tool's job carries its run's request ID (worker denials, ticket 24)
       }
       const pinned: { name: string; version_id: string; sha256: string; size: number; media_type: string }[] = [];
       for (const i of input.inputs) {
@@ -196,7 +204,7 @@ export class Simulations {
       try {
         await tx.query(`INSERT INTO jobs(id, workbench_id, type, status, payload, max_attempts, created_by_user, agent_run_id, tool_execution_id, request_id, idempotency_key, idempotency_expires_at)
           VALUES ($1, $2, 'simulation', 'queued', $3::jsonb, $4, $5, $6, $7, $8, $9, CASE WHEN $9::text IS NULL THEN NULL ELSE now() + make_interval(secs => $10) END)`,
-        [jobId, wb, JSON.stringify({ simulation_id: id, ...(scopedKey ? { request_fields: requestFields } : {}) }), this.options.maxAttempts ?? 3, user, context.agentRunId ?? null, context.toolExecutionId ?? null, context.requestId ?? null, scopedKey, IDEMPOTENCY_KEY_TTL_SECONDS]);
+        [jobId, wb, JSON.stringify({ simulation_id: id, ...(scopedKey ? { request_fields: requestFields } : {}) }), this.options.maxAttempts ?? 3, user, context.agentRunId ?? null, context.toolExecutionId ?? null, context.requestId ?? runRequestId, scopedKey, IDEMPOTENCY_KEY_TTL_SECONDS]);
       } catch (e) {
         // Another transaction with the same key committed first (the unique constraint caught it).
         if ((e as { code?: string }).code === "23505") throw new ApiProblem(409, "idempotency_request_in_progress", "A request with this Idempotency-Key is still running", undefined, true);
@@ -213,6 +221,12 @@ export class Simulations {
         ...pinned.map(p => ({ sourceType: "simulation_run" as const, sourceId: id, relation: "used" as const, targetType: "file_version" as const, targetId: p.version_id, workbenchId: wb })),
         ...(context.toolExecutionId ? [{ sourceType: "tool_execution" as const, sourceId: context.toolExecutionId, relation: "invoked" as const, targetType: "simulation_run" as const, targetId: id, workbenchId: wb }] : []),
       ]);
+      if (context.toolAudit) {
+        await recordAudit(tx, {
+          actorUserId: user, actorKind: "agent_run", action: "simulation.submit", outcome: "success", workbenchId: wb, resourceType: "simulation", resourceId: id,
+          requestId: runRequestId, details: { tool_id: context.toolAudit.toolId, tool_call_id: context.toolAudit.toolCallId, ...(context.agentRunId ? { agent_run_id: context.agentRunId } : {}) },
+        });
+      }
       return (await this.row(tx, id))!;
     });
     context.committed?.();

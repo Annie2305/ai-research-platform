@@ -14,7 +14,7 @@ The MVP has **exactly 8 builtin tools**, plus `preset` and `script` tools define
 
 - Every tool becomes a pi-agent-core `AgentTool` ([pi-integration.md §5](../architecture/pi-integration.md#5-tools)). Input schemas are JSON Schema 2020-12. Unknown properties are rejected (`additionalProperties: false`).
 - Every invocation:
-  1. passes Pi's `beforeToolCall` check against the central authorisation module,
+  1. passes Pi's `beforeToolCall` check against the central authorisation module, which holds the call to the run's user's role at that moment: `agent.run` (owner or editor, PR-1.4) plus the tool's permission, so a user demoted or removed after the run was admitted gets `forbidden` or `not_found` on the next call (ADR-007; ticket 24). Denials, and every `run_simulation` and `run_python` call, are audit events (AR-13.4),
   2. authorises every resource it touches,
   3. writes a `tool_executions` row, and
   4. honours the `AbortSignal`.

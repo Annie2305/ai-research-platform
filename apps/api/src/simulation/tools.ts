@@ -60,7 +60,7 @@ export function simulationTool(name: SimulationToolId, context?: SimulationToolC
           const s = await simulations.submit(user, {
             workbenchId: wb, inputs: args.inputs as { version_id: string; name: string }[], parameters: args.parameters as Record<string, unknown>,
             ...(args.label !== undefined ? { label: args.label as string } : {}),
-          }, { ...(context.runId ? { agentRunId: context.runId } : {}), ...(toolExecutionId ? { toolExecutionId } : {}) });
+          }, { ...(context.runId ? { agentRunId: context.runId } : {}), ...(toolExecutionId ? { toolExecutionId } : {}), toolAudit: { toolId: name, toolCallId: invocation.toolCallId } });
           result = { simulation_id: s.id, job_id: s.job_id, status: s.status };
         } else if (name === "get_simulation_status") {
           const s = await simulations.get(user, args.simulation_id as string, wb);

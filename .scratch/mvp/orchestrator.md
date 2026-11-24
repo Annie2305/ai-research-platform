@@ -23,7 +23,7 @@ Work strictly in this order, one ticket at a time. Before starting one, check th
 | 9 | `22` | **Done** (2026-11-22). Four review rounds (the fourth approved by the Product Owner). |
 | 10 | `34` | **Done** (2026-11-22). Two review rounds; closes the Phase 4 exit. |
 | 11 | punderfill adapter handoff doc (ADR-024) | **Done** (2026-11-22): `docs/integrations/punderfill-adapter-handoff.md`, two Codex rounds. Queue complete; Phase 5 starts with 24 (23 needs Product Owner decisions). |
-| 12 | `24-role-matrix-audit.md` | Phase 5, branch `feat/phase-5-security` (Product Owner, 2026-11-24: same roles). |
+| 12 | `24-role-matrix-audit.md` | **Done** (2026-11-24), branch `feat/phase-5-security`. Three review rounds. Next: 25. |
 | — | HC-06 | **Left as is** (Product Owner, 2026-11-19): recovery and purge policy undecided (F-07). |
 
 MVP tickets are in `.scratch/mvp/issues/` (`**Status:**` line); HC tickets in `.scratch/ui-healthcheck/issues/` (`Status:` line, plus the table in `.scratch/ui-healthcheck/tickets.md`). When the queue changes, update this table.

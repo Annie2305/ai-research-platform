@@ -81,9 +81,10 @@ export interface paths {
             };
             cookie?: never;
         };
+        /** @description Any member. Owners first, then editors, then viewers. */
         get: operations["listMembers"];
         put?: never;
-        /** @description Owner only. [C] route. */
+        /** @description Owner only. [C] route. Audited (`member.add`). `user_id` must name an active user (else 422 `validation_failed`); an existing member is 409 `conflict` (change their role instead). */
         post: operations["addMember"];
         delete?: never;
         options?: never;
@@ -104,9 +105,11 @@ export interface paths {
         get?: never;
         put?: never;
         post?: never;
+        /** @description Owner only, including an owner leaving. Audited (`member.remove`). Removing the last owner is 409 `last_owner` (PR-1.5). */
         delete: operations["removeMember"];
         options?: never;
         head?: never;
+        /** @description Owner only, including an owner changing their own role. Audited (`member.role_change`). Demoting the last owner is 409 `last_owner` (PR-1.5). Takes effect at once, also for agent runs the member already started. */
         patch: operations["changeMemberRole"];
         trace?: never;
     };
@@ -780,13 +783,13 @@ export interface paths {
         put?: never;
         post?: never;
         /**
-         * @description Creator only. Soft delete: the session leaves the session list and can't be continued, but its transcript and
-         *     agent runs are kept for lineage and audit. Refused with `run_active` while a run is active. Added in 0.4.2 (ticket 37).
+         * @description Creator only, with the owner or editor role (0.4.15). Soft delete: the session leaves the session list and can't be continued, but its transcript and
+         *     agent runs are kept for lineage and audit. Refused with `run_active` while a run is active. Audited (`session.delete`). Added in 0.4.2 (ticket 37).
          */
         delete: operations["deleteSession"];
         options?: never;
         head?: never;
-        /** @description Creator only (sessions are private, PR-3.2). Added in 0.4.2 (ticket 37). */
+        /** @description Creator only (sessions are private, PR-3.2), with the owner or editor role (a viewer reads their history only; 0.4.15). Added in 0.4.2 (ticket 37). */
         patch: operations["renameSession"];
         trace?: never;
     };
@@ -896,7 +899,8 @@ export interface paths {
          *     unless `cancel_simulations` is true (D-06, decided 2026-11-18; 0.4.14): then each of the run's active simulation jobs is
          *     cancelled through the job cancel path (`cancelJob`), subject to the simulator's capability (ADR-024). `simulations` lists
          *     every active simulation of the run with what happened to it, so the client can say which keep running. Simulations kept
-         *     running can still be cancelled on their own later (`cancelSimulation`).
+         *     running can still be cancelled on their own later (`cancelSimulation`). The run's own user only, with the owner or editor
+         *     role (PR-1.4; 0.4.15).
          */
         post: operations["cancelAgentRun"];
         delete?: never;
@@ -2082,6 +2086,7 @@ export interface operations {
                     "application/json": components["schemas"]["Member"][];
                 };
             };
+            404: components["responses"]["Error"];
         };
     };
     addMember: {
@@ -2112,7 +2117,17 @@ export interface operations {
                 };
             };
             403: components["responses"]["Error"];
-            409: components["responses"]["Error"];
+            404: components["responses"]["Error"];
+            /** @description `conflict`: already a member */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            422: components["responses"]["Error"];
         };
     };
     removeMember: {
@@ -2134,7 +2149,17 @@ export interface operations {
                 };
                 content?: never;
             };
-            409: components["responses"]["Error"];
+            403: components["responses"]["Error"];
+            404: components["responses"]["Error"];
+            /** @description `last_owner`: would leave the workbench without an owner */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
         };
     };
     changeMemberRole: {
@@ -2164,6 +2189,16 @@ export interface operations {
                     "application/json": components["schemas"]["Member"];
                 };
             };
+            403: components["responses"]["Error"];
+            /** @description `not_found`: no such workbench for the caller, or the user isn't a member */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
             /** @description `last_owner`: would leave the workbench without an owner */
             409: {
                 headers: {
@@ -2173,6 +2208,7 @@ export interface operations {
                     "application/json": components["schemas"]["Error"];
                 };
             };
+            422: components["responses"]["Error"];
         };
     };
     listGrants: {
@@ -3543,6 +3579,7 @@ export interface operations {
                 };
                 content?: never;
             };
+            403: components["responses"]["Error"];
             404: components["responses"]["Error"];
             /** @description `run_active` */
             409: {
@@ -3581,6 +3618,7 @@ export interface operations {
                     "application/json": components["schemas"]["Session"];
                 };
             };
+            403: components["responses"]["Error"];
             404: components["responses"]["Error"];
             422: components["responses"]["Error"];
         };
@@ -3740,6 +3778,8 @@ export interface operations {
                     "application/json": components["schemas"]["AgentRunCancellation"];
                 };
             };
+            403: components["responses"]["Error"];
+            404: components["responses"]["Error"];
             /** @description `run_terminal` */
             409: {
                 headers: {

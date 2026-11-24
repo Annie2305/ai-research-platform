@@ -592,9 +592,34 @@ describe("job-worker robustness (ticket 22 review)", () => {
     const editor = unique("editor");
     const editorId = (await call(s.base, "GET", "/api/v1/me", { as: editor })).json.id;
     await s.pool.query("INSERT INTO workbench_members(workbench_id, user_id, role, added_by) VALUES ($1, $2, 'editor', $3)", [w.id, editorId, w.userId]);
-    const sim = (await call(s.base, "POST", "/api/v1/simulations", { as: editor, body: { workbench_id: w.id, inputs: inp.list, parameters: {} } })).json;
+    const requestId = unique("submit-req");
+    const sim = (await call(s.base, "POST", "/api/v1/simulations", { as: editor, body: { workbench_id: w.id, inputs: inp.list, parameters: {} }, headers: { "x-request-id": requestId } })).json;
     await s.pool.query("UPDATE workbench_members SET role = 'viewer' WHERE workbench_id = $1 AND user_id = $2", [w.id, editorId]);
     expect(await drive(w, sim.id, terminal)).toMatchObject({ status: "failed", error: { category: "access_revoked", code: "submit_not_authorized" } });
+    // AR-13.4 (ticket 24): the job-worker's refusal is an authorisation denial for the submitter, with the submit's request ID.
+    const denied = (await s.pool.query("SELECT actor_user_id, outcome, workbench_id, resource_id, details FROM audit_events WHERE request_id = $1 AND action = 'authorization.denied'", [requestId])).rows;
+    expect(denied).toMatchObject([{ actor_user_id: editorId, outcome: "denied", workbench_id: w.id, resource_id: sim.id, details: { stage: "submit", code: "forbidden", denied_action: "simulation.submit" } }]);
+  });
+
+  it("re-authorises the submitter when the outputs commit, and records the refusal at that stage (ticket 24)", async () => {
+    const w = await workbench();
+    const inp = await inputs(w);
+    const editor = unique("editor");
+    const editorId = (await call(s.base, "GET", "/api/v1/me", { as: editor })).json.id;
+    await s.pool.query("INSERT INTO workbench_members(workbench_id, user_id, role, added_by) VALUES ($1, $2, 'editor', $3)", [w.id, editorId, w.userId]);
+    const requestId = unique("commit-req");
+    const sim = (await call(s.base, "POST", "/api/v1/simulations", { as: editor, body: { workbench_id: w.id, inputs: inp.list, parameters: { mock_duration_s: 0 } }, headers: { "x-request-id": requestId } })).json;
+    // The remote run has been submitted and has finished; the submitter is demoted while its outputs download.
+    let demoted = false;
+    const demoting = fake({ artifact: async (id, a) => {
+      if (!demoted) { demoted = true; await s.pool.query("UPDATE workbench_members SET role = 'viewer' WHERE workbench_id = $1 AND user_id = $2", [w.id, editorId]); }
+      return client().artifact(id, a);
+    } });
+    expect(await drive(w, sim.id, terminal, worker({ simulator: demoting }))).toMatchObject({ status: "failed", error: { category: "access_revoked" } });
+    expect(demoted).toBe(true);
+    const denied = (await s.pool.query("SELECT actor_user_id, details FROM audit_events WHERE request_id = $1 AND action = 'authorization.denied'", [requestId])).rows;
+    expect(denied).toMatchObject([{ actor_user_id: editorId, details: { stage: "output_commit", code: "forbidden", denied_action: "file.write" } }]);
+    expect((await s.pool.query("SELECT count(*)::int AS n FROM file_versions WHERE created_by_ref = $1", [sim.id])).rows[0].n).toBe(0);
   });
 
   it("refuses outputs over the file limit from the manifest, and stops reading a download past its declared size", async () => {

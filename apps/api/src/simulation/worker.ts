@@ -2,7 +2,8 @@ import { randomUUID } from "node:crypto";
 import type pg from "pg";
 import type { JobError } from "@arp/shared-types";
 import { inTransaction } from "../db/pool.ts";
-import { ApiProblem } from "../errors.ts";
+import { AccessDenied, ApiProblem, isDenial } from "../errors.ts";
+import { recordAudit } from "../audit/audit.ts";
 import { MAX_FILE_BYTES, type Files } from "../files/files.ts";
 import type { WorkbenchEvents } from "../events/workbench-events.ts";
 import { authorize } from "../workbench/authorization.ts";
@@ -270,6 +271,7 @@ export class SimulationWorker {
       if (!await activeUser(this.o.pool, job.initiated_by_user)) throw new ApiProblem(403, "forbidden", "The account is disabled");
       await authorize(this.o.pool, job.initiated_by_user, job.workbench_id, "simulation.submit");
     } catch (e) {
+      if (e instanceof ApiProblem) await this.auditDenial(job, "submit", e);
       if (e instanceof ApiProblem) return this.finish(lease, job, "failed", { category: "access_revoked", code: "submit_not_authorized", message: "The user who submitted this simulation can no longer submit simulations in this workbench.", retryable: false });
       throw e;
     }
@@ -290,6 +292,7 @@ export class SimulationWorker {
       }
     } catch (e) {
       if (e instanceof ApiProblem && e.status < 500) {
+        if (isDenial(e)) await this.auditDenial(job, "input_read", e);
         return this.finish(lease, job, "failed", { category: e.status === 404 || e.status === 403 ? "access_revoked" : "input_validation", code: "input_unavailable", message: `A pinned input can't be read: ${e.message}`, retryable: false });
       }
       throw e;
@@ -374,6 +377,7 @@ export class SimulationWorker {
       });
     } catch (e) {
       if (e instanceof ApiProblem && e.status < 500) {
+        if (isDenial(e)) await this.auditDenial(job, "output_commit", e);
         return this.finish(lease, job, "failed", { category: e.status === 404 || e.status === 403 ? "access_revoked" : "input_validation", code: e.code, message: `The outputs couldn't be saved: ${e.message}`, retryable: false });
       }
       if (e instanceof LeaseLost) throw e;
@@ -389,6 +393,18 @@ export class SimulationWorker {
     }
     await this.publishStatus(job, "succeeded", 1);
     await this.releaseRun(runId);
+  }
+
+  /**
+   * AR-13.4: the job-worker refusing a submitter who lost access (demoted, removed, disabled) is an authorisation
+   * denial, recorded for the submitter with the submit's request ID. Never fails the job step.
+   */
+  private async auditDenial(job: JobRow, stage: string, e: ApiProblem) {
+    await recordAudit(this.o.pool, {
+      actorUserId: job.initiated_by_user, actorKind: "user", action: "authorization.denied", outcome: "denied", workbenchId: job.workbench_id,
+      resourceType: "simulation", resourceId: job.simulation_id, requestId: job.request_id,
+      details: { stage, job_id: job.job_id, code: e.code, ...(e instanceof AccessDenied ? { denied_action: e.action } : {}) },
+    }).catch((err: Error) => this.log("warn", "audit event not recorded", { job_id: job.job_id, error: err.message }));
   }
 
   private async finish(lease: Lease, job: JobRow, status: "succeeded" | "failed" | "cancelled", error: JobError | null) {

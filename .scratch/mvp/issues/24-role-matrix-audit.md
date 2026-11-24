@@ -4,9 +4,24 @@
 
 **Blocked by:** 22 Simulation end to end, plus Phase 4 exit
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] A test exercises every API operation and tool against all three roles
-- [ ] A tool in a run started by a user is held to that user's role
-- [ ] The last owner can't be removed or demoted
-- [ ] Audited actions produce audit events with request ID and outcome
+- [x] A test exercises every API operation and tool against all three roles
+- [x] A tool in a run started by a user is held to that user's role
+- [x] The last owner can't be removed or demoted
+- [x] Audited actions produce audit events with request ID and outcome
+
+## Comments
+
+**2026-11-24 (done; orchestrated: Claude worker, Claude testing agent, Codex `gpt-6.2-astra` review, three rounds).**
+
+- **What:** migration **0016** `audit_events` (append-only: triggers refuse UPDATE/DELETE/TRUNCATE; no foreign keys); contract **0.4.15** (member routes' 403/404/409/422, `changeMemberRole` closed body, 403 on rename/delete session and cancel run); `apps/api/src/audit/audit.ts` (`recordAudit`, `AUDITED_ROUTES`, an `onSend` hook); `apps/api/src/workbench/members.ts` (list/add/change role/remove were in the contract but not built); member routes added to the web proxy's `REAL_API_ROUTES`. Convention: `docs/conventions.md` › Roles and audit events.
+- **Checkbox 1 (every operation and tool × three roles):** `apps/api/test/role-matrix.test.ts` reads the contract's operationIds and `BUILTIN_HANDLER_IDS`; an operation or tool without a matrix entry, or a built/not-built mismatch, fails it. Grants (25) and Python executions (27) are marked `notBuilt` and must have no route. Preset dispatcher runs for owner, editor and demoted viewer.
+- **Checkbox 2 (tool held to the user's role):** every tool call checks `agent.run` and then the tool's own permission *now*, against an active account (`authorize` joins `users`); the preset dispatcher checks before validating. The agent-worker re-authorises the run's user at claim, before any model call (refused → `identity_mismatch`, `agent-runner.test.ts`). Tests: demote → 403, promote → OK, remove → 404, disable → 403.
+- **Checkbox 3 (last owner):** `last_owner` 409 on demoting/removing the last *active* owner; changes lock the workbench row and authorise inside the transaction; races of two owners always leave one; a disabled co-owner doesn't count.
+- **Checkbox 4 (audit events with request ID and outcome):** every matrix call checks its event by `X-Request-Id` (`success`/`denied`/`failed`; other denials `authorization.denied`). Member changes and the `run_simulation` tool's success event are written in the effect's own transaction (a failing audit insert rolls the change back; tested). `run_simulation` (open since 22), job-worker refusals (stages `submit`/`input_read`/`output_commit`, with the submit's request ID) and token redemption after access loss (404 to the bearer) are audited. Append-only verified on a fresh database.
+- **Decisions (conservative, Product Owner may revisit):** every tool, read tools included, needs `agent.run` (ADR-007: viewers can't run the agent); a demoted viewer can read their old chats but not rename/delete them or cancel their run; `addMember` with an unknown/disabled user → 422, existing member → 409; a disabled member gets 403 from `authorize` (matching the simulation worker); a run refused at start fails as `identity_mismatch` (no new failure code); `applyDomainBundle` isn't audited (writes nothing; the save is).
+- **Review:** round 1 (8 findings: disabled accounts, audit loss on member changes, proxy routes, stale role on config save and workbench update, raw request text in `resource_id`, preset order, fork resource ID, worker/token denials) and round 2 (5: queued run starting after access loss, last-owner counting disabled owners, worker stage labels, tool-submitted job request ID, 403 leak on `/downloads`) all fixed. Round 3 found no major problem; its four findings are known limits below.
+- **Known limits:** other audited routes (deletes, restores, snapshot saves, token creation, `submitSimulation` via the API) record their event after commit, so a crash in between or a failed insert loses it (logged); narrow role race in Library create/fork, `submitSimulation` and `cancelRun` (role read before the lock a demotion holds); Pi validates tool arguments before `execute`, so a demoted user's malformed preset/`run_simulation` call gets a validation result without a denial event (no effect runs); not audited as denials: `read_file` cross-workbench refusals, a `write_file` refused at commit after demotion, a tool blocked by the snapshot (`tool_disabled`, recorded in `tool_executions` only), private-session reads, event-stream membership loss, schema-validation failures on non-audited routes; a role refusal inside a live run is stored as `tool_executions.error_code = internal` (Pi drops the code; same before this ticket); sign-in waits for SSO (F-29); grants are 25.
+- **Verification (testing agent, scratch copy synced byte-identical, 2026-11-24):** typecheck and lint pass; `npm test` api 580 (2 live skipped), mock-api 71, web 59, agent-runtime 38; API on S3 (SeaweedFS) 580 on rerun; mock E2E 161/161; real E2E 88/88; AC-14 11/11; migration 0001–0016 smoke with UPDATE/DELETE/TRUNCATE refused. One S3 run failed `agent-runner.test.ts:290`: the global `sweepStaleRuns` counted a cancel-requested queued run left by another shared-database test file (`role-matrix.test.ts` uses its own database, so it wasn't the source; a pre-existing ordering hazard). Fixed before commit: the two sweep assertions now check their own run's row rather than the global count, and role-matrix ends its runs in `afterAll`; agent-runner + role-matrix passed 280/280 twice. `trail check`: three word-match false positives (orchestrator.md, `reply.raw` in app.ts, "cross workbench" in conventions).
+

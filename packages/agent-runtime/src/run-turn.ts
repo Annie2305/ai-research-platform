@@ -96,7 +96,8 @@ export interface RunUsage {
 
 export interface RunOutcome {
   status: "succeeded" | "failed" | "cancelled";
-  failureCode?: "provider_error" | "context_exceeded" | "config_invalid" | "internal";
+  /** `identity_mismatch` is set by the platform runner (run-start authorisation), never by a turn. */
+  failureCode?: "provider_error" | "context_exceeded" | "config_invalid" | "identity_mismatch" | "internal";
   errorMessage?: string;
   usage: RunUsage;
 }

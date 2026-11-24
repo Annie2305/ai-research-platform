@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: AI Research Platform API
-  version: 0.4.14
+  version: 0.4.15
   summary: Public REST and SSE API of the AI Research Platform (v1 routes).
   description: |
     Phase 0 contract for spec v0.4. The frontend (Phase 1 mocks included) and all integration tests use only this API.
@@ -25,6 +25,10 @@ info:
       served as `application/octet-stream` (ADR-017). Previews come only from the content origin (`/p/{token}`).
     - Pagination is cursor-based (`cursor`, `limit` ≤ 200, response `next_cursor`).
     - The v0.2 confirmed routes [C] are preserved with their original paths and methods.
+    - Roles (PR-1.4, ADR-007; ticket 24, 0.4.15): every operation is checked against the caller's workbench role on the
+      server. A member whose role doesn't allow the action gets 403 `forbidden`; a non-member gets 404. Agent tools are held
+      to the role of the run's user at each call (`agent.run` plus the tool's permission). Audited operations and every
+      authorisation denial are recorded as append-only audit events with the request's `X-Request-Id` and outcome (AR-13.4).
 servers:
   - url: http://localhost:8080
     description: Compose app API
@@ -121,36 +125,47 @@ paths:
     get:
       tags: [members]
       operationId: listMembers
+      description: Any member. Owners first, then editors, then viewers.
       responses:
         "200": { description: Members, content: { application/json: { schema: { type: array, items: { $ref: "#/components/schemas/Member" } } } } }
+        "404": { $ref: "#/components/responses/Error" }
     post:
       tags: [members]
       operationId: addMember
-      description: Owner only. [C] route.
+      description: Owner only. [C] route. Audited (`member.add`). `user_id` must name an active user (else 422 `validation_failed`); an existing member is 409 `conflict` (change their role instead).
       requestBody:
         required: true
         content: { application/json: { schema: { type: object, required: [user_id, role], additionalProperties: false, properties: { user_id: { $ref: "#/components/schemas/Uuid" }, role: { $ref: "#/components/schemas/Role" } } } } }
       responses:
         "201": { description: Added, content: { application/json: { schema: { $ref: "#/components/schemas/Member" } } } }
         "403": { $ref: "#/components/responses/Error" }
-        "409": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+        "409": { description: "`conflict`: already a member", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+        "422": { $ref: "#/components/responses/Error" }
   /api/v1/workbenches/{workbenchId}/members/{userId}:
     parameters: [ { $ref: "#/components/parameters/WorkbenchId" }, { name: userId, in: path, required: true, schema: { $ref: "#/components/schemas/Uuid" } } ]
     patch:
       tags: [members]
       operationId: changeMemberRole
+      description: Owner only, including an owner changing their own role. Audited (`member.role_change`). Demoting the last owner is 409 `last_owner` (PR-1.5). Takes effect at once, also for agent runs the member already started.
       requestBody:
         required: true
-        content: { application/json: { schema: { type: object, required: [role], properties: { role: { $ref: "#/components/schemas/Role" } } } } }
+        content: { application/json: { schema: { type: object, required: [role], additionalProperties: false, properties: { role: { $ref: "#/components/schemas/Role" } } } } }
       responses:
         "200": { description: Updated, content: { application/json: { schema: { $ref: "#/components/schemas/Member" } } } }
+        "403": { $ref: "#/components/responses/Error" }
+        "404": { description: "`not_found`: no such workbench for the caller, or the user isn't a member", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
         "409": { description: "`last_owner`: would leave the workbench without an owner", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+        "422": { $ref: "#/components/responses/Error" }
     delete:
       tags: [members]
       operationId: removeMember
+      description: Owner only, including an owner leaving. Audited (`member.remove`). Removing the last owner is 409 `last_owner` (PR-1.5).
       responses:
         "204": { description: Removed }
-        "409": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+        "409": { description: "`last_owner`: would leave the workbench without an owner", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
 
   # ---------------------------------------------------------------- grants (ADR-009)
   /api/v1/resource-grants:
@@ -690,22 +705,24 @@ paths:
     patch:
       tags: [sessions]
       operationId: renameSession
-      description: Creator only (sessions are private, PR-3.2). Added in 0.4.2 (ticket 37).
+      description: Creator only (sessions are private, PR-3.2), with the owner or editor role (a viewer reads their history only; 0.4.15). Added in 0.4.2 (ticket 37).
       requestBody:
         required: true
         content: { application/json: { schema: { type: object, required: [title], additionalProperties: false, properties: { title: { type: string, minLength: 1, maxLength: 200 } } } } }
       responses:
         "200": { description: Renamed, content: { application/json: { schema: { $ref: "#/components/schemas/Session" } } } }
+        "403": { $ref: "#/components/responses/Error" }
         "404": { $ref: "#/components/responses/Error" }
         "422": { $ref: "#/components/responses/Error" }
     delete:
       tags: [sessions]
       operationId: deleteSession
       description: |
-        Creator only. Soft delete: the session leaves the session list and can't be continued, but its transcript and
-        agent runs are kept for lineage and audit. Refused with `run_active` while a run is active. Added in 0.4.2 (ticket 37).
+        Creator only, with the owner or editor role (0.4.15). Soft delete: the session leaves the session list and can't be continued, but its transcript and
+        agent runs are kept for lineage and audit. Refused with `run_active` while a run is active. Audited (`session.delete`). Added in 0.4.2 (ticket 37).
       responses:
         "204": { description: Deleted }
+        "403": { $ref: "#/components/responses/Error" }
         "404": { $ref: "#/components/responses/Error" }
         "409": { description: "`run_active`", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
   /api/v1/sessions/{sessionId}/transcript:
@@ -775,7 +792,8 @@ paths:
         unless `cancel_simulations` is true (D-06, decided 2026-11-18; 0.4.14): then each of the run's active simulation jobs is
         cancelled through the job cancel path (`cancelJob`), subject to the simulator's capability (ADR-024). `simulations` lists
         every active simulation of the run with what happened to it, so the client can say which keep running. Simulations kept
-        running can still be cancelled on their own later (`cancelSimulation`).
+        running can still be cancelled on their own later (`cancelSimulation`). The run's own user only, with the owner or editor
+        role (PR-1.4; 0.4.15).
       requestBody:
         required: false
         content:
@@ -787,6 +805,8 @@ paths:
                 cancel_simulations: { type: boolean, default: false, description: "Also stop the run's active simulations (default: keep them running)." }
       responses:
         "202": { description: Cancellation requested, content: { application/json: { schema: { $ref: "#/components/schemas/AgentRunCancellation" } } } }
+        "403": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
         "409": { description: "`run_terminal`", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
 
   # ---------------------------------------------------------------- jobs
