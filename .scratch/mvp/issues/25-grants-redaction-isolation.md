@@ -40,3 +40,5 @@
 - `docs/architecture/data-model.md` has uncommitted Product Owner edits, so the 0017 extras (no self-grant check, revoke-only trigger) aren't added there yet.
 
 **Open for the Product Owner:** whether the Explorer shows a shared file's source workbench (the API returns only its ID; the grantee can't read its name). Not decided; no UI change made.
+
+**2026-12-03 (Product Owner):** the open question is decided: the Explorer shows a shared item's source (workbench, who shared it, when) on right-click, not in the tree. Follow-up ticket 49.

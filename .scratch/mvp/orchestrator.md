@@ -25,7 +25,9 @@ Work strictly in this order, one ticket at a time. Before starting one, check th
 | 11 | punderfill adapter handoff doc (ADR-024) | **Done** (2026-11-22): `docs/integrations/punderfill-adapter-handoff.md`, two Codex rounds. Queue complete; Phase 5 starts with 24 (23 needs Product Owner decisions). |
 | 12 | `24-role-matrix-audit.md` | **Done** (2026-11-24), branch `feat/phase-5-security`. Three review rounds.  |
 | 13 | `23-phase-5-prerequisites.md` | **Done** (2026-12-02): Product Owner decisions R-22, D-03, D-04, D-05. |
-| 14 | `25-grants-redaction-isolation.md` | **Done** (2026-12-03). Three review rounds. Next: 26 (sandbox). |
+| 14 | `25-grants-redaction-isolation.md` | **Done** (2026-12-03). Three review rounds. |
+| 15 | `26-sandbox-manager-security.md` | In progress (2026-12-03). |
+| 16 | `49-shared-file-source-on-right-click.md` | Product Owner decision 2026-12-03; after 26. |
 | — | HC-06 | **Left as is** (Product Owner, 2026-11-19): recovery and purge policy undecided (F-07). |
 
 MVP tickets are in `.scratch/mvp/issues/` (`**Status:**` line); HC tickets in `.scratch/ui-healthcheck/issues/` (`Status:` line, plus the table in `.scratch/ui-healthcheck/tickets.md`). When the queue changes, update this table.
