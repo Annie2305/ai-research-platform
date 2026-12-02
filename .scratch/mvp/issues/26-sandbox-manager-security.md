@@ -12,3 +12,7 @@
 - [ ] Fork bomb, memory hog, CPU spin, output fill and timeout fixtures end with the right failure codes without affecting the host
 - [ ] No container or staging directory remains after success, failure, timeout or cancel
 - [ ] The RA-01 register is reviewed and updated
+
+## Comments
+
+**2026-12-02 (from ticket 23, D-03):** the limits are decided as the listed defaults, but the Product Owner expects to retune them for the company Kubernetes cluster. Read every limit (CPU, memory, PIDs, scratch size, output quota and file count, per-file size, per-workbench and platform-wide concurrency) from configuration with these defaults, not from constants, and list the variables in `docs/architecture/deployment.md`.
