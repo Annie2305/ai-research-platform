@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: AI Research Platform API
-  version: 0.4.15
+  version: 0.4.16
   summary: Public REST and SSE API of the AI Research Platform (v1 routes).
   description: |
     Phase 0 contract for spec v0.4. The frontend (Phase 1 mocks included) and all integration tests use only this API.
@@ -29,6 +29,13 @@ info:
       server. A member whose role doesn't allow the action gets 403 `forbidden`; a non-member gets 404. Agent tools are held
       to the role of the run's user at each call (`agent.run` plus the tool's permission). Audited operations and every
       authorisation denial are recorded as append-only audit events with the request's `X-Request-Id` and outcome (AR-13.4).
+    - Grants (ADR-009, PR-9; ticket 25, 0.4.16): an owner shares a file or folder read-only with a user or a workbench. A
+      folder grant covers everything below it, including what is added later. A grant reaches a user when it is granted to
+      them or to a workbench they are a member of. Through a grant, every read path works (file and version reads,
+      listings of a granted folder, `listSharedWithWorkbench`, `searchFiles` with `include_shared`, preview and download
+      tokens, lineage, agent tools by `file_id`, simulation inputs) and every write path is 403 `forbidden`. Without an
+      active grant every path is 404, as before. Revocation applies at the next access check; nothing is deleted, and a
+      queued job whose input lost its grant fails with category `access_revoked`.
 servers:
   - url: http://localhost:8080
     description: Compose app API
@@ -172,6 +179,10 @@ paths:
     get:
       tags: [grants]
       operationId: listGrants
+      description: |
+        Grants of workbenches the caller is a member of (any role), and grants to the caller or to a workbench they are a
+        member of; at most 1,000, oldest first. A filter naming a workbench the caller can't read is 404. Revoked grants
+        only with `include_revoked`.
       parameters:
         - { name: owner_workbench_id, in: query, schema: { $ref: "#/components/schemas/Uuid" } }
         - { name: grantee_workbench_id, in: query, schema: { $ref: "#/components/schemas/Uuid" } }
@@ -181,7 +192,11 @@ paths:
     post:
       tags: [grants]
       operationId: createGrant
-      description: "[C] route. Owner of the resource's workbench only. Only `file` or `folder`, and only `read`."
+      description: |
+        [C] route. Owner of the resource's workbench only (403 for its other members and for a grantee of the resource; 404
+        for anyone else, or a missing or deleted resource). Only `file` or `folder`, and only `read` (anything else is 422).
+        The grantee must be an active user, or a live workbench other than the resource's own (else 422). One active grant
+        per resource and grantee (409 `conflict`, `details.grant_id`). Audited (`grant.create`).
       parameters: [ { $ref: "#/components/parameters/IdempotencyKey" } ]
       requestBody:
         required: true
@@ -200,17 +215,22 @@ paths:
       responses:
         "201": { description: Granted, content: { application/json: { schema: { $ref: "#/components/schemas/ResourceGrant" } } } }
         "403": { $ref: "#/components/responses/Error" }
-        "409": { $ref: "#/components/responses/IdempotencyInProgress" }
-        "422": { description: "`validation_failed`, or `idempotency_key_reused`", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+        "404": { $ref: "#/components/responses/Error" }
+        "409": { description: "`conflict` (already shared with this grantee) or `idempotency_request_in_progress`", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+        "422": { description: "`validation_failed`, or `idempotency_key_reused` (compared fields: `resource_type`, `resource_id`, `grantee_type`, `grantee_id`, `permission`)", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
   /api/v1/resource-grants/{grantId}:
     parameters: [ { name: grantId, in: path, required: true, schema: { $ref: "#/components/schemas/Uuid" } } ]
     delete:
       tags: [grants]
       operationId: revokeGrant
-      description: Revoke. Takes effect at the next access check. Nothing is deleted.
+      description: |
+        Revoke. Takes effect at the next access check. Nothing is deleted. Owner of the grant's workbench only (403 for its
+        other members and for the grantee; 404 for anyone else). Revoking a revoked grant is a 204 that changes nothing.
+        Audited (`grant.revoke`).
       responses:
         "204": { description: Revoked }
         "403": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
 
   # ---------------------------------------------------------------- catalog
   /api/v1/catalog/models:
@@ -476,7 +496,7 @@ paths:
       tags: [files]
       operationId: listSharedWithWorkbench
       responses:
-        "200": { description: Read-only resources granted to this workbench or the caller (PR-5.9), content: { application/json: { schema: { $ref: "#/components/schemas/FolderListing" } } } }
+        "200": { description: "Read-only resources granted to this workbench or the caller from other workbenches (PR-5.9), active grants only. Files are `shared: true`; paths and `workbench_id` are the owning workbench's (PR-9.1).", content: { application/json: { schema: { $ref: "#/components/schemas/FolderListing" } } } }
   /api/v1/workbenches/{workbenchId}/search:
     parameters: [ { $ref: "#/components/parameters/WorkbenchId" } ]
     get:
@@ -484,9 +504,9 @@ paths:
       operationId: searchFiles
       parameters:
         - { name: q, in: query, required: true, schema: { type: string, minLength: 1, maxLength: 200 } }
-        - { name: include_shared, in: query, schema: { type: boolean, default: false } }
+        - { name: include_shared, in: query, schema: { type: boolean, default: false }, description: "Also the live files `listSharedWithWorkbench` reaches (granted files and everything below a granted folder), `shared: true`, matched on their path in the owning workbench." }
       responses:
-        "200": { description: "Name and path matches, ordered by path; at most 200.", content: { application/json: { schema: { type: array, maxItems: 200, items: { $ref: "#/components/schemas/File" } } } } }
+        "200": { description: "Name and path matches, ordered by path; at most 200 of this workbench's and, with `include_shared`, at most 200 shared ones (each scope capped on its own, 0.4.16).", content: { application/json: { schema: { type: array, maxItems: 400, items: { $ref: "#/components/schemas/File" } } } } }
 
   /api/v1/folders:
     post:
@@ -919,7 +939,7 @@ paths:
 
   # ---------------------------------------------------------------- lineage [C] (ADR-020)
   /api/v1/lineage/files/{versionId}:
-    parameters: [ { name: versionId, in: path, required: true, schema: { $ref: "#/components/schemas/Uuid" } }, { $ref: "#/components/parameters/Depth" } ]
+    parameters: [ { name: versionId, in: path, required: true, schema: { $ref: "#/components/schemas/Uuid" } }, { $ref: "#/components/parameters/Depth" }, { $ref: "#/components/parameters/ViewerWorkbench" } ]
     get:
       tags: [lineage]
       operationId: getFileVersionLineage
@@ -927,14 +947,20 @@ paths:
         Causes of a file version, breadth first to `depth` hops along effect → cause edges (data-model §7). A simulation run's
         invoking tool execution (`tool_execution invoked simulation_run`) is part of the simulation run's hop, so a simulation
         output reaches its run, inputs, tool execution, agent run and snapshot within the default depth (0.4.14). Visible node keys are
-        `<entity_type>:<id>`; nodes in workbenches the caller can't read are redacted references, never expanded (ADR-020; grants
-        extend visibility in ticket 25). Agent runs and tool executions are visible only to the run's user (chat sessions are private).
+        `<entity_type>:<id>`; nodes the caller can't read are redacted references, never expanded (ADR-020). A file version is
+        readable through membership of its workbench or an active grant on its live file (0.4.16); after revocation it is a
+        redacted reference again. Agent runs and tool executions are visible only to the run's user (chat sessions are private).
+        Redacted keys are per viewer workbench: `workbench_id` (one the caller can read, else 404). It defaults to the root's
+        workbench only when the caller is a member there; for a root the caller reads through a grant it is required (422
+        `validation_failed`, `details.field` `workbench_id`). A visible simulation run's inputs that the caller can't read
+        show the redacted key as `version_id` and a null `sha256`.
         An unreadable root is 404. At most 500 nodes (`truncated`).
       responses:
         "200": { description: Lineage graph, content: { application/json: { schema: { $ref: "#/components/schemas/LineageGraph" } } } }
         "404": { $ref: "#/components/responses/Error" }
+        "422": { description: "`validation_failed`: `workbench_id` is required for a root shared with the caller", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
   /api/v1/lineage/simulations/{runId}:
-    parameters: [ { $ref: "#/components/parameters/RunId" }, { $ref: "#/components/parameters/Depth" } ]
+    parameters: [ { $ref: "#/components/parameters/RunId" }, { $ref: "#/components/parameters/Depth" }, { $ref: "#/components/parameters/ViewerWorkbench" } ]
     get:
       tags: [lineage]
       operationId: getSimulationLineage
@@ -942,14 +968,17 @@ paths:
       responses:
         "200": { description: Lineage graph, content: { application/json: { schema: { $ref: "#/components/schemas/LineageGraph" } } } }
         "404": { $ref: "#/components/responses/Error" }
+        "422": { description: "`validation_failed`: `workbench_id` is required for a root shared with the caller", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
   /api/v1/lineage/agent-runs/{runId}:
-    parameters: [ { $ref: "#/components/parameters/RunId" }, { $ref: "#/components/parameters/Depth" } ]
+    parameters: [ { $ref: "#/components/parameters/RunId" }, { $ref: "#/components/parameters/Depth" }, { $ref: "#/components/parameters/ViewerWorkbench" } ]
     get:
       tags: [lineage]
       operationId: getAgentRunLineage
       description: Like file lineage, plus the run's own tool executions (`executed_in`) and outputs (`generated_by`) pointing at the root.
       responses:
         "200": { description: Lineage graph, content: { application/json: { schema: { $ref: "#/components/schemas/LineageGraph" } } } }
+        "404": { $ref: "#/components/responses/Error" }
+        "422": { description: "`validation_failed`: `workbench_id` is required for a root shared with the caller", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
   /api/v1/lineage/python-executions/{executionId}:
     parameters: [ { name: executionId, in: path, required: true, schema: { $ref: "#/components/schemas/Uuid" } }, { $ref: "#/components/parameters/Depth" } ]
     get:
@@ -993,6 +1022,7 @@ components:
     Cursor: { name: cursor, in: query, schema: { type: string } }
     Limit: { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 200, default: 50 } }
     Depth: { name: depth, in: query, schema: { type: integer, minimum: 1, maximum: 10, default: 3 } }
+    ViewerWorkbench: { name: workbench_id, in: query, description: "The workbench the caller views lineage from; it scopes redacted keys (ADR-020). Default: the root's workbench, when the caller is a member there; otherwise required (422).", schema: { $ref: "#/components/schemas/Uuid" } }
     IdempotencyKey:
       name: Idempotency-Key
       in: header
@@ -1521,7 +1551,10 @@ components:
         progress: { type: [number, "null"] }
         simulator_version: { type: [string, "null"] }
         parameters: { type: object, additionalProperties: true }
-        inputs: { type: array, items: { type: object, properties: { name: { type: string }, version_id: { $ref: "#/components/schemas/Uuid" }, sha256: { type: string } } } }
+        inputs:
+          type: array
+          description: "Pinned inputs. An input from another workbench that no active grant reaches from this simulation's workbench or the caller (for example after revocation) keeps only its `name`; `version_id` and `sha256` are null (0.4.16)."
+          items: { type: object, properties: { name: { type: string }, version_id: { type: [string, "null"], format: uuid }, sha256: { type: [string, "null"] } } }
         output_folder: { $ref: "#/components/schemas/Path" }
         label: { type: [string, "null"] }
         agent_run_id: { type: [string, "null"] }

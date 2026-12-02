@@ -136,6 +136,7 @@ describe("migrations (AR-9.1)", () => {
         { version: "0014", name: "0014_idempotency_keys.sql" },
         { version: "0015", name: "0015_simulation_jobs.sql" },
         { version: "0016", name: "0016_audit_events.sql" },
+        { version: "0017", name: "0017_resource_grants.sql" },
       ]);
     } finally {
       await pool.end();

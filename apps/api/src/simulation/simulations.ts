@@ -5,12 +5,13 @@ import type pg from "pg";
 import type { FileVersion, Job, JobError, Simulation } from "@arp/shared-types";
 import { inTransaction } from "../db/pool.ts";
 import { toJsonb } from "../db/jsonb.ts";
-import { ApiProblem, notFound, validationFailed } from "../errors.ts";
+import { AccessDenied, ApiProblem, notFound, validationFailed } from "../errors.ts";
 import { pathSegments } from "../files/files.ts";
 import { isUuid, uuidv7 } from "../ids.ts";
 import { recordEdges } from "../lineage/lineage.ts";
 import { recordAudit } from "../audit/audit.ts";
 import { authorize } from "../workbench/authorization.ts";
+import { grantedFiles, grantReachesFile } from "../workbench/grants.ts";
 import type { SimulatorCapabilities } from "./simulator.ts";
 import type { WorkbenchEvents } from "../events/workbench-events.ts";
 
@@ -56,24 +57,30 @@ interface Row {
   simulator_run_id: string | null; parameters: Record<string, unknown>; output_folder: string; label: string | null; tool_execution_id: string | null;
   initiated_by_user: string; error: JobError | null; failure_code: string | null; agent_run_id: string | null; cancel_requested_at: Date | null;
   cancel_status: "accepted" | "rejected" | null; attempt: number; submitted_attempt: number | null; lease_until: Date | null; created_at: Date; started_at: Date | null; ended_at: Date | null;
-  inputs: { name: string; version_id: string; sha256: string }[];
+  /** `file_id`/`workbench_id`: the input version's, to decide whether the viewer may still see it (never returned). */
+  inputs: { name: string; version_id: string; sha256: string; file_id: string; workbench_id: string }[];
 }
 const SELECT = `SELECT s.id, s.job_id, s.workbench_id, j.status, j.progress, s.simulator_version, s.simulator_run_id, s.parameters, s.output_folder, s.label,
     s.tool_execution_id, s.initiated_by_user, j.error, j.failure_code, j.agent_run_id, j.cancel_requested_at, j.cancel_status, j.attempt, j.submitted_attempt, j.lease_until,
     j.created_at, j.started_at, j.ended_at,
-    COALESCE((SELECT jsonb_agg(jsonb_build_object('name', i.input_name, 'version_id', i.file_version_id, 'sha256', i.sha256) ORDER BY i.input_name)
-              FROM simulation_run_inputs i WHERE i.simulation_run_id = s.id), '[]'::jsonb) AS inputs
+    COALESCE((SELECT jsonb_agg(jsonb_build_object('name', i.input_name, 'version_id', i.file_version_id, 'sha256', i.sha256, 'file_id', v.file_id, 'workbench_id', v.workbench_id) ORDER BY i.input_name)
+              FROM simulation_run_inputs i JOIN file_versions v ON v.id = i.file_version_id WHERE i.simulation_run_id = s.id), '[]'::jsonb) AS inputs
   FROM simulation_runs s JOIN jobs j ON j.id = s.job_id`;
 
 const iso = (d: Date | null) => d?.toISOString() ?? null;
 const cancelStatus = (r: Pick<Row, "cancel_requested_at" | "cancel_status">) => r.cancel_requested_at ? r.cancel_status ?? "pending" : null;
 
-/** Runs are private to their user (PR-3.2): only that user sees which run and tool execution submitted a simulation. */
-function toSimulation(r: Row, viewer: string): Simulation {
+/**
+ * Runs are private to their user (PR-3.2): only that user sees which run and tool execution submitted a simulation.
+ * `visibleInputs`: the input versions the viewer may see; any other input (another workbench's version no active grant
+ * reaches from this simulation's workbench or the viewer, e.g. after revocation) keeps its name only (ticket 25).
+ */
+function toSimulation(r: Row, viewer: string, visibleInputs: Set<string>): Simulation {
   const own = r.initiated_by_user === viewer;
   return {
     id: r.id, job_id: r.job_id, workbench_id: r.workbench_id, status: r.status, progress: r.progress, simulator_version: r.simulator_version,
-    parameters: r.parameters, inputs: r.inputs, output_folder: r.output_folder, label: r.label,
+    parameters: r.parameters, output_folder: r.output_folder, label: r.label,
+    inputs: r.inputs.map(i => visibleInputs.has(i.version_id) ? { name: i.name, version_id: i.version_id, sha256: i.sha256 } : { name: i.name, version_id: null, sha256: null }),
     agent_run_id: own ? r.agent_run_id : null, tool_execution_id: own ? r.tool_execution_id : null,
     cancel_requested: r.cancel_requested_at !== null, cancel_status: cancelStatus(r), failure_code: r.failure_code, error: r.error,
     created_at: r.created_at.toISOString(), started_at: iso(r.started_at), ended_at: iso(r.ended_at),
@@ -131,13 +138,21 @@ export class Simulations {
     return r;
   }
 
+  /** The simulation as `user` may see it: inputs from another workbench only while a grant still reaches them. */
+  private async shown(user: string, r: Row, db: Db = this.pool): Promise<Simulation> {
+    const foreign = r.inputs.filter(i => i.workbench_id !== r.workbench_id);
+    const granted = await grantedFiles(db, user, [...new Set(foreign.map(i => i.file_id))], r.workbench_id);
+    return toSimulation(r, user, new Set(r.inputs.filter(i => i.workbench_id === r.workbench_id || granted.has(i.file_id)).map(i => i.version_id)));
+  }
+
   /** Access check of submitSimulation without the effect (an Idempotency-Key replay runs it first). */
   async authorizeSubmit(user: string, workbenchId: string): Promise<void> {
     await authorize(this.pool, user, workbenchId, "simulation.submit");
   }
 
   async submit(user: string, input: SubmitSimulationInput, context: SubmitContext = {}): Promise<Simulation> {
-    const wb = input.workbenchId;
+    // Compared as text with database IDs below: one spelling, the database's.
+    const wb = typeof input.workbenchId === "string" ? input.workbenchId.toLowerCase() : input.workbenchId;
     await authorize(this.pool, user, wb, "simulation.submit");
     if (!Array.isArray(input.inputs) || input.inputs.length === 0) throw validationFailed("At least one input is required", { field: "inputs" });
     if (!input.parameters || typeof input.parameters !== "object" || Array.isArray(input.parameters)) throw validationFailed("parameters must be an object", { field: "parameters" });
@@ -176,9 +191,14 @@ export class Simulations {
       const pinned: { name: string; version_id: string; sha256: string; size: number; media_type: string }[] = [];
       for (const i of input.inputs) {
         // Exact versions of this workbench's files (PR-7.2); a deleted file's version stays usable by ID, like read_file.
-        const v = isUuid(i.version_id) ? (await tx.query<{ id: string; sha256: string; size: number; media_type: string; workbench_id: string }>(
-          "SELECT id, sha256, size, media_type, workbench_id FROM file_versions WHERE id=$1", [i.version_id])).rows[0] : undefined;
-        if (!v || v.workbench_id !== wb) throw new ApiProblem(404, "not_found", `Input ${i.name}: no such file version in this workbench`, { field: "inputs", input: i.name });
+        // Another workbench's version only when a grant to this workbench or the user reaches its live file (PR-9.4);
+        // the job-worker re-checks it when the job starts (`access_revoked`, PR-9.7).
+        const v = isUuid(i.version_id) ? (await tx.query<{ id: string; file_id: string; sha256: string; size: number; media_type: string; workbench_id: string }>(
+          "SELECT id, file_id, sha256, size, media_type, workbench_id FROM file_versions WHERE id=$1", [i.version_id])).rows[0] : undefined;
+        const missing = `Input ${i.name}: no such file version in this workbench`, details = { field: "inputs", input: i.name };
+        if (!v) throw new ApiProblem(404, "not_found", missing, details);
+        // Another workbench's version no grant reaches: an authorisation denial (audited as one), still 404 to the caller.
+        if (v.workbench_id !== wb && !await grantReachesFile(tx, user, v.file_id, wb)) throw new AccessDenied(404, v.workbench_id, "workbench.read", missing, details);
         const spec = accepted.get(i.name)!;
         if (spec.max_bytes !== undefined && v.size > spec.max_bytes) throw validationFailed(`Input ${i.name} is larger than the simulator accepts (${spec.max_bytes} bytes)`, { field: "inputs", input: i.name });
         if (spec.media_types.length && !spec.media_types.includes(v.media_type)) throw validationFailed(`Input ${i.name} must be ${spec.media_types.join(" or ")}, not ${v.media_type}`, { field: "inputs", input: i.name });
@@ -230,11 +250,11 @@ export class Simulations {
       return (await this.row(tx, id))!;
     });
     context.committed?.();
-    return toSimulation(row, user);
+    return this.shown(user, row);
   }
 
   async get(user: string, id: string, workbenchId?: string): Promise<Simulation> {
-    return toSimulation(await this.readable(user, id, "simulation", workbenchId), user);
+    return this.shown(user, await this.readable(user, id, "simulation", workbenchId));
   }
 
   /** The committed output versions, once the simulation has succeeded. */
@@ -290,7 +310,7 @@ export class Simulations {
     const r = await this.readable(user, simulationId);
     const after = await this.cancelRow(user, r.job_id);
     await this.announce([after]);
-    return toSimulation(after, user);
+    return this.shown(user, after);
   }
   /** A job the API itself cancelled (before the simulator had it) is published like the job-worker's terminal states. */
   private async announce(rows: Pick<Row, "id" | "job_id" | "workbench_id" | "status" | "progress">[]) {

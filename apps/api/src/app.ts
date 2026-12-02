@@ -25,6 +25,8 @@ import { ApiProblem, envelope, isDenial, validationFailed } from "./errors.ts";
 import type { Authenticator, Principal } from "./identity/dev-auth.ts";
 import { Workbenches } from "./workbench/workbenches.ts";
 import { Members } from "./workbench/members.ts";
+import { Grants, type GrantInput } from "./workbench/grants.ts";
+import { isUuid } from "./ids.ts";
 import { registerAuditHook } from "./audit/audit.ts";
 import { Idempotency, idempotencyHeaders, idempotencySecret, jsonOperation, sendIdempotent } from "./idempotency/idempotency.ts";
 import { Simulations } from "./simulation/simulations.ts";
@@ -175,6 +177,7 @@ export function buildApp({ pool, redis, agentQueue, authenticate, modelPolicy, l
       registerLineageRoutes(v1, new Lineage(pool, lineageRedactionKey));
       registerRoutes(v1, new Workbenches(pool), idempotency);
       registerMemberRoutes(v1, new Members(pool));
+      registerGrantRoutes(v1, new Grants(pool), idempotency);
       const simulations = new Simulations(pool, { events: new WorkbenchEvents(redis), idempotencySecret: idempotency.secret });
       registerChatRoutes(v1, new Chat(pool, agentQueue, redis, modelPolicy, libraryCaps), redis, idempotency, simulations);
       registerSimulationRoutes(v1, simulations, idempotency, { pool, redis });
@@ -516,12 +519,52 @@ export function buildContentApp({ pool, storage, content = DEFAULT_CONTENT_CONFI
 }
 
 function registerLineageRoutes(v1: FastifyInstance, lineage: Lineage) {
-  const depth = { type: "object", additionalProperties: false, properties: { depth: { type: "string", pattern: "^(10|[1-9])$" } } } as const;
-  type Q = { Querystring: { depth?: string } };
+  // `workbench_id`: the viewer workbench, which scopes redacted keys (ADR-020; default: the root's workbench).
+  const depth = { type: "object", additionalProperties: false, properties: { depth: { type: "string", pattern: "^(10|[1-9])$" }, workbench_id: { type: "string" } } } as const;
+  type Q = { Querystring: { depth?: string; workbench_id?: string } };
   v1.get<{ Params: { versionId: string } } & Q>("/lineage/files/:versionId", { schema: { querystring: depth } }, async (req) =>
-    lineage.fileVersion(me(req).id, req.params.versionId, Number(req.query.depth ?? 3)));
+    lineage.fileVersion(me(req).id, req.params.versionId, Number(req.query.depth ?? 3), req.query.workbench_id));
   v1.get<{ Params: { runId: string } } & Q>("/lineage/agent-runs/:runId", { schema: { querystring: depth } }, async (req) =>
-    lineage.agentRun(me(req).id, req.params.runId, Number(req.query.depth ?? 3)));
+    lineage.agentRun(me(req).id, req.params.runId, Number(req.query.depth ?? 3), req.query.workbench_id));
   v1.get<{ Params: { runId: string } } & Q>("/lineage/simulations/:runId", { schema: { querystring: depth } }, async (req) =>
-    lineage.simulation(me(req).id, req.params.runId, Number(req.query.depth ?? 3)));
+    lineage.simulation(me(req).id, req.params.runId, Number(req.query.depth ?? 3), req.query.workbench_id));
+}
+
+/**
+ * Read-only resource grants (contract tag `grants`, ADR-009; ticket 25). Owners of the resource's workbench create
+ * and revoke them; createGrant honours Idempotency-Key. Audited through `AUDITED_ROUTES` (`grant.create`, `grant.revoke`).
+ */
+function registerGrantRoutes(v1: FastifyInstance, grants: Grants, idempotency: Idempotency) {
+  const uuid = { type: "string" } as const;
+  v1.get<{ Querystring: { owner_workbench_id?: string; grantee_workbench_id?: string; include_revoked?: string } }>(
+    "/resource-grants",
+    { schema: { querystring: { type: "object", additionalProperties: false, properties: { owner_workbench_id: uuid, grantee_workbench_id: uuid, include_revoked: { type: "string", enum: ["true", "false"] } } } } },
+    async (req) => grants.list(me(req).id, { owner_workbench_id: req.query.owner_workbench_id, grantee_workbench_id: req.query.grantee_workbench_id, include_revoked: req.query.include_revoked === "true" }),
+  );
+  v1.post<{ Body: GrantInput }>(
+    "/resource-grants",
+    {
+      schema: {
+        headers: idempotencyHeaders,
+        body: {
+          type: "object", additionalProperties: false, required: ["resource_type", "resource_id", "grantee_type", "grantee_id", "permission"],
+          properties: { resource_type: { type: "string", enum: ["file", "folder"] }, resource_id: uuid, grantee_type: { type: "string", enum: ["user", "workbench"] }, grantee_id: uuid, permission: { type: "string", enum: ["read"] } },
+        },
+      },
+    },
+    async (req, reply) => {
+      const { resource_type, resource_id, grantee_type, grantee_id, permission } = req.body;
+      if (!isUuid(resource_id) || !isUuid(grantee_id)) throw validationFailed("resource_id and grantee_id must be IDs", { field: isUuid(resource_id) ? "grantee_id" : "resource_id" });
+      req.auditDetails = { resource_type, resource_id, grantee_type, grantee_id };
+      return sendIdempotent(idempotency, req, reply, jsonOperation(
+        "createGrant", 201, { resource_type, resource_id, grantee_type, grantee_id, permission }, { resource_type, resource_id },
+        (target) => grants.authorizeCreate(me(req).id, String(target.resource_type), String(target.resource_id)),
+        ({ guard }) => grants.create(me(req).id, req.body, guard),
+      ));
+    },
+  );
+  v1.delete<{ Params: { grantId: string } }>("/resource-grants/:grantId", async (req, reply) => {
+    await grants.revoke(me(req).id, req.params.grantId);
+    return reply.status(204).send();
+  });
 }

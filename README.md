@@ -140,7 +140,8 @@ The Library publishes `list_files`, `read_file`, `write_file` and `search_files`
 snapshot. Each invocation rechecks permissions and stays inside its run's workbench, including when the caller belongs
 to other workbenches. Tool inputs and outputs use logical paths and IDs. UTF-8 `write_file` is limited to 1 MiB;
 uploads and UI saves to 50 MiB.
-Resource grants (ticket 25) are not implemented on the real backend yet; its shared listing is empty.
+Owners share files and folders read-only through `POST /api/v1/resource-grants` (ticket 25); a grantee reads them on
+every path and its agent reads them by `file_id` (see `docs/conventions.md` › Grants). There is no sharing UI yet.
 
 ### Lineage and chat attachments (ticket 18)
 

@@ -157,6 +157,15 @@ class Fixture {
       return id;
     });
   }
+  /** An active read grant on the file, made by the owner to a new user. */
+  grant() {
+    return this.once("grant", async () => {
+      const grantee = json(await call(s.base, "GET", "/api/v1/me", { as: unique("mx-grantee") })).id as string;
+      const r = await call(s.base, "POST", "/api/v1/resource-grants", { as: this.owner, body: { resource_type: "file", resource_id: (await this.file()).file_id, grantee_type: "user", grantee_id: grantee, permission: "read" } });
+      expect(r.status, JSON.stringify(r.json)).toBe(201);
+      return json(r).id as string;
+    });
+  }
   /** A queued simulation the owner submitted. */
   simulation() {
     return this.once("simulation", async () => {
@@ -229,9 +238,16 @@ const CASES: Record<string, Entry> = {
   changeMemberRole: { roles: "ADD", run: async (f, req) => status(req("PATCH", `/api/v1/workbenches/${f.wb}/members/${await f.target()}`, { body: { role: "editor" } })) },
   removeMember: { roles: "ADD", run: async (f, req) => status(req("DELETE", `/api/v1/workbenches/${f.wb}/members/${await f.target()}`)) },
 
-  listGrants: { notBuilt: "ticket 25 (grants)" },
-  createGrant: { notBuilt: "ticket 25 (grants)" },
-  revokeGrant: { notBuilt: "ticket 25 (grants)" },
+  // Ticket 25 (PR-1.4 "create and revoke grants": owner only; PR-9.5). Every member can list the workbench's grants.
+  listGrants: { roles: "AAA", run: (f, req) => status(req("GET", `/api/v1/resource-grants?owner_workbench_id=${f.wb}`)) },
+  createGrant: {
+    roles: "ADD",
+    run: async (f, req) => {
+      const grantee = json(await call(s.base, "GET", "/api/v1/me", { as: unique("mx-grantee") })).id as string;
+      return status(req("POST", "/api/v1/resource-grants", { body: { resource_type: "file", resource_id: (await f.file()).file_id, grantee_type: "user", grantee_id: grantee, permission: "read" } }));
+    },
+  },
+  revokeGrant: { roles: "ADD", run: async (f, req) => status(req("DELETE", `/api/v1/resource-grants/${await f.grant()}`)) },
 
   listCatalogModels: { roles: "any", run: (_f, req) => status(req("GET", "/api/v1/catalog/models")) },
   registerCatalogModel: { roles: "admin", run: (_f, req) => status(req("POST", "/api/v1/catalog/models", { body: catalogModel() })) },
@@ -342,7 +358,7 @@ const CASES: Record<string, Entry> = {
   streamWorkbenchEvents: { roles: "AAA", run: async (f) => (await readSse(`${s.base}/api/v1/workbenches/${f.wb}/events`, { as: f.as, timeoutMs: 800 })).status },
 };
 
-/** AR-13.4's audited actions among the built operations (grants: ticket 25; run_python: 27; sign-in: SSO). */
+/** AR-13.4's audited actions among the built operations (run_python: ticket 27; sign-in: SSO). */
 const AUDITED_OPERATIONS = [
   "addMember", "changeMemberRole", "removeMember", // member and role changes
   "saveAgentConfig", // configuration snapshots
@@ -351,6 +367,7 @@ const AUDITED_OPERATIONS = [
   "deleteWorkbench", "deleteFolder", "deleteFile", "deleteSession", "restoreVersion", // delete and restore
   "submitSimulation", // run_simulation through the API (the tool: AUDITED_TOOLS)
   "createPreviewToken", "createDownloadLink", // token creation
+  "createGrant", "revokeGrant", // grants (ticket 25)
 ];
 
 const auditedOperation = (op: Operation) => AUDITED_ROUTES[`${op.method} ${fastifyPath(op.path)}`];

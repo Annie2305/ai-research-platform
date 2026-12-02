@@ -19,8 +19,8 @@ export class ApiProblem extends Error {
  * doesn't allow the action. Audited as an authorisation denial (AR-13.4), like every `forbidden`.
  */
 export class AccessDenied extends ApiProblem {
-  constructor(status: 403 | 404, readonly workbenchId: string, readonly action: string) {
-    super(status, status === 404 ? "not_found" : "forbidden", status === 404 ? "Not found" : "Not allowed");
+  constructor(status: 403 | 404, readonly workbenchId: string, readonly action: string, message?: string, details?: Record<string, unknown>) {
+    super(status, status === 404 ? "not_found" : "forbidden", message ?? (status === 404 ? "Not found" : "Not allowed"), details);
   }
 }
 /** Whether a failure is an authorisation denial: one from `authorize`, or any `forbidden`. */

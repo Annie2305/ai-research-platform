@@ -14,7 +14,7 @@ import { isUuid } from "../ids.ts";
  * checks each operation and tool against all three roles. Denials are `AccessDenied`, which the API and the tool
  * registry record as audit events (AR-13.4).
  */
-export type WorkbenchAction = "workbench.read" | "workbench.update" | "workbench.delete" | "member.manage" | "session.create" | "session.write" | "agent.run" | "agent_config.write" | "library.write" | "file.write" | "simulation.submit";
+export type WorkbenchAction = "workbench.read" | "workbench.update" | "workbench.delete" | "member.manage" | "session.create" | "session.write" | "agent.run" | "agent_config.write" | "library.write" | "file.write" | "simulation.submit" | "grant.manage";
 
 const ALLOWED_ROLES: Record<WorkbenchAction, readonly Role[]> = {
   "workbench.read": ["owner", "editor", "viewer"],
@@ -36,6 +36,8 @@ const ALLOWED_ROLES: Record<WorkbenchAction, readonly Role[]> = {
   "file.write": ["owner", "editor"],
   // PR-1.4: "Submit and cancel simulations and jobs" is owner and editor; viewers can monitor them.
   "simulation.submit": ["owner", "editor"],
+  // PR-1.4 "Create and revoke grants", PR-9.5: owners of the resource's workbench only (ticket 25).
+  "grant.manage": ["owner"],
 };
 
 type Queryable = Pick<pg.Pool, "query"> | Pick<pg.PoolClient, "query">;

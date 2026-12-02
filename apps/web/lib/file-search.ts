@@ -75,7 +75,9 @@ export async function runSearch(search: SearchFn, r: SearchRequest): Promise<Sea
   const byId = new Map<string, ApiFile>();
   for (const f of answers.flat()) if (f.id && inScope(f, r.scope) && matchesType(f, r.type)) byId.set(f.id, f);
   const files = [...byId.values()].sort((a, b) => (a.path ?? "").localeCompare(b.path ?? "") || (a.id ?? "").localeCompare(b.id ?? ""));
-  return { key: searchKey(r), files, truncated: answers.some((a) => a.length >= SEARCH_LIMIT) };
+  // The server caps each scope at SEARCH_LIMIT on its own (contract 0.4.16), so count only this scope's rows.
+  const ofScope = (f: ApiFile) => (r.scope === "shared" ? !!f.shared : !f.shared);
+  return { key: searchKey(r), files, truncated: answers.some((a) => a.filter(ofScope).length >= SEARCH_LIMIT) };
 }
 
 /** One line summarising an answered search (shown in the pane and announced). Always names the scope. */

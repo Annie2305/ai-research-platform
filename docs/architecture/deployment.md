@@ -149,7 +149,7 @@ the same values; Compose sets none, so all three use the defaults.
 
 ## Migrations
 
-Migrations are versioned SQL files in `apps/api/migrations` (`0001` to `0016` today).
+Migrations are versioned SQL files in `apps/api/migrations` (`0001` to `0017` today).
 `/app/node_modules/.bin/tsx src/cli/migrate.ts up`, run in the api image's working directory `/app/apps/api`, applies
 the pending ones in order, then publishes the builtin tool definitions. It is safe to run again when nothing is
 pending.

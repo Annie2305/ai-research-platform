@@ -2,12 +2,13 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import type pg from "pg";
 import { AccessDenied, isDenial } from "../errors.ts";
 import { isUuid, uuidv7 } from "../ids.ts";
+import { grantOwnerWorkbench } from "../workbench/grants.ts";
 
 /**
  * Append-only audit events (AR-13.4, ticket 24; `audit_events`, migration 0016). Audited actions: member and role
  * changes, configuration snapshots, catalogue and Library changes, deletes and restores, `run_simulation` (tool and
- * API), preview and download token creation, and every authorisation denial. Grants (ticket 25), `run_python`
- * (ticket 27) and sign-in (SSO, F-29) add theirs when they're built.
+ * API), preview and download token creation, grants (creation and revocation, ticket 25), and every authorisation
+ * denial. `run_python` (ticket 27) and sign-in (SSO, F-29) add theirs when they're built.
  *
  * Each event carries the request ID that caused it (a tool's: its run's `sendMessage` request) and its outcome:
  * `success`, `denied` (an authorisation denial) or `failed` (any other refusal or error).
@@ -40,7 +41,7 @@ export const deniedAction = (e: unknown): string | undefined => (e instanceof Ac
 
 // ---------------------------------------------------------------- HTTP
 
-type ResourceType = "workbench" | "member" | "file" | "folder" | "file_version" | "session" | "agent_config_version" | "library_item" | "catalog_model" | "skill" | "simulation";
+type ResourceType = "workbench" | "member" | "file" | "folder" | "file_version" | "session" | "agent_config_version" | "library_item" | "catalog_model" | "skill" | "simulation" | "grant";
 interface AuditedRoute {
   /** Contract operationId (for the event's details and the role-matrix test). */
   operation: string;
@@ -73,6 +74,8 @@ export const AUDITED_ROUTES: Readonly<Record<string, AuditedRoute>> = Object.fre
   "POST /api/v1/files/:fileId/versions/:versionId/download-link": { operation: "createDownloadLink", action: "token.download_create", resource: "file_version" },
   "DELETE /api/v1/sessions/:sessionId": { operation: "deleteSession", action: "session.delete", resource: "session" },
   "POST /api/v1/simulations": { operation: "submitSimulation", action: "simulation.submit", resource: "simulation" },
+  "POST /api/v1/resource-grants": { operation: "createGrant", action: "grant.create", resource: "grant" },
+  "DELETE /api/v1/resource-grants/:grantId": { operation: "revokeGrant", action: "grant.revoke", resource: "grant" },
 });
 
 declare module "fastify" {
@@ -128,6 +131,14 @@ async function subject(db: Queryable, route: AuditedRoute, params: Params, resul
     case "catalog_model": resourceId = uuidOf(params.entryId) ?? uuidOf(result?.id); break;
     case "skill": resourceId = typeof result?.skill_id === "string" && /^[A-Za-z0-9._-]{1,128}$/.test(result.skill_id) ? result.skill_id : null; break;
     case "simulation": resourceId = uuidOf(result?.id); workbenchId = uuidOf(body.workbench_id); break;
+    case "grant": {
+      // The grant's owner workbench; for a refused creation, the workbench of the resource it named.
+      resourceId = uuidOf(params.grantId) ?? uuidOf(result?.id);
+      workbenchId = await grantOwnerWorkbench(db, resourceId);
+      if (!workbenchId && body.resource_type === "folder") workbenchId = await byId("SELECT workbench_id AS w FROM folders WHERE id = $1", uuidOf(body.resource_id));
+      if (!workbenchId && body.resource_type === "file") workbenchId = await byId("SELECT workbench_id AS w FROM files WHERE id = $1", uuidOf(body.resource_id));
+      break;
+    }
   }
   return { workbenchId, resourceId, details };
 }

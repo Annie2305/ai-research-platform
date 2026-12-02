@@ -8,7 +8,8 @@ import type { Simulations } from "./simulations.ts";
  * The asynchronous simulation tools (agent-tools.md; AR-4.2, PR-7.5, ADR-018/024). `run_simulation` records a
  * `simulation` job and returns at once; the job-worker runs it. The model polls `get_simulation_status` and reads
  * `get_simulation_results` (committed workbench files) when it has succeeded. Every call stays inside the run's
- * workbench: another workbench's simulation or input version is `not_found`.
+ * workbench: another workbench's simulation is `not_found`, and so is its input version unless a grant to this
+ * workbench or the user reaches it (ticket 25).
  */
 export const SIMULATION_TOOL_IDS = ["run_simulation", "get_simulation_status", "get_simulation_results"] as const;
 export type SimulationToolId = typeof SIMULATION_TOOL_IDS[number];

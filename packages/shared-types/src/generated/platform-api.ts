@@ -120,9 +120,19 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
+        /**
+         * @description Grants of workbenches the caller is a member of (any role), and grants to the caller or to a workbench they are a
+         *     member of; at most 1,000, oldest first. A filter naming a workbench the caller can't read is 404. Revoked grants
+         *     only with `include_revoked`.
+         */
         get: operations["listGrants"];
         put?: never;
-        /** @description [C] route. Owner of the resource's workbench only. Only `file` or `folder`, and only `read`. */
+        /**
+         * @description [C] route. Owner of the resource's workbench only (403 for its other members and for a grantee of the resource; 404
+         *     for anyone else, or a missing or deleted resource). Only `file` or `folder`, and only `read` (anything else is 422).
+         *     The grantee must be an active user, or a live workbench other than the resource's own (else 422). One active grant
+         *     per resource and grantee (409 `conflict`, `details.grant_id`). Audited (`grant.create`).
+         */
         post: operations["createGrant"];
         delete?: never;
         options?: never;
@@ -142,7 +152,11 @@ export interface paths {
         get?: never;
         put?: never;
         post?: never;
-        /** @description Revoke. Takes effect at the next access check. Nothing is deleted. */
+        /**
+         * @description Revoke. Takes effect at the next access check. Nothing is deleted. Owner of the grant's workbench only (403 for its
+         *     other members and for the grantee; 404 for anyone else). Revoking a revoked grant is a 204 that changes nothing.
+         *     Audited (`grant.revoke`).
+         */
         delete: operations["revokeGrant"];
         options?: never;
         head?: never;
@@ -1074,6 +1088,8 @@ export interface paths {
         parameters: {
             query?: {
                 depth?: components["parameters"]["Depth"];
+                /** @description The workbench the caller views lineage from; it scopes redacted keys (ADR-020). Default: the root's workbench, when the caller is a member there; otherwise required (422). */
+                workbench_id?: components["parameters"]["ViewerWorkbench"];
             };
             header?: never;
             path: {
@@ -1085,8 +1101,13 @@ export interface paths {
          * @description Causes of a file version, breadth first to `depth` hops along effect → cause edges (data-model §7). A simulation run's
          *     invoking tool execution (`tool_execution invoked simulation_run`) is part of the simulation run's hop, so a simulation
          *     output reaches its run, inputs, tool execution, agent run and snapshot within the default depth (0.4.14). Visible node keys are
-         *     `<entity_type>:<id>`; nodes in workbenches the caller can't read are redacted references, never expanded (ADR-020; grants
-         *     extend visibility in ticket 25). Agent runs and tool executions are visible only to the run's user (chat sessions are private).
+         *     `<entity_type>:<id>`; nodes the caller can't read are redacted references, never expanded (ADR-020). A file version is
+         *     readable through membership of its workbench or an active grant on its live file (0.4.16); after revocation it is a
+         *     redacted reference again. Agent runs and tool executions are visible only to the run's user (chat sessions are private).
+         *     Redacted keys are per viewer workbench: `workbench_id` (one the caller can read, else 404). It defaults to the root's
+         *     workbench only when the caller is a member there; for a root the caller reads through a grant it is required (422
+         *     `validation_failed`, `details.field` `workbench_id`). A visible simulation run's inputs that the caller can't read
+         *     show the redacted key as `version_id` and a null `sha256`.
          *     An unreadable root is 404. At most 500 nodes (`truncated`).
          */
         get: operations["getFileVersionLineage"];
@@ -1102,6 +1123,8 @@ export interface paths {
         parameters: {
             query?: {
                 depth?: components["parameters"]["Depth"];
+                /** @description The workbench the caller views lineage from; it scopes redacted keys (ADR-020). Default: the root's workbench, when the caller is a member there; otherwise required (422). */
+                workbench_id?: components["parameters"]["ViewerWorkbench"];
             };
             header?: never;
             path: {
@@ -1123,6 +1146,8 @@ export interface paths {
         parameters: {
             query?: {
                 depth?: components["parameters"]["Depth"];
+                /** @description The workbench the caller views lineage from; it scopes redacted keys (ADR-020). Default: the root's workbench, when the caller is a member there; otherwise required (422). */
+                workbench_id?: components["parameters"]["ViewerWorkbench"];
             };
             header?: never;
             path: {
@@ -1723,10 +1748,12 @@ export interface components {
             parameters?: {
                 [key: string]: unknown;
             };
+            /** @description Pinned inputs. An input from another workbench that no active grant reaches from this simulation's workbench or the caller (for example after revocation) keeps only its `name`; `version_id` and `sha256` are null (0.4.16). */
             inputs?: {
                 name?: string;
-                version_id?: components["schemas"]["Uuid"];
-                sha256?: string;
+                /** Format: uuid */
+                version_id?: string | null;
+                sha256?: string | null;
             }[];
             output_folder?: components["schemas"]["Path"];
             label?: string | null;
@@ -1877,6 +1904,8 @@ export interface components {
         Cursor: string;
         Limit: number;
         Depth: number;
+        /** @description The workbench the caller views lineage from; it scopes redacted keys (ADR-020). Default: the root's workbench, when the caller is a member there; otherwise required (422). */
+        ViewerWorkbench: components["schemas"]["Uuid"];
         /** @description Retry safety (AR-11.4): see the conventions in `info.description`. One key per logical request; reuse it only to retry that request. */
         IdempotencyKey: string;
     };
@@ -2270,8 +2299,17 @@ export interface operations {
                 };
             };
             403: components["responses"]["Error"];
-            409: components["responses"]["IdempotencyInProgress"];
-            /** @description `validation_failed`, or `idempotency_key_reused` */
+            404: components["responses"]["Error"];
+            /** @description `conflict` (already shared with this grantee) or `idempotency_request_in_progress` */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description `validation_failed`, or `idempotency_key_reused` (compared fields: `resource_type`, `resource_id`, `grantee_type`, `grantee_id`, `permission`) */
             422: {
                 headers: {
                     [name: string]: unknown;
@@ -2301,6 +2339,7 @@ export interface operations {
                 content?: never;
             };
             403: components["responses"]["Error"];
+            404: components["responses"]["Error"];
         };
     };
     listCatalogModels: {
@@ -2955,7 +2994,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Read-only resources granted to this workbench or the caller (PR-5.9) */
+            /** @description Read-only resources granted to this workbench or the caller from other workbenches (PR-5.9), active grants only. Files are `shared: true`; paths and `workbench_id` are the owning workbench's (PR-9.1). */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -2970,6 +3009,7 @@ export interface operations {
         parameters: {
             query: {
                 q: string;
+                /** @description Also the live files `listSharedWithWorkbench` reaches (granted files and everything below a granted folder), `shared: true`, matched on their path in the owning workbench. */
                 include_shared?: boolean;
             };
             header?: never;
@@ -2980,7 +3020,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Name and path matches, ordered by path; at most 200. */
+            /** @description Name and path matches, ordered by path; at most 200 of this workbench's and, with `include_shared`, at most 200 shared ones (each scope capped on its own, 0.4.16). */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -4044,6 +4084,8 @@ export interface operations {
         parameters: {
             query?: {
                 depth?: components["parameters"]["Depth"];
+                /** @description The workbench the caller views lineage from; it scopes redacted keys (ADR-020). Default: the root's workbench, when the caller is a member there; otherwise required (422). */
+                workbench_id?: components["parameters"]["ViewerWorkbench"];
             };
             header?: never;
             path: {
@@ -4063,12 +4105,23 @@ export interface operations {
                 };
             };
             404: components["responses"]["Error"];
+            /** @description `validation_failed`: `workbench_id` is required for a root shared with the caller */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
         };
     };
     getSimulationLineage: {
         parameters: {
             query?: {
                 depth?: components["parameters"]["Depth"];
+                /** @description The workbench the caller views lineage from; it scopes redacted keys (ADR-020). Default: the root's workbench, when the caller is a member there; otherwise required (422). */
+                workbench_id?: components["parameters"]["ViewerWorkbench"];
             };
             header?: never;
             path: {
@@ -4088,12 +4141,23 @@ export interface operations {
                 };
             };
             404: components["responses"]["Error"];
+            /** @description `validation_failed`: `workbench_id` is required for a root shared with the caller */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
         };
     };
     getAgentRunLineage: {
         parameters: {
             query?: {
                 depth?: components["parameters"]["Depth"];
+                /** @description The workbench the caller views lineage from; it scopes redacted keys (ADR-020). Default: the root's workbench, when the caller is a member there; otherwise required (422). */
+                workbench_id?: components["parameters"]["ViewerWorkbench"];
             };
             header?: never;
             path: {
@@ -4110,6 +4174,16 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["LineageGraph"];
+                };
+            };
+            404: components["responses"]["Error"];
+            /** @description `validation_failed`: `workbench_id` is required for a root shared with the caller */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
                 };
             };
         };

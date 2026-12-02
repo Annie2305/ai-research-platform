@@ -14,6 +14,7 @@ export type Role = Schemas["Role"];
 export type Workbench = Schemas["Workbench"];
 export type WorkbenchPage = Schemas["WorkbenchPage"];
 export type Member = Schemas["Member"];
+export type ResourceGrant = Schemas["ResourceGrant"];
 export type Folder = Schemas["Folder"];
 export type File = Schemas["File"];
 export type FileVersion = Schemas["FileVersion"];

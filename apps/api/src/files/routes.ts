@@ -132,7 +132,7 @@ export function registerFileRoutes(v1: FastifyInstance, files: Files, tokens: Co
     type D = { Params: { folderId: string } };
     scope.get<W & { Querystring: { folder_id?: string } }>("/workbenches/:workbenchId/files", async req => files.list(req.principal!.id, req.params.workbenchId, req.query.folder_id));
     scope.get<W>("/workbenches/:workbenchId/shared", async req => files.shared(req.principal!.id, req.params.workbenchId));
-    scope.get<W & { Querystring: { q: string; include_shared?: string } }>("/workbenches/:workbenchId/search", { schema: { querystring: object({ q: { type: "string", minLength: 1, maxLength: 200 }, include_shared: { type: "string", enum: ["true", "false"] } }, ["q"]) } }, async req => files.search(req.principal!.id, req.params.workbenchId, req.query.q));
+    scope.get<W & { Querystring: { q: string; include_shared?: string } }>("/workbenches/:workbenchId/search", { schema: { querystring: object({ q: { type: "string", minLength: 1, maxLength: 200 }, include_shared: { type: "string", enum: ["true", "false"] } }, ["q"]) } }, async req => files.search(req.principal!.id, req.params.workbenchId, req.query.q, undefined, req.query.include_shared === "true"));
     scope.post<W>("/workbenches/:workbenchId/files", { schema: { headers: idempotencyHeaders } }, async (req, reply) => {
       if (!isStream(req.body) || !/^multipart\/form-data\b/i.test(req.headers["content-type"] ?? "")) throw validationFailed("Send multipart/form-data with path and file");
       refuseOversized(req, reply, MAX_FILE_BYTES + MAX_NON_FILE_BYTES);

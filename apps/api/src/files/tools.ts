@@ -1,7 +1,7 @@
 import Ajv from "ajv";
 import type { PlatformTool } from "@arp/agent-runtime";
 import { ApiProblem } from "../errors.ts";
-import type { Files } from "./files.ts";
+import { pathSegments, type Files } from "./files.ts";
 
 export const FILE_TOOL_IDS = ["list_files", "read_file", "write_file", "search_files"] as const;
 export type FileToolId = typeof FILE_TOOL_IDS[number];
@@ -20,10 +20,10 @@ const parameters: Record<FileToolId, Record<string, unknown>> = {
   search_files: { type: "object", required: ["query"], additionalProperties: false, properties: { query: { type: "string", minLength: 1, maxLength: 200 }, include_shared: { type: "boolean" }, limit: int(1, 100) } },
 };
 const descriptions: Record<FileToolId, string> = {
-  list_files: "List files and folders in this workbench by logical path.",
-  read_file: "Read a file version in this workbench. Text reads are bounded; binary files return a summary.",
+  list_files: "List files and folders in this workbench by logical path. With include_shared, also the files and folders other workbenches shared with it (read-only; read them by file_id).",
+  read_file: "Read a file version in this workbench, or a shared file by file_id. Text reads are bounded; binary files return a summary.",
   write_file: "Write UTF-8 text at a logical path in this workbench, creating folders and an immutable version.",
-  search_files: "Search file names and paths in this workbench.",
+  search_files: "Search file names and paths in this workbench (with include_shared, also in files shared with it, read-only).",
 };
 const ajv = new Ajv({ strict: false });
 const validators = Object.fromEntries(FILE_TOOL_IDS.map(id => [id, ajv.compile(parameters[id])]));
@@ -47,7 +47,8 @@ export function fileTool(name: FileToolId, context?: FileToolContext): PlatformT
           // By file_id (pinned attachments, earlier reads) a deleted file's versions stay readable; by path only live files.
           const byId = args.file_id !== undefined;
           const file = await files.find(user, wb, args as { path?: string; file_id?: string }, byId);
-          const { version } = await files.version(user, file.id!, args.version === undefined ? {} : { number: args.version as number }, byId);
+          // Every check of this read is scoped to the run's workbench, like `find` (review round 2).
+          const { version } = await files.version(user, file.id!, args.version === undefined ? {} : { number: args.version as number }, byId, wb);
           // Only the requested range is fetched (audit #6). The whole version is verified by a streamed hash on its
           // first read in this run; the run's later reads of it trust that check.
           const verify = !context.verifiedVersions?.has(version.id!);
@@ -57,9 +58,9 @@ export function fileTool(name: FileToolId, context?: FileToolContext): PlatformT
           const textType = version.media_type?.startsWith("text/") || ["application/json", "image/svg+xml"].includes(version.media_type!);
           if (textType) {
             // Slices may bisect a multi-byte codepoint; the offsets always describe original bytes.
-            text = (await files.readRange(user, file.id!, version.id!, offset, end - offset, verify)).bytes.toString("utf8");
+            text = (await files.readRange(user, file.id!, version.id!, offset, end - offset, verify, wb)).bytes.toString("utf8");
           } else {
-            if (verify) await files.verify(user, file.id!, version.id!);
+            if (verify) await files.verify(user, file.id!, version.id!, wb);
             text = `${version.media_type}, ${version.size} bytes (binary)`;
           }
           context.verifiedVersions?.add(version.id!);
@@ -67,11 +68,22 @@ export function fileTool(name: FileToolId, context?: FileToolContext): PlatformT
           const truncated = textType && end < version.size!;
           result = { file_id: file.id, version_id: version.id, version: version.version, media_type: version.media_type, size: version.size, sha256: version.sha256, offset, content: text, truncated, ...(truncated ? { next_offset: end } : {}) };
         } else if (name === "search_files") {
-          const matches = await files.search(user, wb, args.query as string, (args.limit as number | undefined) ?? 20);
-          result = { matches: matches.map(f => ({ path: f.path, file_id: f.id, latest_version: f.latest_version, media_type: f.media_type })) };
+          const matches = await files.search(user, wb, args.query as string, (args.limit as number | undefined) ?? 20, args.include_shared === true);
+          // A shared file's source workbench is never named to the model (agent-tools.md: `shared_from: "redacted"`).
+          result = { matches: matches.map(f => ({ path: f.path, file_id: f.id, latest_version: f.latest_version, media_type: f.media_type, ...(f.shared ? { shared_from: "redacted" } : {}) })) };
         } else {
-          const listing = await files.listPath(user, wb, (args.path as string | undefined) ?? "/");
-          const entries = [...listing.folders!.map(f => ({ kind: "folder", path: f.path, folder_id: f.id })), ...listing.files!.map(f => ({ kind: "file", path: f.path, file_id: f.id, latest_version: f.latest_version, media_type: f.media_type }))];
+          const path = (args.path as string | undefined) ?? "/";
+          // With include_shared, a path under a shared folder lists that folder (in the owning workbench), not ours.
+          const sharedListing = args.include_shared === true ? await files.listSharedPath(user, wb, path) : undefined;
+          const listing = sharedListing ?? await files.listPath(user, wb, path);
+          const from = sharedListing ? { shared_from: "redacted" } : {};
+          const entries: Record<string, unknown>[] = [...listing.folders!.map(f => ({ kind: "folder", path: f.path, folder_id: f.id, ...from })), ...listing.files!.map(f => ({ kind: "file", path: f.path, file_id: f.id, latest_version: f.latest_version, media_type: f.media_type, ...from }))];
+          if (args.include_shared === true && !sharedListing && pathSegments(path).length === 0) {
+            // PR-5.9: the resources granted to this workbench or the user (active grants only), after this workbench's own.
+            // Folders at their advertised paths (a granted workbench root as /shared/<grant id>).
+            const shared = await files.shared(user, wb);
+            entries.push(...(await files.sharedFolders(user, wb)).map(f => ({ kind: "folder", path: f.path, folder_id: f.id, shared_from: "redacted" })), ...shared.files!.map(f => ({ kind: "file", path: f.path, file_id: f.id, latest_version: f.latest_version, media_type: f.media_type, shared_from: "redacted" })));
+          }
           const start = args.cursor === undefined ? 0 : Number(Buffer.from(args.cursor as string, "base64url").toString());
           if (!Number.isSafeInteger(start) || start < 0 || (args.cursor !== undefined && Buffer.from(String(start)).toString("base64url") !== args.cursor)) throw new ApiProblem(422, "validation_failed", "Invalid cursor");
           const end = start + ((args.limit as number | undefined) ?? 100);

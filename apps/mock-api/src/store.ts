@@ -374,7 +374,7 @@ export class Store {
   }
 
   // ---------------------------------------------------------------- grants (ADR-009, PR-5.9)
-  /** Read-only grant of a file or folder (seed data; the grants API arrives with ticket 25). */
+  /** Read-only grant of a file or folder (seed data; the grants API itself is served by the real API, ticket 25). */
   addGrant(ownerWorkbenchId: string, resource: { type: "file" | "folder"; id: string }, grantee: { type: "user" | "workbench"; id: string }): void {
     this.grants.push({
       id: randomUUID(),
@@ -496,7 +496,7 @@ export class Store {
   }
 
   /**
-   * searchFiles: live files of one workbench whose path contains `query` (case-insensitive), by path, at most 200.
+   * searchFiles: live files of one workbench whose path contains `query` (case-insensitive), by path, at most 200 per scope.
    * With `includeShared`, also the live files `listShared` reaches (granted files, and every file below a granted
    * folder), marked shared (read-only); their paths are in the owning workbench.
    */
@@ -507,10 +507,12 @@ export class Store {
       .filter((f) => f.workbench_id === workbenchId && !f.deleted && !this.inDeletedFolder(f))
       .map((f) => this.toFile(f));
     const shared = includeShared ? this.sharedFiles(userId, workbenchId) : [];
-    return [...own, ...shared]
+    // At most 200 per scope (contract 0.4.16), so local matches never crowd out shared ones.
+    const matches = (files: File[]) => files
       .filter((f) => f.path!.toLowerCase().includes(q))
       .sort((a, b) => a.path!.localeCompare(b.path!) || a.id!.localeCompare(b.id!))
       .slice(0, 200);
+    return [...matches(own), ...matches(shared)].sort((a, b) => a.path!.localeCompare(b.path!) || a.id!.localeCompare(b.id!));
   }
 
   /** Every live file reached by the grants `listShared` shows (to this workbench or the caller), once each. */

@@ -56,6 +56,15 @@ describe("file search", () => {
     expect(resultText(req({ query: "f-" }), out, "AP6")).toBe(`At least 200 matches in AP6 for “f-”. The search stopped at 200 matches by path; type more of the name or path to narrow it.`);
   });
 
+  it("counts the limit per scope: 200 local matches never truncate or crowd out the shared scope (ticket 25)", async () => {
+    const local = Array.from({ length: SEARCH_LIMIT }, (_, i) => file(`/m/f-${String(i).padStart(3, "0")}.txt`));
+    const answer = async () => [...local, file("/ref/f-shared.txt", { id: "s", shared: true, workbench_id: "other" })];
+    const shared = await runSearch(answer, req({ query: "f-", scope: "shared" }));
+    expect(shared.files.map((f) => f.id)).toEqual(["s"]);
+    expect(shared.truncated).toBe(false);
+    expect((await runSearch(answer, req({ query: "f-" }))).truncated).toBe(true);
+  });
+
   it("never presents a type-only total as complete when one extension's request hit the limit", async () => {
     const capped = Array.from({ length: SEARCH_LIMIT }, (_, i) => file(`/m/f-${String(i).padStart(3, "0")}.png`));
     const out = await runSearch(async (_wb, q) => (q === ".png" ? capped : q === ".jpg" ? [file("/m/a.jpg")] : []), req({ type: "images" }));

@@ -43,11 +43,11 @@ The MVP has **exactly 8 builtin tools**, plus `preset` and `script` tools define
 
 - **Input:** `{ path?: string = "/", include_shared?: boolean = false, cursor?: string, limit?: 1..200 = 100 }`
 - **Output:** `{ entries: [{ kind: "file"|"folder", path, file_id?, folder_id?, latest_version?, size?, media_type?, shared_from?: "redacted"|null }], next_cursor? }`
-- Shared entries come only from active grants (PR-5.9). Deleted entries are excluded.
+- Shared entries come only from active grants (PR-5.9): with `include_shared`, the folders and files granted to this workbench or the user follow this workbench's entries, with their path in the owning workbench and `shared_from: "redacted"` (the source workbench is never named), at `path` "/" only. A shared workbench root folder is advertised as `/shared/<grant id>` (it can't be "/", which is this workbench's root). With `include_shared`, a `path` at or below a shared folder's advertised path lists what every grant covering it gives there, merged (overlapping grants, for example `/data` from one workbench and `/data/sub` from another, never hide each other's children), plus any shared folder advertised directly below it, all marked the same way and at advertised paths, never this workbench's folder of the same name; list without `include_shared` for that one. Read shared files by `file_id`. Deleted entries are excluded.
 
 ## read_file
 
-- **Input:** `{ file_id?: uuid, path?: string, version?: integer, offset?: integer >= 0, max_bytes?: 1..65536 }`. Exactly one of `file_id` or `path` is required. If `version` is omitted, the latest version is used.
+- **Input:** `{ file_id?: uuid, path?: string, version?: integer, offset?: integer >= 0, max_bytes?: 1..65536 }`. Exactly one of `file_id` or `path` is required. If `version` is omitted, the latest version is used. A path is always in this workbench; a shared file (an active grant to this workbench or the user) is read by `file_id`, otherwise another workbench's file is `not_found`.
 - **Output:** `{ file_id, version_id, version, media_type, size, sha256, offset, content (UTF-8 text, or for binaries a summary such as "PNG 800×600"), truncated: boolean, next_offset? }`
 - **Lineage:** agent_run `used` file_version.
 
@@ -61,7 +61,7 @@ The MVP has **exactly 8 builtin tools**, plus `preset` and `script` tools define
 ## search_files
 
 - **Input:** `{ query: string (1..200), include_shared?: boolean = false, limit?: 1..100 = 20 }`
-- **Output:** `{ matches: [{ path, file_id, latest_version, media_type }] }`. Matches name and path only (PR-5.8).
+- **Output:** `{ matches: [{ path, file_id, latest_version, media_type, shared_from?: "redacted" }] }`. Matches name and path only (PR-5.8). With `include_shared`, also up to `limit` of the files shared with this workbench or the user (granted files and everything below a granted folder), matched on their path in the owning workbench; each scope is capped on its own.
 
 ## run_python
 
@@ -156,7 +156,7 @@ The sandbox execution node carries `code_sha256`, `image_digest`, `python_versio
 ## run_simulation
 
 - **Input:** `{ inputs: [{ version_id: uuid, name: string }], parameters: object (validated against the simulator's parameter schema from GET /v1/capabilities), label?: string }`
-- **Behaviour:** Creates a `simulation` job and returns immediately. Asynchronous by design (owner decision E). Inputs are exact versions of this workbench's files, pinned with their SHA-256 (another workbench's version is `not_found`). The schema and accepted input names come from the capabilities the job-worker last reported (`simulator_unavailable` until it has; ticket 22). Outputs go to `/simulations/<simulation_id>/`. A run whose cancellation was requested submits nothing (`run_terminal`).
+- **Behaviour:** Creates a `simulation` job and returns immediately. Asynchronous by design (owner decision E). Inputs are exact versions of this workbench's files, or of files shared with it or the user through an active grant (PR-9.4), pinned with their SHA-256 (any other workbench's version is `not_found`). The job-worker re-authorises each input when the job starts; one whose grant was revoked fails the job with category `access_revoked` (PR-9.7). The schema and accepted input names come from the capabilities the job-worker last reported (`simulator_unavailable` until it has; ticket 22). Outputs go to `/simulations/<simulation_id>/`. A run whose cancellation was requested submits nothing (`run_terminal`).
 - **Output:** `{ simulation_id, job_id, status: "queued" }`
 - **Lineage:** tool_execution `invoked` simulation_run; simulation_run `used` inputs.
 

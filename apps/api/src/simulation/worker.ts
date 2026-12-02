@@ -7,6 +7,7 @@ import { recordAudit } from "../audit/audit.ts";
 import { MAX_FILE_BYTES, type Files } from "../files/files.ts";
 import type { WorkbenchEvents } from "../events/workbench-events.ts";
 import { authorize } from "../workbench/authorization.ts";
+import { grantReachesFile } from "../workbench/grants.ts";
 import { finishJob, loadCapabilities, storeCapabilities } from "./simulations.ts";
 import { SimulatorError, type Simulator, type SimulatorCapabilities, type SimulatorRun } from "./simulator.ts";
 
@@ -280,13 +281,18 @@ export class SimulationWorker {
     if (job.attempt === 0) await this.fenced(lease, tx => tx.query("UPDATE jobs SET attempt = 1 WHERE id = $1 AND attempt = 0", [job.job_id]));
     let inputs;
     try {
-      const pinned = (await this.o.pool.query<{ name: string; version_id: string; file_id: string; sha256: string }>(
-        `SELECT i.input_name AS name, i.file_version_id AS version_id, v.file_id, i.sha256 FROM simulation_run_inputs i JOIN file_versions v ON v.id = i.file_version_id
+      const pinned = (await this.o.pool.query<{ name: string; version_id: string; file_id: string; workbench_id: string; sha256: string }>(
+        `SELECT i.input_name AS name, i.file_version_id AS version_id, v.file_id, v.workbench_id, i.sha256 FROM simulation_run_inputs i JOIN file_versions v ON v.id = i.file_version_id
          WHERE i.simulation_run_id = $1 ORDER BY i.input_name`, [job.simulation_id])).rows;
       inputs = [];
       for (const p of pinned) {
-        // Re-authorised for the submitting user, and verified against the SHA-256 pinned at submission.
-        const read = await this.o.files.read(job.initiated_by_user, p.file_id, p.version_id);
+        // Re-authorised for the submitting user exactly as submission authorised it (PR-9.7): this workbench's version,
+        // or a grant reaching it from this job's workbench (or to the user). Another route to the same file (a grant to
+        // another workbench, membership of the source) doesn't count. Then read, and verified against the pinned SHA-256.
+        if (p.workbench_id !== job.workbench_id && !await grantReachesFile(this.o.pool, job.initiated_by_user, p.file_id, job.workbench_id)) {
+          throw new AccessDenied(404, p.workbench_id, "workbench.read", `Input ${p.name} is no longer shared with this workbench`);
+        }
+        const read = await this.o.files.read(job.initiated_by_user, p.file_id, p.version_id, job.workbench_id); // same scope again for the bytes
         if (read.version.sha256 !== p.sha256) throw new ApiProblem(409, "conflict", `Input ${p.name} no longer matches its pinned SHA-256`);
         inputs.push({ name: p.name, sha256: p.sha256, size: read.bytes.length, media_type: read.version.media_type!, bytes: read.bytes });
       }
