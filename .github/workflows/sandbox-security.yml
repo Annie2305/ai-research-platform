@@ -1,0 +1,44 @@
+name: Sandbox security
+
+# AC-13 on a CI runner with a container engine (RA-01 C7; ticket 26). The suite builds the sandbox and Sandbox
+# Manager images and runs the manager as compose.yaml configures it. SANDBOX_TESTS_REQUIRED=1 turns "no container
+# runtime" into a failure instead of a skip. Company CI (Azure today, GitLab later; R-22) needs the same: Docker
+# Engine >= 26 (API 1.45) with Compose v2, cgroup v2, a usable /var/run/docker.sock, and pulls of the Python and
+# Node base images plus the pinned wheels (or BASE_IMAGE/PIP_INDEX_URL/NPM_REGISTRY mirrors).
+on:
+  push:
+    paths:
+      - .github/workflows/sandbox-security.yml
+      - apps/sandbox-image/**
+      - apps/sandbox-manager/**
+      - compose.yaml
+  pull_request:
+    paths:
+      - .github/workflows/sandbox-security.yml
+      - apps/sandbox-image/**
+      - apps/sandbox-manager/**
+      - compose.yaml
+
+permissions:
+  contents: read
+
+jobs:
+  ac-13:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: npm ci --workspace @arp/sandbox-manager --include-workspace-root --no-audit --no-fund
+      - run: docker version && docker compose version
+      - run: npm run typecheck -w @arp/sandbox-manager
+      # The services the AC-13 network probe must fail to reach at their real addresses on the Compose networks
+      # (with SANDBOX_TESTS_REQUIRED=1 the probe fails if it finds none).
+      - run: docker compose -p arp-ci up -d --build --wait postgres redis s3 mock-simulator api
+      - run: npm test -w @arp/sandbox-manager
+        env:
+          SANDBOX_TESTS_REQUIRED: "1"
+      - if: always()
+        run: docker compose -p arp-ci down -v

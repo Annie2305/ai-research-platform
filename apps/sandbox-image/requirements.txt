@@ -1,0 +1,24 @@
+# Sandbox Python packages (D-04, decided 2026-12-02; PR-8.5). Every distribution is pinned, including the
+# dependencies, and installed with --no-deps from wheels only, so the image is reproducible. The installed set is
+# written to /opt/arp/package-manifest.txt at build time; its SHA-256 is recorded on every execution.
+# Direct: numpy, pandas, scipy, matplotlib, openpyxl, scikit-learn. The rest are their dependencies.
+numpy==2.5.5
+pandas==3.1.2
+scipy==1.18.1
+matplotlib==3.11.2
+openpyxl==3.1.5
+scikit-learn==1.9.1
+cloudpickle==3.1.3
+contourpy==1.4.0
+cycler==0.12.1
+et_xmlfile==2.0.0
+fonttools==4.69.1
+joblib==1.6.0
+kiwisolver==1.5.1
+narwhals==2.30.0
+packaging==26.4
+pillow==13.0.0
+pyparsing==3.3.3
+python-dateutil==4.0.0
+threadpoolctl==3.8.0
+tzdata==2026.6

@@ -9,7 +9,7 @@
     "./idempotency": "./src/idempotency.ts"
   },
   "scripts": {
-    "generate": "openapi-typescript ../../docs/api/platform-api.openapi.yaml -o src/generated/platform-api.ts && openapi-typescript ../../docs/api/simulator-service.openapi.yaml -o src/generated/simulator-service.ts",
+    "generate": "openapi-typescript ../../docs/api/platform-api.openapi.yaml -o src/generated/platform-api.ts && openapi-typescript ../../docs/api/simulator-service.openapi.yaml -o src/generated/simulator-service.ts && openapi-typescript ../../docs/api/sandbox-manager.openapi.yaml -o src/generated/sandbox-manager.ts",
     "typecheck": "tsc -p tsconfig.json"
   },
   "devDependencies": {

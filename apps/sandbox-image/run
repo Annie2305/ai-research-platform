@@ -1,0 +1,10 @@
+#!/usr/local/bin/python3 -I
+# Sandbox entrypoint (ticket 26, security-boundaries §4.1). Runs under the image's init as UID 65534 with a
+# read-only root filesystem and /work (the working directory) as its size-limited tmpfs. /tmp is a symlink to
+# /work/.tmp, so /work and /tmp share one scratch quota. Then it becomes the user's program,
+# /input/.platform/main.py, with the environment unchanged (a shell would add PWD and OLDPWD).
+import os
+import sys
+
+os.mkdir("/work/.tmp", 0o700)
+os.execv(sys.executable, [sys.executable, "/input/.platform/main.py"])

@@ -4,6 +4,7 @@ import type { components, paths } from "./generated/platform-api.ts";
 
 export type { paths as PlatformPaths, components as PlatformComponents } from "./generated/platform-api.ts";
 export type { paths as SimulatorPaths, components as SimulatorComponents } from "./generated/simulator-service.ts";
+export type { paths as SandboxManagerPaths, components as SandboxManagerComponents } from "./generated/sandbox-manager.ts";
 
 type Schemas = components["schemas"];
 

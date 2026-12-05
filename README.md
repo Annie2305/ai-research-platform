@@ -107,6 +107,37 @@ The API tests in `simulations.test.ts` and `simulation-job-worker-process.test.t
 they use `MOCK_SIMULATOR_PYTHON`, else `apps/mock-simulator/.venv/bin/python` (created as above), else `python3`,
 which needs the packages in `tests/simulator-contract/requirements.txt`.
 
+### Sandbox Manager and AC-13 (ticket 26)
+
+`run_python` code runs in throwaway containers started by the **Sandbox Manager** (`apps/sandbox-manager`), the only
+service that holds the container runtime socket (ADR-016, accepted under RA-01 for local development and CI with
+synthetic data only). Compose builds the sandbox image (`apps/sandbox-image`, Python 3.13 with the D-04 packages)
+and starts the manager on the internal `sandbox-control` network, which only the job-worker joins. The control API
+is `docs/api/sandbox-manager.openapi.yaml`; the mount and quota mechanism (spike S-3) is in
+[security-boundaries §4.2](docs/architecture/security-boundaries.md#42-trusted-staging-and-collection-no-sandbox-network);
+limits and variables are in [deployment.md](docs/architecture/deployment.md#sandbox-manager).
+
+```sh
+npm test -w @arp/sandbox-manager    # unit tests, Compose topology, and AC-13 against a real container engine
+```
+
+Compose's manager token pair is synthetic (like the Mock Simulator's): override `SANDBOX_MANAGER_TOKEN` and
+`SANDBOX_MANAGER_TOKEN_SHA256` together. The manager refuses the default verifier outside `DEPLOYMENT_ENV` local/ci,
+and every limit can be retuned from `.env` (Compose forwards them with their defaults).
+
+The suite builds `arp-sandbox:ac13` and `arp-sandbox-manager:ac13` (the first build downloads the Python wheels and
+takes a few minutes; later runs reuse the layers), then runs the manager exactly as `compose.yaml` configures it,
+with a test-only staging volume, instance label and smaller memory, scratch and output limits. It removes every
+container, volume and network it creates. Without a container engine the container suites are **skipped** with the
+reason printed; set `SANDBOX_TESTS_REQUIRED=1` to make that a failure. To test prebuilt images, set
+`SANDBOX_TEST_IMAGE` and `SANDBOX_MANAGER_TEST_IMAGE`.
+
+**What CI needs** (R-22; the `Sandbox security` GitHub workflow does this): Docker Engine ≥ 26 (API 1.45, volume
+sub-path mounts) with Compose v2 and cgroup v2; the runner's user can use `/var/run/docker.sock`; about 3 GB of disk
+for the images; and access to the base images and Python wheels, or mirrors through `BASE_IMAGE`, `PIP_INDEX_URL`
+and `NPM_REGISTRY`. A runner with less than about 2 GiB free memory can't run the memory fixtures. Run
+`npm test -w @arp/sandbox-manager` with `SANDBOX_TESTS_REQUIRED=1`.
+
 ### Models and agent configuration (ticket 13)
 
 Every run uses its workbench's saved **agent configuration snapshot** (model, tools, skills, parameters). The dev seed
@@ -341,6 +372,8 @@ remain subject to admission/runtime `context_exceeded`; content is never truncat
 | `apps/web` | Next.js UI |
 | `apps/api` | Platform API: identity, workbenches, membership authorisation; SQL migrations in `apps/api/migrations` |
 | `apps/mock-api` | Phase 1 mock of the platform API, plus a mock content origin (ADR-017) |
+| `apps/sandbox-manager` | Sandbox Manager (ticket 26): the only holder of the container runtime socket; runs Python sandboxes, stages inputs, validates outputs |
+| `apps/sandbox-image` | The `run_python` sandbox image (Python 3.13, D-04 packages) |
 | `packages/shared-types` | Types generated from the OpenAPI contracts. Don't edit `src/generated` by hand. |
 
 **Toolchain note.** TypeScript is pinned to 5.9.3, because `openapi-typescript` 7.13 requires TypeScript 5.x. All dependency versions are pinned exactly (`.npmrc` `save-exact`).
