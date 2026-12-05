@@ -1,7 +1,7 @@
 import type { AddressInfo } from "node:net";
 import type { Server } from "node:http";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import type { AgentRun, ApiError, FileVersion, Folder, FolderListing, RunEvent, Session, TranscriptEntry, Workbench, WorkbenchPage } from "@arp/shared-types";
+import type { AgentRun, ApiError, FileVersion, Folder, FolderListing, ResourceGrant, RunEvent, Session, TranscriptEntry, Workbench, WorkbenchPage } from "@arp/shared-types";
 import { createApiServer, createContentServer } from "../src/http.ts";
 import { seed, type SeedIds } from "../src/seed.ts";
 import { Store } from "../src/store.ts";
@@ -519,6 +519,134 @@ describe("File Explorer: rename, copy, delete, history, restore, shared (ticket 
     // A shared file can be copied into a workbench the caller edits (PR-5.4).
     const copy = await send("POST", `/api/v1/files/${file.id}/copy`, { destination_workbench_id: ids.ap6, path: "/imported/materials.csv" });
     expect(copy.status).toBe(201);
+  });
+
+  it("gives each grant reaching the caller its source, only from the workbench it reaches, until revoked (ticket 49)", async () => {
+    // The seed: the outsider's CoWoS-AP3 grants AP6 a file and the /standards folder.
+    const seeded = (await (await get(`/api/v1/resource-grants?reaching_workbench_id=${ids.ap6}`)).json()) as ResourceGrant[];
+    expect(seeded.map((g) => [g.resource_type, g.source])).toEqual([
+      ["file", { workbench_name: "CoWoS-AP3", granted_by_name: "Other Team Member" }],
+      ["folder", { workbench_name: "CoWoS-AP3", granted_by_name: "Other Team Member" }],
+    ]);
+    expect((await get(`/api/v1/workbenches/${ids.ap3}`)).status).toBe(404); // the workbench itself stays hidden
+    expect((await get(`/api/v1/resource-grants?reaching_workbench_id=${ids.ap3}`)).status).toBe(404);
+
+    // Share and revoke over HTTP, as the E2E spec does.
+    const sendAs = (user: string, method: string, path: string, body?: unknown) =>
+      fetch(apiBase + path, { method, body: body === undefined ? undefined : JSON.stringify(body), headers: { "content-type": "application/json", "x-mock-user": user } });
+    const own = (await (await sendAs(ids.outsider, "POST", "/api/v1/folders", { workbench_id: ids.ap3, name: "src-49" })).json()) as Folder;
+    const body = { resource_type: "folder", resource_id: own.id, grantee_type: "user", grantee_id: ids.researcher, permission: "read" };
+    expect((await sendAs(ids.researcher, "POST", "/api/v1/resource-grants", body)).status).toBe(404); // can't read it
+    const created = await sendAs(ids.outsider, "POST", "/api/v1/resource-grants", body);
+    expect(created.status).toBe(201);
+    const grant = (await created.json()) as ResourceGrant;
+    expect(grant).toMatchObject({ owner_workbench_id: ids.ap3, grantee_type: "user", permission: "read", revoked_at: null });
+    expect(grant).not.toHaveProperty("source"); // listGrants only, as on the real API
+    expect((await sendAs(ids.outsider, "POST", "/api/v1/resource-grants", body)).status).toBe(409);
+    expect((await sendAs(ids.researcher, "POST", "/api/v1/resource-grants", { ...body, grantee_id: ids.outsider })).status).toBe(403); // a grantee
+    const reaching = async (wb: string) => ((await (await get(`/api/v1/resource-grants?reaching_workbench_id=${wb}`)).json()) as ResourceGrant[]).map((g) => g.id);
+    expect(await reaching(ids.ap6)).toContain(grant.id); // a user grant reaches every workbench of the user
+    expect(await reaching(ids.methods)).toEqual([grant.id]);
+    expect((await sendAs(ids.researcher, "DELETE", `/api/v1/resource-grants/${grant.id}`)).status).toBe(403);
+    expect((await sendAs(ids.outsider, "DELETE", `/api/v1/resource-grants/${grant.id}`)).status).toBe(204);
+    expect(await reaching(ids.ap6)).not.toContain(grant.id);
+    const revoked = (await (await get("/api/v1/resource-grants?include_revoked=true")).json()) as ResourceGrant[];
+    expect(revoked.find((g) => g.id === grant.id)).toMatchObject({ revoked_at: expect.any(String), source: null });
+  });
+
+  it("covering, mock parity: one item's grants by its current place, deduplicated listings, case-insensitive IDs, strict bodies (ticket 49 review)", async () => {
+    const as = (user: string, method: string, path: string, body?: unknown) =>
+      fetch(apiBase + path, { method, body: body === undefined ? undefined : JSON.stringify(body), headers: { "content-type": "application/json", "x-mock-user": user } });
+    const upload = async (path: string) => {
+      const form = new FormData();
+      form.set("path", path);
+      form.set("file", new Blob(["x"]), "x");
+      const res = await fetch(`${apiBase}/api/v1/workbenches/${ids.ap3}/files`, { method: "POST", body: form, headers: { "x-mock-user": ids.outsider } });
+      expect(res.status).toBe(201);
+      const fileId = ((await res.json()) as FileVersion).file_id!;
+      return { fileId, folderId: ((await (await get(`/api/v1/files/${fileId}`, ids.outsider)).json()) as { folder_id: string }).folder_id };
+    };
+    const nested = await upload("/cov49/inner/a.txt");
+    const direct = await upload("/cov49/b.txt");
+    const away = await upload("/cov49-away/c.txt");
+    const share = async (type: string, id: string, granteeType: string, granteeId: string) => {
+      const res = await as(ids.outsider, "POST", "/api/v1/resource-grants", { resource_type: type, resource_id: id.toUpperCase(), grantee_type: granteeType, grantee_id: granteeId.toUpperCase(), permission: "read" });
+      expect(res.status).toBe(201);
+      return (await res.json()) as ResourceGrant;
+    };
+    const folderGrant = await share("folder", direct.folderId, "workbench", ids.ap6);
+    const directGrant = await share("file", direct.fileId, "user", ids.researcher);
+    const alsoToWorkbench = await share("file", direct.fileId, "workbench", ids.ap6);
+    expect(folderGrant.resource_id).toBe(direct.folderId); // stored in the database's spelling
+    const covering = async (item: string) => {
+      const res = await get(`/api/v1/resource-grants?reaching_workbench_id=${ids.ap6.toUpperCase()}&covering=${item}`);
+      expect(res.status).toBe(200);
+      return ((await res.json()) as ResourceGrant[]).map((g) => g.id);
+    };
+    expect(await covering(direct.fileId.toUpperCase())).toEqual([folderGrant.id, directGrant.id, alsoToWorkbench.id]);
+    expect(await covering(nested.fileId)).toEqual([folderGrant.id]);
+    expect(await covering(nested.folderId)).toEqual([folderGrant.id]);
+    expect(await covering(away.fileId)).toEqual([]);
+    expect(await covering("not-an-id")).toEqual([]);
+
+    // Shared both with the workbench and with the caller: listed once.
+    const shared = (await (await get(`/api/v1/workbenches/${ids.ap6}/shared`)).json()) as FolderListing;
+    expect(shared.files!.filter((f) => f.id === direct.fileId)).toHaveLength(1);
+
+    // Like the real route: duplicates name the existing grant; null bodies, unknown fields and parameters are 422.
+    const again = await as(ids.outsider, "POST", "/api/v1/resource-grants", { resource_type: "file", resource_id: direct.fileId, grantee_type: "user", grantee_id: ids.researcher, permission: "read" });
+    expect(again.status).toBe(409);
+    expect(((await again.json()) as ApiError).details).toEqual({ grant_id: directGrant.id });
+    for (const body of [null, [], { resource_type: "file", resource_id: direct.fileId, grantee_type: "user", grantee_id: ids.outsider, permission: "read", note: "x" }]) {
+      expect((await as(ids.outsider, "POST", "/api/v1/resource-grants", body)).status, JSON.stringify(body)).toBe(422);
+    }
+    expect((await get(`/api/v1/resource-grants?reaching_workbench_id=${ids.ap6}&shared_by=x`)).status).toBe(422);
+    expect((await get(`/api/v1/resource-grants?covering=${direct.fileId}`)).status).toBe(422);
+
+    // Moved out of the granted folder: nothing covers it.
+    expect((await as(ids.outsider, "PATCH", `/api/v1/files/${nested.fileId}`, { folder_id: away.folderId })).status).toBe(200);
+    expect(await covering(nested.fileId)).toEqual([]);
+    // Deleted: no covering grant, not listed as reaching, no source.
+    expect((await as(ids.outsider, "DELETE", `/api/v1/files/${direct.fileId}`)).status).toBe(204);
+    expect(await covering(direct.fileId)).toEqual([]);
+    const reaching = ((await (await get(`/api/v1/resource-grants?reaching_workbench_id=${ids.ap6}`)).json()) as ResourceGrant[]).map((g) => g.id);
+    expect(reaching).toContain(folderGrant.id);
+    expect(reaching).not.toContain(directGrant.id);
+    const all = (await (await get("/api/v1/resource-grants")).json()) as ResourceGrant[];
+    expect(all.find((g) => g.id === directGrant.id)?.source).toBeNull();
+    // Revoke by an uppercase ID; tidy up the folder grant too.
+    for (const g of [folderGrant, directGrant, alsoToWorkbench]) expect((await as(ids.outsider, "DELETE", `/api/v1/resource-grants/${g.id!.toUpperCase()}`)).status).toBe(204);
+    expect(await covering(nested.folderId)).toEqual([]);
+  });
+
+  it("mock parity, round 2: ID-shaped bodies, every unknown or repeated field 422, a grantee's revoke 403 after deletion, no cap on covering", async () => {
+    const as = (user: string, method: string, path: string, body?: unknown) =>
+      fetch(apiBase + path, { method, body: body === undefined ? undefined : JSON.stringify(body), headers: { "content-type": "application/json", "x-mock-user": user } });
+    const folder = (await (await as(ids.outsider, "POST", "/api/v1/folders", { workbench_id: ids.ap3, name: "r2-49" })).json()) as Folder;
+    const body = { resource_type: "folder", resource_id: folder.id, grantee_type: "workbench", grantee_id: ids.ap6, permission: "read" };
+    for (const bad of [{ ...body, resource_id: "not-an-id" }, { ...body, grantee_id: "nope" }, { ...body, "": 1 }]) {
+      const res = await as(ids.outsider, "POST", "/api/v1/resource-grants", bad);
+      expect(res.status, JSON.stringify(bad)).toBe(422);
+    }
+    expect((await get(`/api/v1/resource-grants?reaching_workbench_id=${ids.ap6}&reaching_workbench_id=${ids.ap6}`)).status).toBe(422);
+    expect((await get(`/api/v1/resource-grants?=x`)).status).toBe(422);
+    // Every named workbench is authorised before an empty covering answer.
+    expect((await get(`/api/v1/resource-grants?reaching_workbench_id=${ids.ap6}&covering=not-an-id&owner_workbench_id=${ids.ap3}`)).status).toBe(404);
+
+    // The grantee (a member of AP6) revoking a grant whose folder was deleted: 403, as on the real API.
+    const g = (await (await as(ids.outsider, "POST", "/api/v1/resource-grants", body)).json()) as ResourceGrant;
+    expect((await as(ids.outsider, "DELETE", `/api/v1/folders/${folder.id}`)).status).toBe(204);
+    expect((await as(ids.researcher, "DELETE", `/api/v1/resource-grants/${g.id}`)).status).toBe(403);
+    expect((await as(ids.outsider, "DELETE", `/api/v1/resource-grants/${g.id}`)).status).toBe(204);
+
+    // Covering isn't capped: past 1,000 older grants that reach the researcher from AP6, the item's grant is found.
+    const local = new Store();
+    const u = seed(local);
+    for (let n = 0; n < 1001; n++) local.addGrant(u.ap3, { type: "folder", id: local.ensureFolderPath(u.ap3, `bulk-${n}`) }, { type: "user", id: u.researcher }, u.outsider);
+    const item = local.writeFile(u.outsider, u.ap3, "/r2-item/x.txt", Buffer.from("x"));
+    const itemGrant = local.addGrant(u.ap3, { type: "file", id: item.file_id! }, { type: "workbench", id: u.ap6 }, u.outsider);
+    expect(local.listGrants(u.researcher, { reaching_workbench_id: u.ap6 })).toHaveLength(1000);
+    expect(local.listGrants(u.researcher, { reaching_workbench_id: u.ap6, covering: item.file_id! }).map((x) => x.id)).toEqual([itemGrant.id]);
   });
 
   it("forbids viewers from rename, delete, copy-into and restore", async () => {

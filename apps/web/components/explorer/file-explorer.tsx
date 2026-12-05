@@ -20,6 +20,7 @@ import {
   LoaderCircle,
   Pencil,
   RotateCcw,
+  Share2,
   Trash2,
   Upload,
   X,
@@ -39,6 +40,7 @@ import { ApiRequestError, api } from "@/lib/api";
 import { safeStorage } from "@/lib/browser-storage";
 import { openContextMenuFromKeyboard } from "@/lib/context-menu-key";
 import { copyName, fileErrorText as errorText } from "@/lib/file-actions";
+import { sharedByText, sharedFromText, withSource, type GrantWithSource } from "@/lib/shared-source";
 import { attemptKey, destinationGone, replayable, retryNeedsWarning, tooLarge, UPLOAD_LIMIT_BYTES, uploadFailure, uploadItemText, uploadStatusText, type UploadItem } from "@/lib/uploads";
 import { cn } from "@/lib/utils";
 import { DeleteDialog } from "./delete-dialog";
@@ -662,22 +664,53 @@ export function FileExplorer({ workbenchId, workbenchName, canWrite, onOpenFile,
         </Item>,
       );
     }
+    // A shared item names its source first (ticket 49): the grants covering it now, asked for when the menu opens.
+    if (entry.shared) {
+      // Keyed per open and item: a reopen (even while the closing menu is still mounted) asks again from scratch.
+      return [<SharedSourceItems key={`source-${entry.id}-${menuOpens}`} workbenchId={workbenchId} itemId={entry.id} Item={Item} />, items.length ? <Sep key="sep-source" /> : null, ...items];
+    }
     if (items.length === 0) items.push(<Item key="none" disabled>No actions for this folder</Item>);
     return items;
   };
 
-  /** Right-click (or Shift+F10 / the context-menu key) selects the item under it before the menu opens. */
+  /**
+   * Right-click, Shift+F10 / the context-menu key, or a touch or pen long-press (which Radix opens without a
+   * contextmenu event) selects the item under it as the menu opens.
+   */
   const [menuEntry, setMenuEntry] = useState<Entry | null>(null);
-  const onContextMenuCapture = (e: React.MouseEvent) => {
-    const li = (e.target as HTMLElement).closest<HTMLElement>("[data-entry-id]");
-    const entry = li ? (entryIndex.current.get(li.dataset.entryId!) ?? null) : null;
+  /** Counts menu opens (context menu and Actions), so per-open lookups never reuse an earlier open's answer. */
+  const [menuOpens, setMenuOpens] = useState(0);
+  const pointedEntry = useRef<Entry | null>(null);
+  const contextMenuOpen = useRef(false);
+  const entryAt = (target: EventTarget | null) => {
+    const li = (target as HTMLElement | null)?.closest<HTMLElement>("[data-entry-id]");
+    return li ? (entryIndex.current.get(li.dataset.entryId!) ?? null) : null;
+  };
+  const targetMenu = (entry: Entry | null) => {
     setMenuEntry(entry);
+    setMenuOpens((n) => n + 1);
     if (entry) setSelected(entry);
+  };
+  // A contextmenu event while the menu is already open (which Radix doesn't report as a new open) retargets it;
+  // otherwise the open below targets it, once per open.
+  const onContextMenuCapture = (e: React.MouseEvent) => {
+    pointedEntry.current = entryAt(e.target);
+    if (contextMenuOpen.current) targetMenu(pointedEntry.current);
+  };
+  const onPointerDownCapture = (e: React.PointerEvent) => {
+    if (e.pointerType !== "mouse") pointedEntry.current = entryAt(e.target);
+  };
+  // A long-press opens with no contextmenu event: target the item its pointer went down on.
+  const onContextMenuOpenChange = (open: boolean) => {
+    contextMenuOpen.current = open;
+    if (open) targetMenu(pointedEntry.current);
   };
 
   const hasShared = (shared?.folders?.length ?? 0) + (shared?.files?.length ?? 0) > 0;
   const canEditSelected = writable(selected);
   const showHistory = selected?.kind === "file";
+  /** A shared item's actions name its source, so even a shared folder has a menu (ticket 49). */
+  const selectedShared = !!selected?.shared;
   entryIndex.current = new Map();
 
   const ownTree = (
@@ -729,12 +762,12 @@ export function FileExplorer({ workbenchId, workbenchName, canWrite, onOpenFile,
               </Button>
             </>
           )}
-          <DropdownMenu>
+          <DropdownMenu onOpenChange={(open) => open && setMenuOpens((n) => n + 1)}>
             <DropdownMenuTrigger asChild>
               <Button
                 variant="ghost"
                 size="sm"
-                disabled={locked || !!moving || (!!selected && !canEditSelected && !showHistory)}
+                disabled={locked || !!moving || (!!selected && !canEditSelected && !showHistory && !selectedShared)}
                 aria-disabled={!selected || undefined}
                 aria-label={selected ? `Actions for ${selected.name}` : "Actions: select a file or folder first"}
                 title={selected ? undefined : "Select a file or folder first"}
@@ -822,10 +855,10 @@ export function FileExplorer({ workbenchId, workbenchName, canWrite, onOpenFile,
       </div>
 
       <div className="relative min-h-0 flex-1">
-      <ContextMenu>
+      <ContextMenu onOpenChange={onContextMenuOpenChange}>
         <ContextMenuTrigger asChild>
           {/* Hidden (not unmounted) under search results: expansion, selection and scroll survive a search. */}
-          <div className={cn("h-full", search.covering && "invisible")} onContextMenuCapture={onContextMenuCapture} data-testid="explorer-body">
+          <div className={cn("h-full", search.covering && "invisible")} onContextMenuCapture={onContextMenuCapture} onPointerDownCapture={onPointerDownCapture} data-testid="explorer-body">
             {hasShared ? (
               <Group id="explorer-split" orientation="vertical" className="h-full" defaultLayout={split.defaultLayout} onLayoutChanged={split.onLayoutChanged}>
                 <Panel id="own" defaultSize="70%" minSize="20%">
@@ -1034,6 +1067,48 @@ function UploadIcon({ status }: { status: UploadItem["status"] }) {
 }
 
 /** The pieces of a menu, so one item list renders in both a dropdown and a context menu. */
+/**
+ * Where a shared item comes from (ticket 49): "Shared from <workbench>", by whom and when, for each grant that covers
+ * the item now (on it, or on a folder above it), looked up for this item on the server. Mounted when its menu opens,
+ * so every open asks again: a revoked grant, a deleted item or one moved out of the granted folder shows no source.
+ * Informational items: selecting one keeps the menu open, but they're focusable so the keyboard and screen readers
+ * reach them.
+ */
+function SharedSourceItems({ workbenchId, itemId, Item }: { workbenchId: string; itemId: string; Item: MenuKit["Item"] }) {
+  const [state, setState] = useState<{ grants: GrantWithSource[] } | { error: string } | null>(null);
+  useEffect(() => {
+    let live = true;
+    api.listGrantSources(workbenchId, itemId).then(
+      (all) => live && setState({ grants: withSource(all) }),
+      (e: unknown) => live && setState({ error: errorText(e) }),
+    );
+    return () => {
+      live = false;
+    };
+  }, [workbenchId, itemId]);
+  const keepOpen = (e: Event) => e.preventDefault();
+  // Always the same list shape with positional keys and line count, so loading → loaded updates the first item in place:
+  // an item the keyboard highlighted while the lookup was pending keeps focus when its text changes.
+  const lines: { from: string; by?: string }[] = !state
+    ? [{ from: "Finding where this comes from…" }]
+    : "error" in state
+      ? [{ from: `Couldn't load where this comes from: ${state.error}` }]
+      : state.grants.length === 0
+        ? [{ from: "No longer shared with this workbench" }]
+        : state.grants.map((g) => ({ from: sharedFromText(g), by: sharedByText(g) }));
+  return lines.map((line, i) => (
+    <Item key={`line-${i}`} onSelect={keepOpen} data-testid="shared-source" className="items-start">
+      <Share2 aria-hidden className="mt-0.5" />
+      <span className="flex min-w-0 flex-col">
+        <span className="break-words">{line.from}</span>
+        {/* A second line is always there, so the item keeps its height when the answer arrives: no layout shift that
+            would move a resting mouse pointer onto another item and take the highlight (and focus) with it. */}
+        {line.by ? <span className="text-xs break-words text-muted-foreground">{line.by}</span> : <span aria-hidden className="text-xs">{"\u00a0"}</span>}
+      </span>
+    </Item>
+  ));
+}
+
 interface MenuKit {
   Item: typeof DropdownMenuItem | typeof ContextMenuItem;
   Separator: typeof DropdownMenuSeparator | typeof ContextMenuSeparator;

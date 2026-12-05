@@ -536,10 +536,13 @@ function registerLineageRoutes(v1: FastifyInstance, lineage: Lineage) {
  */
 function registerGrantRoutes(v1: FastifyInstance, grants: Grants, idempotency: Idempotency) {
   const uuid = { type: "string" } as const;
-  v1.get<{ Querystring: { owner_workbench_id?: string; grantee_workbench_id?: string; include_revoked?: string } }>(
+  v1.get<{ Querystring: { owner_workbench_id?: string; grantee_workbench_id?: string; reaching_workbench_id?: string; covering?: string; include_revoked?: string } }>(
     "/resource-grants",
-    { schema: { querystring: { type: "object", additionalProperties: false, properties: { owner_workbench_id: uuid, grantee_workbench_id: uuid, include_revoked: { type: "string", enum: ["true", "false"] } } } } },
-    async (req) => grants.list(me(req).id, { owner_workbench_id: req.query.owner_workbench_id, grantee_workbench_id: req.query.grantee_workbench_id, include_revoked: req.query.include_revoked === "true" }),
+    { schema: { querystring: { type: "object", additionalProperties: false, properties: { owner_workbench_id: uuid, grantee_workbench_id: uuid, reaching_workbench_id: uuid, covering: uuid, include_revoked: { type: "string", enum: ["true", "false"] } } } } },
+    async (req) => grants.list(me(req).id, {
+      owner_workbench_id: req.query.owner_workbench_id, grantee_workbench_id: req.query.grantee_workbench_id,
+      reaching_workbench_id: req.query.reaching_workbench_id, covering: req.query.covering, include_revoked: req.query.include_revoked === "true",
+    }),
   );
   v1.post<{ Body: GrantInput }>(
     "/resource-grants",

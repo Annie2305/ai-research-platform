@@ -1,5 +1,5 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import type { File, FileVersion, Folder, FolderListing, Role, User, Workbench } from "@arp/shared-types";
+import type { File, FileVersion, Folder, FolderListing, ResourceGrant, Role, User, Workbench } from "@arp/shared-types";
 
 /**
  * In-memory domain state for the Phase 1 mock API.
@@ -45,6 +45,7 @@ interface StoredGrant {
   resource_id: string;
   grantee_type: "user" | "workbench";
   grantee_id: string;
+  granted_by: string;
   created_at: string;
   revoked_at: string | null;
 }
@@ -374,25 +375,131 @@ export class Store {
   }
 
   // ---------------------------------------------------------------- grants (ADR-009, PR-5.9)
-  /** Read-only grant of a file or folder (seed data; the grants API itself is served by the real API, ticket 25). */
-  addGrant(ownerWorkbenchId: string, resource: { type: "file" | "folder"; id: string }, grantee: { type: "user" | "workbench"; id: string }): void {
-    this.grants.push({
+  /** Read-only grant of a file or folder, recorded as granted by `grantedBy` (seed data, and createGrant). */
+  addGrant(ownerWorkbenchId: string, resource: { type: "file" | "folder"; id: string }, grantee: { type: "user" | "workbench"; id: string }, grantedBy: string): StoredGrant {
+    const grant: StoredGrant = {
       id: randomUUID(),
       owner_workbench_id: ownerWorkbenchId,
       resource_type: resource.type,
       resource_id: resource.id,
       grantee_type: grantee.type,
       grantee_id: grantee.id,
+      granted_by: grantedBy,
       created_at: new Date().toISOString(),
       revoked_at: null,
-    });
+    };
+    this.grants.push(grant);
+    return grant;
   }
 
-  /** Live grants reaching `userId`: granted to them, or to a workbench they're a member of. */
+  /** Live grants reaching `userId`: granted to them, or to a workbench they're a member of; the owner workbench live. */
   private grantsFor(userId: string): StoredGrant[] {
-    return this.grants.filter(
-      (g) => !g.revoked_at && (g.grantee_type === "user" ? g.grantee_id === userId : this.roleOf(userId, g.grantee_id) !== undefined),
-    );
+    return this.grants.filter((g) => this.grantReaches(userId, g));
+  }
+
+  /** Whether grant `g` reaches `userId` now (with `from`: only granted to them or to that workbench). */
+  private grantReaches(userId: string, g: StoredGrant, from?: string): boolean {
+    // Deleted files and folders are never shared.
+    if ((g.resource_type === "file" ? this.files.get(g.resource_id) : this.folders.get(g.resource_id))?.deleted !== false) return false;
+    return this.grantedTo(userId, g, from);
+  }
+
+  /** The real API's `reaches`: active, owner workbench live, granted to the user or a workbench of theirs (resource aside). */
+  private grantedTo(userId: string, g: StoredGrant, from?: string): boolean {
+    if (g.revoked_at || this.workbenches.get(g.owner_workbench_id)?.deleted) return false;
+    if (g.grantee_type === "user") return g.grantee_id === userId;
+    return (from === undefined || g.grantee_id === from) && this.roleOf(userId, g.grantee_id) !== undefined;
+  }
+
+  /**
+   * listGrants (contract 0.4.17): grants of the caller's workbenches and grants reaching them, oldest first. A grant
+   * that reaches the caller now carries its `source` (owner workbench name, granter); `reaching_workbench_id` keeps
+   * only the active grants from other workbenches that reach the caller from that workbench (ticket 49), and with
+   * `covering` only those covering that live item now (on it, or on a folder above it), resolved upward here.
+   * IDs compare case-insensitively, like the database's.
+   */
+  listGrants(userId: string, filter: { owner_workbench_id?: string; grantee_workbench_id?: string; reaching_workbench_id?: string; covering?: string; include_revoked?: boolean }): ResourceGrant[] {
+    filter = Object.fromEntries(Object.entries(filter).map(([k, v]) => [k, typeof v === "string" ? v.toLowerCase() : v]));
+    if (filter.covering !== undefined && filter.reaching_workbench_id === undefined) throw new ValidationFailed("covering needs reaching_workbench_id", { field: "covering" });
+    const read = ["owner", "editor", "viewer"] as const;
+    for (const wb of [filter.owner_workbench_id, filter.grantee_workbench_id, filter.reaching_workbench_id]) if (wb !== undefined) this.requireRole(userId, wb, read);
+    const member = (wb: string) => this.roleOf(userId, wb) !== undefined;
+    const covers = filter.covering === undefined ? undefined : this.coveringResources(filter.covering);
+    return this.grants
+      .filter((g) => covers === undefined || covers.has(`${g.resource_type}:${g.resource_id}`))
+      .filter((g) => filter.include_revoked || !g.revoked_at)
+      .filter((g) => filter.owner_workbench_id === undefined || g.owner_workbench_id === filter.owner_workbench_id)
+      .filter((g) => filter.grantee_workbench_id === undefined || (g.grantee_type === "workbench" && g.grantee_id === filter.grantee_workbench_id))
+      .filter((g) => filter.reaching_workbench_id === undefined ||
+        (g.owner_workbench_id !== filter.reaching_workbench_id && this.grantReaches(userId, g, filter.reaching_workbench_id)))
+      .filter((g) => member(g.owner_workbench_id) || (g.grantee_type === "user" ? g.grantee_id === userId : member(g.grantee_id)))
+      .slice(0, filter.covering === undefined ? 1000 : undefined) // one item's answer is bounded by its depth
+      .map((g) => this.toGrant(g, this.grantReaches(userId, g)));
+  }
+
+  /** `file:<id>` / `folder:<id>` of a live item and every folder above it (what a grant must be on to cover it). */
+  private coveringResources(itemId: string): Set<string> {
+    const out = new Set<string>();
+    const file = this.files.get(itemId);
+    let folderId: string | null | undefined;
+    if (file && !file.deleted) {
+      out.add(`file:${file.id}`);
+      folderId = file.folder_id;
+    } else if (this.folders.get(itemId) && !this.folders.get(itemId)!.deleted) {
+      folderId = itemId;
+    }
+    for (let f = folderId ? this.folders.get(folderId) : undefined; f; f = f.parent_id ? this.folders.get(f.parent_id) : undefined) out.add(`folder:${f.id}`);
+    return out;
+  }
+
+  /** createGrant: owners of the resource's workbench; a grantee of the resource gets forbidden, anyone else not_found. */
+  createGrant(userId: string, input: { resource_type: "file" | "folder"; resource_id: string; grantee_type: "user" | "workbench"; grantee_id: string }): ResourceGrant {
+    input = { ...input, resource_id: input.resource_id.toLowerCase(), grantee_id: input.grantee_id.toLowerCase() };
+    const wb = this.authorizeGrantManage(userId, input.resource_type, input.resource_id);
+    if (input.grantee_type === "user" ? !this.users.has(input.grantee_id) : input.grantee_id === wb || !this.workbenches.get(input.grantee_id) || this.workbenches.get(input.grantee_id)!.deleted) {
+      throw new ValidationFailed("grantee_id must be an active user or another live workbench", { field: "grantee_id" });
+    }
+    const existing = this.grants.find((g) => !g.revoked_at && g.resource_type === input.resource_type && g.resource_id === input.resource_id && g.grantee_type === input.grantee_type && g.grantee_id === input.grantee_id);
+    if (existing) throw new Conflict("conflict", "This resource is already shared with this grantee", { grant_id: existing.id });
+    // Like the real API, only listGrants carries `source`.
+    const { source: _source, ...grant } = this.toGrant(this.addGrant(wb, { type: input.resource_type, id: input.resource_id }, { type: input.grantee_type, id: input.grantee_id }, userId), false);
+    return grant;
+  }
+
+  /** Access check of createGrant (Idempotency-Key replays). */
+  assertGrantManage(userId: string, type: string, id: string): void {
+    this.authorizeGrantManage(userId, type, id.toLowerCase());
+  }
+
+  /** revokeGrant: takes effect at the next check; revoking a revoked grant changes nothing. */
+  revokeGrant(userId: string, grantId: string): void {
+    const g = this.grants.find((x) => x.id === grantId.toLowerCase());
+    if (!g) throw new NotFound();
+    if (this.roleOf(userId, g.owner_workbench_id) !== "owner") {
+      // Its grantee gets forbidden even when the resource was deleted, like the real API.
+      if (this.roleOf(userId, g.owner_workbench_id) || this.grantedTo(userId, g)) throw new Forbidden();
+      throw new NotFound();
+    }
+    g.revoked_at ??= new Date().toISOString();
+  }
+
+  private authorizeGrantManage(userId: string, type: string, id: string): string {
+    const resource = type === "file" ? this.files.get(id) : type === "folder" ? this.folders.get(id) : undefined;
+    if (!resource || resource.deleted || this.workbenches.get(resource.workbench_id)?.deleted) throw new NotFound();
+    const role = this.roleOf(userId, resource.workbench_id);
+    if (role === "owner") return resource.workbench_id;
+    if (role) throw new Forbidden();
+    if (type === "file") this.fileReadAccess(userId, resource as StoredFile);
+    else if (!this.folderGranted(userId, id)) throw new NotFound();
+    throw new Forbidden();
+  }
+
+  private toGrant(g: StoredGrant, reaches: boolean): ResourceGrant {
+    const { granted_by, ...grant } = g;
+    return {
+      ...grant, permission: "read",
+      source: reaches ? { workbench_name: this.workbenches.get(g.owner_workbench_id)!.name, granted_by_name: this.users.get(granted_by)?.display_name ?? "" } : null,
+    };
   }
 
   /** True when a live folder grant covers `folderId` or one of its ancestors. */
@@ -429,14 +536,14 @@ export class Store {
       (g) => !g.revoked_at && g.owner_workbench_id !== workbenchId &&
         ((g.grantee_type === "workbench" && g.grantee_id === workbenchId) || (g.grantee_type === "user" && g.grantee_id === userId)),
     );
-    const folders = grants
-      .filter((g) => g.resource_type === "folder")
-      .map((g) => this.folders.get(g.resource_id))
+    // One row per resource, even when it is shared both with the workbench and with the caller (like the real API).
+    const ids = (type: "file" | "folder") => [...new Set(grants.filter((g) => g.resource_type === type).map((g) => g.resource_id))];
+    const folders = ids("folder")
+      .map((id) => this.folders.get(id))
       .filter((f): f is StoredFolder => !!f && !f.deleted && !this.workbenches.get(f.workbench_id)?.deleted)
       .map((f) => this.toFolder(f));
-    const files = grants
-      .filter((g) => g.resource_type === "file")
-      .map((g) => this.files.get(g.resource_id))
+    const files = ids("file")
+      .map((id) => this.files.get(id))
       .filter((f): f is StoredFile => !!f && !f.deleted && !this.workbenches.get(f.workbench_id)?.deleted)
       .map((f) => this.toFile(f, true));
     return { folders, files, next_cursor: null };

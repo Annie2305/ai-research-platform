@@ -656,3 +656,111 @@ describe("review round 2 (ticket 25)", () => {
     expect((await call(s.base, "PATCH", `/api/v1/files/${mine.file_id}`, { as: b.as, body: { folder_id: (await bench("mv-x")).id } })).status).toBe(404);
   });
 });
+
+describe("shared sources (ticket 49)", () => {
+  it("a grantee reads each reaching grant's workbench name, granter and date, only from the workbench it reaches, until revoked", async () => {
+    const a = await bench("src-owner"), b = await bench("src-grantee"), c = await bench("src-outsider");
+    const aName = (await call(s.base, "GET", `/api/v1/workbenches/${a.id}`, { as: a.as })).json.name as string;
+    const granter = (await call(s.base, "GET", "/api/v1/me", { as: a.as })).json.display_name as string;
+    const file = await upload(a, "/src/data.csv", "d\n");
+    const folder = await folderOf(a, file.file_id);
+    const toWorkbench = await grant(a, { type: "folder", id: folder }, { type: "workbench", id: b.id });
+    const toUser = await grant(a, { type: "file", id: file.file_id }, { type: "user", id: b.userId });
+    const other = await bench("src-other");
+    await pool.query("INSERT INTO workbench_members (workbench_id, user_id, role, added_by) VALUES ($1, $2, 'viewer', $3)", [other.id, b.userId, other.userId]);
+    const toOther = await grant(a, { type: "file", id: file.file_id }, { type: "workbench", id: other.id });
+    const reaching = (as: string, wb: string, extra = "") => call(s.base, "GET", `/api/v1/resource-grants?reaching_workbench_id=${wb}${extra}`, { as });
+
+    const listed = await reaching(b.as, b.id);
+    expect(listed.status).toBe(200);
+    const source = { workbench_name: aName, granted_by_name: granter };
+    // From B: the grant to B and the one to the user; never the grant to another workbench B's user belongs to.
+    expect(listed.json).toEqual([
+      { id: toWorkbench.id, owner_workbench_id: a.id, resource_type: "folder", resource_id: folder, grantee_type: "workbench", grantee_id: b.id, permission: "read", created_at: expect.any(String), revoked_at: null, source },
+      { id: toUser.id, owner_workbench_id: a.id, resource_type: "file", resource_id: file.file_id, grantee_type: "user", grantee_id: b.userId, permission: "read", created_at: expect.any(String), revoked_at: null, source },
+    ]);
+    expect((await reaching(b.as, other.id)).json.map((g: { id: string }) => g.id)).toEqual([toUser.id, toOther.id]);
+    // The owner workbench itself stays 404; the owner side sees its grants without a source (they reach no one there).
+    expect((await call(s.base, "GET", `/api/v1/workbenches/${a.id}`, { as: b.as })).status).toBe(404);
+    expect((await call(s.base, "GET", `/api/v1/resource-grants?owner_workbench_id=${a.id}`, { as: a.as })).json.map((g: { source: unknown }) => g.source)).toEqual([null, null, null]);
+    expect((await reaching(a.as, a.id)).json).toEqual([]); // its own grants never "reach" it
+    // A non-member naming B is 404, and the filter takes only an ID.
+    expect((await reaching(c.as, b.id)).status).toBe(404);
+    expect((await reaching(b.as, "not-an-id")).status).toBe(404);
+
+    // Revocation: gone at the next request; with include_revoked the row stays but its source is null.
+    await revoke(a, toWorkbench.id);
+    expect((await reaching(b.as, b.id)).json.map((g: { id: string }) => g.id)).toEqual([toUser.id]);
+    const all = (await call(s.base, "GET", "/api/v1/resource-grants?include_revoked=true", { as: b.as })).json as { id: string; source: unknown }[];
+    expect(all.find((g) => g.id === toWorkbench.id)?.source).toBeNull();
+    expect(all.find((g) => g.id === toUser.id)?.source).toEqual(source);
+    // A deleted owner workbench reaches no one: no source anywhere.
+    await pool.query("UPDATE workbenches SET deleted_at = now() WHERE id = $1", [a.id]);
+    expect((await reaching(b.as, b.id)).json).toEqual([]);
+    expect(((await call(s.base, "GET", "/api/v1/resource-grants", { as: b.as })).json as { source: unknown }[]).every((g) => g.source === null)).toBe(true);
+  });
+  it("covering: one item's grants now, by its current place: overlapping grants, moves, deletions, past the list cap (review round 1)", async () => {
+    const a = await bench("cov-owner"), b = await bench("cov-grantee"), other = await bench("cov-other");
+    await pool.query("INSERT INTO workbench_members (workbench_id, user_id, role, added_by) VALUES ($1, $2, 'viewer', $3)", [other.id, b.userId, other.userId]);
+    const leaf = await upload(a, "/top/mid/leaf.csv", "l\n");
+    const direct = await upload(a, "/top/direct.csv", "d\n");
+    const away = await upload(a, "/away/x.csv", "x\n");
+    const mid = await folderOf(a, leaf.file_id);
+    const top = await folderOf(a, direct.file_id);
+    const folderGrant = await grant(a, { type: "folder", id: top }, { type: "workbench", id: b.id });
+    const directGrant = await grant(a, { type: "file", id: direct.file_id }, { type: "user", id: b.userId });
+    await grant(a, { type: "folder", id: top }, { type: "workbench", id: other.id }); // reaches B's user only from `other`
+    const covering = async (item: string, wb = b.id) => {
+      const r = await call(s.base, "GET", `/api/v1/resource-grants?reaching_workbench_id=${wb}&covering=${item}`, { as: b.as });
+      expect(r.status, JSON.stringify(r.json)).toBe(200);
+      return (r.json as { id: string; source: unknown }[]);
+    };
+    const ids = async (item: string, wb?: string) => (await covering(item, wb)).map((g) => g.id);
+
+    // Overlapping: a file shared directly inside a shared folder is covered by both; a nested item by the folder's.
+    expect(await ids(direct.file_id)).toEqual([folderGrant.id, directGrant.id]);
+    expect((await covering(direct.file_id)).every((g) => g.source !== null)).toBe(true);
+    expect(await ids(leaf.file_id)).toEqual([folderGrant.id]);
+    expect(await ids(mid)).toEqual([folderGrant.id]);
+    expect(await ids(top)).toEqual([folderGrant.id]);
+    expect(await ids(away.file_id)).toEqual([]);
+    // Validation: covering needs the workbench; a value that isn't an ID covers nothing.
+    expect((await call(s.base, "GET", `/api/v1/resource-grants?covering=${leaf.file_id}`, { as: b.as })).status).toBe(422);
+    expect(await ids("not-an-id")).toEqual([]);
+    // Every named workbench is authorised before an empty answer: an unreadable owner workbench is 404.
+    expect((await call(s.base, "GET", `/api/v1/resource-grants?reaching_workbench_id=${b.id}&covering=not-an-id&owner_workbench_id=${a.id}`, { as: b.as })).status).toBe(404);
+
+    // Moved out of the granted folder: nothing covers it at the next request.
+    const awayFolder = await folderOf(a, away.file_id);
+    expect((await call(s.base, "PATCH", `/api/v1/files/${leaf.file_id}`, { as: a.as, body: { folder_id: awayFolder } })).status).toBe(200);
+    expect(await ids(leaf.file_id)).toEqual([]);
+
+    // Deleted resources disclose nothing: no covering grant, not listed as reaching, and no source anywhere.
+    const plainSource = async (id: string) => ((await call(s.base, "GET", "/api/v1/resource-grants", { as: b.as })).json as { id: string; source: unknown }[]).find((g) => g.id === id)!.source;
+    const reachingIds = async () => ((await call(s.base, "GET", `/api/v1/resource-grants?reaching_workbench_id=${b.id}`, { as: b.as })).json as { id: string }[]).map((g) => g.id);
+    expect(await plainSource(directGrant.id)).not.toBeNull();
+    expect((await call(s.base, "DELETE", `/api/v1/files/${direct.file_id}`, { as: a.as })).status).toBe(204);
+    expect(await ids(direct.file_id)).toEqual([]);
+    expect(await reachingIds()).toEqual([folderGrant.id]);
+    expect(await plainSource(directGrant.id)).toBeNull();
+    expect((await call(s.base, "DELETE", `/api/v1/folders/${top}`, { as: a.as })).status).toBe(204);
+    expect(await ids(mid)).toEqual([]);
+    expect(await reachingIds()).toEqual([]);
+    expect(await plainSource(folderGrant.id)).toBeNull();
+
+    // Past the 1,000-row cap of the plain list: 1,001 older grants that also reach B from its workbench (owned by A,
+    // granted to B's user, on live folders unrelated to the item) don't hide the item's grant, nor does `covering` cap.
+    const capGrant = await grant(a, { type: "folder", id: awayFolder }, { type: "workbench", id: b.id });
+    const root = (await pool.query<{ id: string }>("SELECT id FROM folders WHERE workbench_id = $1 AND parent_id IS NULL", [a.id])).rows[0]!.id;
+    await pool.query(
+      `WITH f AS (INSERT INTO folders (id, workbench_id, parent_id, name) SELECT gen_random_uuid(), $1, $2, 'bulk-' || n FROM generate_series(1, 1001) n RETURNING id)
+       INSERT INTO resource_grants (id, owner_workbench_id, resource_type, resource_id, grantee_type, grantee_id, permission, granted_by, created_at)
+       SELECT gen_random_uuid(), $1, 'folder', f.id, 'user', $3, 'read', $4, now() - interval '1 day' FROM f`,
+      [a.id, root, b.userId, a.userId]);
+    const plain = (await call(s.base, "GET", `/api/v1/resource-grants?reaching_workbench_id=${b.id}`, { as: b.as })).json as { id: string }[];
+    expect(plain).toHaveLength(1000);
+    expect(plain.map((g) => g.id)).not.toContain(capGrant.id);
+    expect(await ids(away.file_id)).toEqual([capGrant.id]);
+    expect(await ids(leaf.file_id)).toEqual([capGrant.id]); // moved into a folder that is granted now
+  });
+});

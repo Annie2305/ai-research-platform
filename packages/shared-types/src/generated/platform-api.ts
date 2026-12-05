@@ -123,7 +123,7 @@ export interface paths {
         /**
          * @description Grants of workbenches the caller is a member of (any role), and grants to the caller or to a workbench they are a
          *     member of; at most 1,000, oldest first. A filter naming a workbench the caller can't read is 404. Revoked grants
-         *     only with `include_revoked`.
+         *     only with `include_revoked`. Each grant that reaches the caller now carries its `source` (0.4.17).
          */
         get: operations["listGrants"];
         put?: never;
@@ -1277,6 +1277,13 @@ export interface components {
             created_at?: string;
             /** Format: date-time */
             revoked_at?: string | null;
+            /** @description listGrants only (0.4.17): where a shared resource comes from, for a grant that reaches the caller now (granted to them or to a workbench they are a member of, active, its resource and owner workbench live); otherwise null. The grant date is `created_at`. */
+            source?: null | {
+                /** @description The owner workbench's name */
+                workbench_name: string;
+                /** @description Display name of the user who granted it */
+                granted_by_name: string;
+            };
         };
         /** @description secret_ref is never returned. */
         CatalogModel: {
@@ -2245,6 +2252,10 @@ export interface operations {
             query?: {
                 owner_workbench_id?: components["schemas"]["Uuid"];
                 grantee_workbench_id?: components["schemas"]["Uuid"];
+                /** @description Only the active grants on live resources from other workbenches that reach the caller from this workbench: granted to it or to the caller (the grants behind `listSharedWithWorkbench`; 0.4.17). */
+                reaching_workbench_id?: components["schemas"]["Uuid"];
+                /** @description With `reaching_workbench_id` (else 422): only the grants that cover this live file or folder now, on the item itself or on a folder above it, resolved at this request (0.4.17). Empty for an item nothing reaching the caller covers, including a deleted or moved-out one. */
+                covering?: components["schemas"]["Uuid"];
                 include_revoked?: boolean;
             };
             header?: never;

@@ -36,6 +36,11 @@ export function reaches(user: string, from?: string): string {
         WHERE gm.workbench_id = g.grantee_id AND gm.user_id = ${user} AND gw.deleted_at IS NULL)))`;
 }
 
+/** SQL condition: the resource of grant `g` is a live file or folder (deleted resources are never shared). */
+const LIVE_RESOURCE = `(CASE g.resource_type
+    WHEN 'file' THEN EXISTS (SELECT 1 FROM files rf WHERE rf.id = g.resource_id AND rf.deleted_at IS NULL)
+    ELSE EXISTS (SELECT 1 FROM folders rd WHERE rd.id = g.resource_id AND rd.deleted_at IS NULL) END)`;
+
 /** Whether an active grant reaches `user` for a live file: on the file itself, or on its folder or any ancestor. */
 export async function grantReachesFile(db: Queryable, user: string, fileId: string, from?: string): Promise<boolean> {
   const { rows } = await db.query<{ ok: boolean }>(
@@ -239,10 +244,41 @@ export class Grants {
   /**
    * Grants visible to the caller: those of workbenches they are a member of (any role), and those granted to them or
    * to a workbench they are a member of. A filter naming a workbench the caller can't read is 404.
+   *
+   * `reaching_workbench_id` keeps only the active grants on live resources from other workbenches that reach the
+   * caller from that workbench (the grants behind its shared section, `sharedWith`). With `covering` (a file or folder
+   * ID; needs `reaching_workbench_id`), only those that cover that live item now: on the item itself or on a folder
+   * above it, resolved upward at this request like `grantReachesFile`/`grantReachesFolder` (ticket 49, so the Explorer
+   * looks up one item's source, never matching against the capped list; this answer is bounded by the item's depth, so it
+   * has no cap). A grant that reaches the caller now and whose
+   * resource is live carries its `source`: the owner workbench's name and the granter's display name, nothing else
+   * about a workbench a grantee otherwise can't read (404). It is computed per request, so a revoked grant, a deleted
+   * resource or a deleted owner workbench has none at the next one.
    */
-  async list(user: string, filter: { owner_workbench_id?: string; grantee_workbench_id?: string; include_revoked?: boolean } = {}): Promise<ResourceGrant[]> {
+  async list(user: string, filter: { owner_workbench_id?: string; grantee_workbench_id?: string; reaching_workbench_id?: string; covering?: string; include_revoked?: boolean } = {}): Promise<ResourceGrant[]> {
     const params: unknown[] = [user];
     const where: string[] = [];
+    if (filter.covering !== undefined && filter.reaching_workbench_id === undefined) {
+      throw validationFailed("covering needs reaching_workbench_id", { field: "covering" });
+    }
+    if (filter.reaching_workbench_id !== undefined) {
+      await authorize(this.pool, user, filter.reaching_workbench_id, "workbench.read");
+      params.push(filter.reaching_workbench_id);
+      where.push(`g.owner_workbench_id <> $${params.length} AND ${reaches("$1", `$${params.length}`)} AND ${LIVE_RESOURCE}`);
+    }
+    if (filter.covering !== undefined && !isUuid(filter.covering)) {
+      where.push("false"); // not an item ID: nothing covers it (every named workbench is still authorised first)
+    } else if (filter.covering !== undefined) {
+      params.push(filter.covering);
+      const c = `$${params.length}`;
+      where.push(`((g.resource_type = 'file' AND g.resource_id = ${c})
+        OR (g.resource_type = 'folder' AND g.resource_id IN (
+          WITH RECURSIVE up(id) AS (
+            SELECT x.id FROM (SELECT folder_id AS id FROM files WHERE id = ${c} AND deleted_at IS NULL
+                              UNION ALL SELECT id FROM folders WHERE id = ${c} AND deleted_at IS NULL) x
+            UNION SELECT p.parent_id FROM folders p JOIN up ON p.id = up.id WHERE p.parent_id IS NOT NULL
+          ) SELECT id FROM up)))`);
+    }
     if (filter.owner_workbench_id !== undefined) {
       await authorize(this.pool, user, filter.owner_workbench_id, "workbench.read");
       params.push(filter.owner_workbench_id);
@@ -256,7 +292,10 @@ export class Grants {
     if (!filter.include_revoked) where.push("g.revoked_at IS NULL");
     const member = (col: string) => `EXISTS (SELECT 1 FROM workbench_members m JOIN workbenches w ON w.id = m.workbench_id WHERE m.workbench_id = ${col} AND m.user_id = $1 AND w.deleted_at IS NULL)`;
     where.push(`(${member("g.owner_workbench_id")} OR (g.grantee_type = 'user' AND g.grantee_id = $1) OR (g.grantee_type = 'workbench' AND ${member("g.grantee_id")}))`);
-    const { rows } = await this.pool.query<Row>(`SELECT g.* FROM resource_grants g WHERE ${where.join(" AND ")} ORDER BY g.created_at, g.id LIMIT 1000`, params);
-    return rows.map(toGrant);
+    const { rows } = await this.pool.query<Row & { reaches: boolean; workbench_name: string; granted_by_name: string }>(
+      `SELECT g.*, (${reaches("$1")} AND ${LIVE_RESOURCE}) AS reaches, ow.name AS workbench_name, gb.display_name AS granted_by_name
+       FROM resource_grants g JOIN workbenches ow ON ow.id = g.owner_workbench_id JOIN users gb ON gb.id = g.granted_by
+       WHERE ${where.join(" AND ")} ORDER BY g.created_at, g.id ${filter.covering === undefined ? "LIMIT 1000" : ""}`, params);
+    return rows.map((r) => ({ ...toGrant(r), source: r.reaches ? { workbench_name: r.workbench_name, granted_by_name: r.granted_by_name } : null }));
   }
 }

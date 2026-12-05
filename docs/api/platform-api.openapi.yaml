@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: AI Research Platform API
-  version: 0.4.16
+  version: 0.4.17
   summary: Public REST and SSE API of the AI Research Platform (v1 routes).
   description: |
     Phase 0 contract for spec v0.4. The frontend (Phase 1 mocks included) and all integration tests use only this API.
@@ -36,6 +36,10 @@ info:
       tokens, lineage, agent tools by `file_id`, simulation inputs) and every write path is 403 `forbidden`. Without an
       active grant every path is 404, as before. Revocation applies at the next access check; nothing is deleted, and a
       queued job whose input lost its grant fails with category `access_revoked`.
+    - Shared sources (ticket 49, 0.4.17): a grantee still gets 404 on the owner workbench itself. While a grant reaches
+      them, `listGrants` gives its `source` (the owner workbench's name and the granting user's display name; the grant
+      date is `created_at`) and nothing else about that workbench; `reaching_workbench_id` lists the grants behind a
+      workbench's shared section, and `covering` the grants that cover one shared item there now.
 servers:
   - url: http://localhost:8080
     description: Compose app API
@@ -182,10 +186,18 @@ paths:
       description: |
         Grants of workbenches the caller is a member of (any role), and grants to the caller or to a workbench they are a
         member of; at most 1,000, oldest first. A filter naming a workbench the caller can't read is 404. Revoked grants
-        only with `include_revoked`.
+        only with `include_revoked`. Each grant that reaches the caller now carries its `source` (0.4.17).
       parameters:
         - { name: owner_workbench_id, in: query, schema: { $ref: "#/components/schemas/Uuid" } }
         - { name: grantee_workbench_id, in: query, schema: { $ref: "#/components/schemas/Uuid" } }
+        - name: reaching_workbench_id
+          in: query
+          schema: { $ref: "#/components/schemas/Uuid" }
+          description: "Only the active grants on live resources from other workbenches that reach the caller from this workbench: granted to it or to the caller (the grants behind `listSharedWithWorkbench`; 0.4.17)."
+        - name: covering
+          in: query
+          schema: { $ref: "#/components/schemas/Uuid" }
+          description: "With `reaching_workbench_id` (else 422): only the grants that cover this live file or folder now, on the item itself or on a folder above it, resolved at this request (0.4.17). Empty for an item nothing reaching the caller covers, including a deleted or moved-out one."
         - { name: include_revoked, in: query, schema: { type: boolean, default: false } }
       responses:
         "200": { description: Grants visible to the caller, content: { application/json: { schema: { type: array, items: { $ref: "#/components/schemas/ResourceGrant" } } } } }
@@ -1115,6 +1127,15 @@ components:
         permission: { type: string, const: read }
         created_at: { type: string, format: date-time }
         revoked_at: { type: [string, "null"], format: date-time }
+        source:
+          description: "listGrants only (0.4.17): where a shared resource comes from, for a grant that reaches the caller now (granted to them or to a workbench they are a member of, active, its resource and owner workbench live); otherwise null. The grant date is `created_at`."
+          oneOf:
+            - type: "null"
+            - type: object
+              required: [workbench_name, granted_by_name]
+              properties:
+                workbench_name: { type: string, description: The owner workbench's name }
+                granted_by_name: { type: string, description: Display name of the user who granted it }
 
     CatalogModel:
       type: object

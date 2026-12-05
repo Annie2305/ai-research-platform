@@ -1,7 +1,7 @@
 import type { PlatformComponents } from "@arp/shared-types";
 import type { LibraryConfig } from "./library";
 type ConfigSchemas = PlatformComponents["schemas"];
-import type { AgentRun, AgentRunCancellation, ApiError, Job, ContentUrl, File, FileVersion, Folder, FolderListing, Session, TranscriptEntry, User, Workbench, WorkbenchPage } from "@arp/shared-types";
+import type { AgentRun, AgentRunCancellation, ApiError, Job, ContentUrl, File, FileVersion, Folder, FolderListing, ResourceGrant, Session, TranscriptEntry, User, Workbench, WorkbenchPage } from "@arp/shared-types";
 
 /** Typed client for the platform API. Types are generated from platform-api.openapi.yaml (AR-11.5). */
 export class ApiRequestError extends Error {
@@ -94,6 +94,9 @@ export const api = {
     request<FileVersion>(`/api/v1/files/${encodeURIComponent(fileId)}/versions/${encodeURIComponent(versionId)}/restore`, { method: "POST" }),
   /** Read-only resources granted to this workbench or the caller (PR-5.9). */
   listShared: (workbenchId: string) => request<FolderListing>(`/api/v1/workbenches/${encodeURIComponent(workbenchId)}/shared`),
+  /** The grants that cover a shared file or folder now and reach the caller from this workbench, with their `source` (ticket 49). */
+  listGrantSources: (workbenchId: string, itemId: string) =>
+    request<ResourceGrant[]>(`/api/v1/resource-grants?reaching_workbench_id=${encodeURIComponent(workbenchId)}&covering=${encodeURIComponent(itemId)}`),
   /** Lists a folder of another workbench reached through a folder grant. */
   listSharedFolder: (ownerWorkbenchId: string, folderId: string) =>
     request<FolderListing>(`/api/v1/workbenches/${encodeURIComponent(ownerWorkbenchId)}/files?folder_id=${encodeURIComponent(folderId)}`),

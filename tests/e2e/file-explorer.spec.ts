@@ -323,7 +323,8 @@ test.describe("managing files (ticket 02)", () => {
     await shared.getByRole("treeitem", { name: "material-properties.csv", exact: true }).click();
     await expect(page.getByTestId("explorer-target")).toHaveText("Shared: material-properties.csv (read-only)");
     await page.getByRole("button", { name: "Actions for material-properties.csv" }).click();
-    await expect(page.getByRole("menuitem")).toHaveText([/Open/, /Version history/]);
+    // Its source first (ticket 49), then read actions only.
+    await expect(page.getByRole("menuitem")).toHaveText([/^Shared from /, /Open/, /Version history/]);
     await page.getByRole("menuitem", { name: "Version history" }).click();
     await page.getByTestId("version-option").first().click();
     await expect(page.getByTestId("panel-viewer").getByRole("button", { name: "Edit", exact: true })).toHaveCount(0);

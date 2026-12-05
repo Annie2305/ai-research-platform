@@ -16,6 +16,8 @@ export class Conflict extends Error {
   constructor(
     readonly code: "conflict" | "version_conflict" | "run_active" | "context_exceeded" | "run_terminal" | "not_cancellable",
     message: string,
+    /** Optional `details` for the error envelope, e.g. `{ grant_id }` for an existing grant, like the real API. */
+    readonly details?: Record<string, unknown>,
   ) {
     super(message);
   }
