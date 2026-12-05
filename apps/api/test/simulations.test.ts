@@ -124,7 +124,7 @@ describe("simulator client (ADR-024 interface over the Simulator Service contrac
   });
 
   it("registers exactly the eight builtin handlers (four file tools, three simulation tools, the mock tool)", () => {
-    expect(BUILTIN_HANDLER_IDS).toEqual(["list_files", "read_file", "write_file", "search_files", "run_simulation", "get_simulation_status", "get_simulation_results", "mock_lookup"]);
+    expect(BUILTIN_HANDLER_IDS).toEqual(["list_files", "read_file", "write_file", "search_files", "run_simulation", "get_simulation_status", "get_simulation_results", "run_python", "mock_lookup"]);
   });
 });
 

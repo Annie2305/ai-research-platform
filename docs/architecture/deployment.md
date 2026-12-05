@@ -99,6 +99,7 @@ local/ci.
 | `AGENT_WORKER_CONCURRENCY` | no | Default 4. |
 | `RUN_LEASE_SECONDS`, `RUN_EVENTS_RETENTION_SECONDS` | no | Defaults 30 and 3600. |
 | `AGENT_DEV_STREAM_DELAY_MS`, `AGENT_DEV_TOOL_DELAY_MS` | no | Scripted development model only. |
+| `PYTHON_EXECUTION_ENABLED`, `PYTHON_DEFAULT_JOB_TIMEOUT_S`, `PYTHON_MAX_JOB_TIMEOUT_S`, `PYTHON_QUEUE_WAIT_BUDGET_S`, `PYTHON_COLLECTION_MARGIN_S`, `PYTHON_CANCEL_GRACE_S` | no | `run_python` (ticket 27; defaults true, 120, 600, 120, 60, 10). The tool waits up to `tool_timeout` = queue budget + job timeout + collection margin; `false` disables the tool (`tool_disabled`, the RA-01 expiry switch); the job-worker reads it too and then sends nothing more (an unsent job ends cancelled with a log). Checked at startup (exit 78). Same values as the job-worker. |
 | Storage, Library | see below | File tools read and write through Unified File Storage. |
 
 ### job-worker
@@ -112,6 +113,8 @@ local/ci.
 | `SIMULATION_POLL_INTERVAL_MS` | no | Default 1000 (≥ 100). Simulation pass interval: submit, forward cancels, poll, commit outputs. |
 | `SIMULATION_TIMEOUT_S` | no | Default 3600. Sent as `timeout_s` with every run; the platform gives up 120 s after it (`timeout`). |
 | `SANDBOX_MANAGER_URL`, `SANDBOX_MANAGER_TOKEN` (**secret** outside the synthetic Compose setup) | for Python jobs (ticket 27) | The job-worker is the Sandbox Manager's only client. The manager gets the token's SHA-256 (`SANDBOX_MANAGER_TOKEN_SHA256`), never the token; rotate the two together. |
+| `PYTHON_POLL_INTERVAL_MS` | no | Default 500 (≥ 100). Python pass interval: start queued jobs, forward cancels, poll the manager, commit results. A cancel request (`job-control:*` on Redis) wakes it at once. |
+| `PYTHON_QUEUE_WAIT_BUDGET_S`, `PYTHON_COLLECTION_MARGIN_S`, `PYTHON_MAX_CONCURRENT_PER_WORKBENCH`, `PYTHON_MAX_CONCURRENT_EXECUTIONS`, `PYTHON_DEFAULT_JOB_TIMEOUT_S`, `PYTHON_MAX_JOB_TIMEOUT_S` | no | Shared `run_python` settings (defaults 120, 60, 2, 4, 120, 600; see sandbox-manager › Limits): the job-worker ends a job queued past the budget with `queue_timeout`, holds jobs past the workbench's and the platform's concurrency caps, and keeps at most `PYTHON_MAX_CONCURRENT_EXECUTIONS` staged bundles or downloaded results in memory at once. Give the agent-worker, job-worker and manager the same values. Without `SANDBOX_MANAGER_URL`, no Python job starts; the job-worker ends a cancelled one at once and the others with `queue_timeout` after the budget. Compose forwards all of these (and `PYTHON_EXECUTION_ENABLED`, `PYTHON_CANCEL_GRACE_S`) to every service from one `x-python-env` anchor. |
 | Storage | see below | |
 
 ### mock-simulator (development and CI)

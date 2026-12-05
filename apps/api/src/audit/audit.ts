@@ -7,8 +7,8 @@ import { grantOwnerWorkbench } from "../workbench/grants.ts";
 /**
  * Append-only audit events (AR-13.4, ticket 24; `audit_events`, migration 0016). Audited actions: member and role
  * changes, configuration snapshots, catalogue and Library changes, deletes and restores, `run_simulation` (tool and
- * API), preview and download token creation, grants (creation and revocation, ticket 25), and every authorisation
- * denial. `run_python` (ticket 27) and sign-in (SSO, F-29) add theirs when they're built.
+ * API), `run_python` (`python.execute`, ticket 27), preview and download token creation, grants (creation and
+ * revocation, ticket 25), and every authorisation denial. Sign-in (SSO, F-29) adds its own when it's built.
  *
  * Each event carries the request ID that caused it (a tool's: its run's `sendMessage` request) and its outcome:
  * `success`, `denied` (an authorisation denial) or `failed` (any other refusal or error).

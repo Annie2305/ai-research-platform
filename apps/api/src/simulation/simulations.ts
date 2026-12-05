@@ -86,13 +86,29 @@ function toSimulation(r: Row, viewer: string, visibleInputs: Set<string>): Simul
     created_at: r.created_at.toISOString(), started_at: iso(r.started_at), ended_at: iso(r.ended_at),
   };
 }
-function toJob(r: Row, viewer: string): Job {
+/**
+ * Jobs of either recorded kind (simulation, ticket 22; python_execution, ticket 27), as the jobs routes show them.
+ * Runs are private (PR-3.2): only the job's own user sees its agent run.
+ */
+interface JobRow {
+  job_id: string; workbench_id: string; type: "simulation" | "python_execution"; status: NonNullable<Job["status"]>; progress: number | null; failure_code: string | null;
+  error: JobError | null; agent_run_id: string | null; initiated_by_user: string; cancel_requested_at: Date | null; cancel_status: "accepted" | "rejected" | null;
+  attempt: number; created_at: Date; started_at: Date | null; ended_at: Date | null; simulation_id: string | null; python_execution_id: string | null;
+}
+const JOB_SELECT = `SELECT j.id AS job_id, j.workbench_id, j.type, j.status, j.progress, j.failure_code, j.error, j.agent_run_id, j.created_by_user AS initiated_by_user,
+    j.cancel_requested_at, j.cancel_status, j.attempt, j.created_at, j.started_at, j.ended_at, s.id AS simulation_id, x.id AS python_execution_id
+  FROM jobs j LEFT JOIN simulation_runs s ON s.job_id = j.id LEFT JOIN sandbox_executions x ON x.job_id = j.id`;
+const RECORDED_JOB_TYPES = ["simulation", "python_execution"];
+function toJob(r: JobRow, viewer: string): Job {
   return {
-    id: r.job_id, workbench_id: r.workbench_id, type: "simulation", status: r.status, progress: r.progress, failure_code: r.failure_code, error: r.error,
-    agent_run_id: r.initiated_by_user === viewer ? r.agent_run_id : null, simulation_id: r.id, cancel_requested: r.cancel_requested_at !== null,
-    cancel_status: cancelStatus(r), attempt: r.attempt, created_at: r.created_at.toISOString(), started_at: iso(r.started_at), ended_at: iso(r.ended_at),
+    id: r.job_id, workbench_id: r.workbench_id, type: r.type, status: r.status, progress: r.progress, failure_code: r.failure_code, error: r.error,
+    agent_run_id: r.initiated_by_user === viewer ? r.agent_run_id : null, simulation_id: r.simulation_id, python_execution_id: r.python_execution_id,
+    cancel_requested: r.cancel_requested_at !== null, cancel_status: cancelStatus(r), attempt: r.attempt,
+    created_at: r.created_at.toISOString(), started_at: iso(r.started_at), ended_at: iso(r.ended_at),
   };
 }
+/** A simulation's row as its job. */
+const simulationJob = (r: Row): JobRow => ({ ...r, type: "simulation", simulation_id: r.id, python_execution_id: null });
 
 const ajv = new Ajv2020({ strict: false, allErrors: true, validateFormats: false });
 const validators = new Map<string, ReturnType<typeof ajv.compile>>();
@@ -272,19 +288,23 @@ export class Simulations {
     };
   }
 
+  /** Any recorded job (simulation or Python execution) the caller can read. */
   async getJob(user: string, jobId: string): Promise<Job> {
-    return toJob(await this.readable(user, jobId, "job"), user);
+    const r = isUuid(jobId) ? (await this.pool.query<JobRow>(`${JOB_SELECT} WHERE j.id = $1 AND j.type = ANY($2::text[])`, [jobId.toLowerCase(), RECORDED_JOB_TYPES])).rows[0] : undefined;
+    if (!r) throw notFound();
+    await authorize(this.pool, user, r.workbench_id, "workbench.read");
+    return toJob(r, user);
   }
 
   /** Newest first, at most 200; `cursor` is the last job ID of the previous page. */
   async listJobs(user: string, workbenchId: string, filter: { type?: string; agentRunId?: string; cursor?: string } = {}): Promise<Job[]> {
     await authorize(this.pool, user, workbenchId, "workbench.read");
-    if (filter.type !== undefined && filter.type !== "simulation") return []; // only simulation jobs are recorded as jobs so far
+    if (filter.type !== undefined && !RECORDED_JOB_TYPES.includes(filter.type)) return []; // only simulation and Python jobs are recorded as jobs so far
     if (filter.agentRunId !== undefined && !isUuid(filter.agentRunId)) throw validationFailed("agent_run_id must be a UUID", { field: "agent_run_id" });
     if (filter.cursor !== undefined && !isUuid(filter.cursor)) throw validationFailed("cursor is not valid", { field: "cursor" });
-    const params: unknown[] = [workbenchId];
-    let where = "s.workbench_id = $1";
-    if (filter.agentRunId) { params.push(filter.agentRunId, user); where += ` AND j.agent_run_id = $${params.length - 1} AND s.initiated_by_user = $${params.length}`; }
+    const params: unknown[] = [workbenchId, filter.type ? [filter.type] : RECORDED_JOB_TYPES];
+    let where = "j.workbench_id = $1 AND j.type = ANY($2::text[])";
+    if (filter.agentRunId) { params.push(filter.agentRunId, user); where += ` AND j.agent_run_id = $${params.length - 1} AND j.created_by_user = $${params.length}`; }
     if (filter.cursor) {
       // Resolved inside this workbench only: an unknown and another workbench's job are the same invalid cursor.
       const known = await this.pool.query("SELECT 1 FROM jobs WHERE id = $1 AND workbench_id = $2", [filter.cursor, workbenchId]);
@@ -292,7 +312,7 @@ export class Simulations {
       params.push(filter.cursor);
       where += ` AND (j.created_at, j.id) < (SELECT created_at, id FROM jobs WHERE id = $${params.length} AND workbench_id = $1)`;
     }
-    const rows = (await this.pool.query<Row>(`${SELECT} WHERE ${where} ORDER BY j.created_at DESC, j.id DESC LIMIT 200`, params)).rows;
+    const rows = (await this.pool.query<JobRow>(`${JOB_SELECT} WHERE ${where} ORDER BY j.created_at DESC, j.id DESC LIMIT 200`, params)).rows;
     return rows.map(r => toJob(r, user));
   }
 
@@ -304,7 +324,7 @@ export class Simulations {
   async cancelJob(user: string, jobId: string): Promise<Job> {
     const r = await this.cancelRow(user, jobId);
     await this.announce([r]);
-    return toJob(r, user);
+    return toJob(simulationJob(r), user);
   }
   async cancel(user: string, simulationId: string): Promise<Simulation> {
     const r = await this.readable(user, simulationId);

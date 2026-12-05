@@ -138,6 +138,23 @@ for the images; and access to the base images and Python wheels, or mirrors thro
 and `NPM_REGISTRY`. A runner with less than about 2 GiB free memory can't run the memory fixtures. Run
 `npm test -w @arp/sandbox-manager` with `SANDBOX_TESTS_REQUIRED=1`.
 
+### Python analysis, `run_python` and AC-15 (ticket 27)
+
+The agent's `run_python` tool records a `python_execution` job and waits for it; the job-worker runs it through the
+Sandbox Manager and commits the outputs, the execution log and their lineage in one transaction (ADR-015). Give the
+job-worker `SANDBOX_MANAGER_URL` and `SANDBOX_MANAGER_TOKEN` (Compose does) and every process the same `PYTHON_*`
+values ([deployment.md](docs/architecture/deployment.md#job-worker)).
+
+```sh
+npx vitest run test/python.test.ts test/python-sandbox.test.ts   # in apps/api: fake manager, then the real one (AC-15)
+E2E_DATABASE_URL=... E2E_REDIS_URL=... npm run test:e2e:real -- tests/e2e/python-real.spec.ts   # AC-15 previews
+```
+
+`python-sandbox.test.ts` and `python-real.spec.ts` start a real Sandbox Manager with ticket 26's harness (same images,
+reduced limits; the real E2E's job-worker runs through `apps/api/scripts/e2e-job-worker.ts`, which removes the manager
+when Playwright stops it). Without a container engine they skip with the reason; `SANDBOX_TESTS_REQUIRED=1` makes
+that a failure.
+
 ### Models and agent configuration (ticket 13)
 
 Every run uses its workbench's saved **agent configuration snapshot** (model, tools, skills, parameters). The dev seed

@@ -5,11 +5,12 @@ import { idempotencyHeaders, jsonOperation, sendIdempotent, type Idempotency } f
 import type { Principal } from "../identity/dev-auth.ts";
 import { streamWorkbenchEvents } from "../events/workbench-events.ts";
 import type { Simulations } from "./simulations.ts";
+import type { PythonExecutions } from "../python/executions.ts";
 
 const me = (req: { principal: Principal | null }): Principal => req.principal!;
 
 /** Simulations, jobs and the workbench event stream (contract tags `simulations`, `jobs`, `events`; ticket 22). */
-export function registerSimulationRoutes(v1: FastifyInstance, simulations: Simulations, idempotency: Idempotency, deps: { pool: pg.Pool; redis: Redis }) {
+export function registerSimulationRoutes(v1: FastifyInstance, simulations: Simulations, idempotency: Idempotency, deps: { pool: pg.Pool; redis: Redis; python: PythonExecutions }) {
   type SubmitBody = { workbench_id: string; inputs: { version_id: string; name: string }[]; parameters: Record<string, unknown>; output_folder?: string; label?: string };
   v1.post<{ Body: SubmitBody }>(
     "/simulations",
@@ -52,7 +53,12 @@ export function registerSimulationRoutes(v1: FastifyInstance, simulations: Simul
     async (req) => simulations.listJobs(me(req).id, req.params.workbenchId, { ...(req.query.type ? { type: req.query.type } : {}), ...(req.query.agent_run_id ? { agentRunId: req.query.agent_run_id } : {}), ...(req.query.cursor ? { cursor: req.query.cursor } : {}) }),
   );
   v1.get<{ Params: { jobId: string } }>("/jobs/:jobId", async (req) => simulations.getJob(me(req).id, req.params.jobId));
-  v1.post<{ Params: { jobId: string } }>("/jobs/:jobId/cancel", async (req, reply) => reply.status(202).send(await simulations.cancelJob(me(req).id, req.params.jobId)));
+  // A Python job's cancel goes to the job-worker through `jobs.cancel_requested_at` (ticket 27); it answers the same Job.
+  v1.post<{ Params: { jobId: string } }>("/jobs/:jobId/cancel", async (req, reply) => {
+    if (!await deps.python.isPythonJob(req.params.jobId)) return reply.status(202).send(await simulations.cancelJob(me(req).id, req.params.jobId));
+    await deps.python.cancelJob(me(req).id, req.params.jobId);
+    return reply.status(202).send(await simulations.getJob(me(req).id, req.params.jobId));
+  });
 
   v1.get<{ Params: { workbenchId: string } }>("/workbenches/:workbenchId/events", async (req, reply) => streamWorkbenchEvents(deps, req, reply, me(req).id));
 }

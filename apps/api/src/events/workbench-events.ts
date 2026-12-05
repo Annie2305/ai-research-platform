@@ -10,7 +10,8 @@ import { authorize } from "../workbench/authorization.ts";
  * workbench, trimmed to about `MAX_EVENTS` entries and expiring when idle; the SSE relay reads it with XREAD. Events
  * never carry content: IDs, paths, statuses. Redis is never the record: a lost event costs a re-list, nothing else.
  *
- * Since ticket 22 the job-worker publishes `job_status_changed` and `file_version_created` for simulation outputs.
+ * Since ticket 22 the job-worker publishes `job_status_changed` and `file_version_created` for simulation outputs, and
+ * since ticket 27 for Python executions (`type: python_execution`) and their outputs and log.
  */
 
 export const workbenchEventsKey = (workbenchId: string) => `workbench-events:${workbenchId}`;

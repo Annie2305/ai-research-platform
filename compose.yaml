@@ -22,6 +22,18 @@ x-storage-env: &storage-env
   AWS_ACCESS_KEY_ID: arp-local
   AWS_SECRET_ACCESS_KEY: arp-local-only
 
+# run_python settings shared by the api, agent-worker, job-worker and sandbox-manager (ticket 27, D-03): every process
+# gets the same values, with the documented defaults, so `.env` retunes them all at once.
+x-python-env: &python-env
+  PYTHON_EXECUTION_ENABLED: ${PYTHON_EXECUTION_ENABLED:-true}
+  PYTHON_DEFAULT_JOB_TIMEOUT_S: ${PYTHON_DEFAULT_JOB_TIMEOUT_S:-120}
+  PYTHON_MAX_JOB_TIMEOUT_S: ${PYTHON_MAX_JOB_TIMEOUT_S:-600}
+  PYTHON_QUEUE_WAIT_BUDGET_S: ${PYTHON_QUEUE_WAIT_BUDGET_S:-120}
+  PYTHON_COLLECTION_MARGIN_S: ${PYTHON_COLLECTION_MARGIN_S:-60}
+  PYTHON_CANCEL_GRACE_S: ${PYTHON_CANCEL_GRACE_S:-10}
+  PYTHON_MAX_CONCURRENT_PER_WORKBENCH: ${PYTHON_MAX_CONCURRENT_PER_WORKBENCH:-2}
+  PYTHON_MAX_CONCURRENT_EXECUTIONS: ${PYTHON_MAX_CONCURRENT_EXECUTIONS:-4}
+
 services:
   postgres:
     image: postgres:17.6-bookworm
@@ -99,7 +111,7 @@ services:
       APP_ORIGIN: ${ARP_APP_ORIGIN:-http://localhost:${ARP_WEB_PORT:-3000}}
       # Agent-run queue and run event streams (ticket 10).
       REDIS_URL: redis://redis:6379
-      <<: *storage-env
+      <<: [*storage-env, *python-env]
     ports:
       - "127.0.0.1:${ARP_API_PORT:-8080}:8080"
       - "127.0.0.1:${ARP_CONTENT_PORT:-8081}:8081"
@@ -128,7 +140,7 @@ services:
       DEPLOYMENT_ENV: local
       # Required, no implicit default (pi-integration §4.1, open decision D-01). `none` sends no attribution headers.
       AGENT_PROVIDER_ATTRIBUTION: none
-      <<: *storage-env
+      <<: [*storage-env, *python-env]
     depends_on:
       postgres: { condition: service_healthy }
       redis: { condition: service_healthy }
@@ -154,7 +166,7 @@ services:
       # The Sandbox Manager's only client (python_execution jobs, ticket 27). The manager gets the verifier only.
       SANDBOX_MANAGER_URL: http://sandbox-manager:8080
       SANDBOX_MANAGER_TOKEN: ${SANDBOX_MANAGER_TOKEN:-arp-local-sandbox-manager-only-26}
-      <<: *storage-env
+      <<: [*storage-env, *python-env]
     depends_on:
       postgres: { condition: service_healthy }
       redis: { condition: service_healthy }
@@ -197,10 +209,7 @@ services:
       SANDBOX_MANAGER_TOKEN_SHA256: ${SANDBOX_MANAGER_TOKEN_SHA256:-a10d5451529a46f7841542fa563c7bbfafcd694c1a70b943a4ed3daa02c393b6}
       # A tag is accepted only in local/ci, and pinned to its image ID at start; elsewhere name@sha256:… is required.
       SANDBOX_IMAGE: ${SANDBOX_IMAGE:-arp-sandbox:py3.13-1}
-      PYTHON_DEFAULT_JOB_TIMEOUT_S: ${PYTHON_DEFAULT_JOB_TIMEOUT_S:-120}
-      PYTHON_MAX_JOB_TIMEOUT_S: ${PYTHON_MAX_JOB_TIMEOUT_S:-600}
-      PYTHON_MAX_CONCURRENT_PER_WORKBENCH: ${PYTHON_MAX_CONCURRENT_PER_WORKBENCH:-2}
-      PYTHON_MAX_CONCURRENT_EXECUTIONS: ${PYTHON_MAX_CONCURRENT_EXECUTIONS:-4}
+      <<: *python-env
       SANDBOX_CPUS: ${SANDBOX_CPUS:-2}
       SANDBOX_CPUSET: ${SANDBOX_CPUSET:-}
       SANDBOX_MEMORY_BYTES: ${SANDBOX_MEMORY_BYTES:-4294967296}

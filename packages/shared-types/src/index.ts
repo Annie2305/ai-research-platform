@@ -29,6 +29,7 @@ export type WorkbenchEvent = Schemas["WorkbenchEvent"];
 export type Job = Schemas["Job"];
 export type JobError = Schemas["JobError"];
 export type Simulation = Schemas["Simulation"];
+export type PythonExecution = Schemas["PythonExecution"];
 export type AgentRunCancellation = Schemas["AgentRunCancellation"];
 
 export type ApiPath = keyof paths;

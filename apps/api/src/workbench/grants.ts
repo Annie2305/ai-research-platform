@@ -72,9 +72,10 @@ export async function grantedFiles(db: Queryable, user: string, fileIds: string[
 
 /**
  * Which of these file versions `user` can read now: as an active member of a live workbench they belong to, or
- * through an active grant on their live file. For provenance references (ticket 25, review round 1).
+ * through an active grant on their live file (`from`: only a grant reaching it from that workbench or to the user, as
+ * `grantReachesFile`). For provenance references (ticket 25, review round 1) and lineage inputs (ticket 27).
  */
-export async function readableVersions(db: Queryable, user: string, versionIds: string[]): Promise<Set<string>> {
+export async function readableVersions(db: Queryable, user: string, versionIds: string[], from?: string): Promise<Set<string>> {
   const ids = [...new Set(versionIds.filter(isUuid).map((id) => id.toLowerCase()))];
   if (!ids.length) return new Set();
   const { rows } = await db.query<{ id: string; file_id: string; deleted: boolean; member: boolean }>(
@@ -82,7 +83,7 @@ export async function readableVersions(db: Queryable, user: string, versionIds: 
        SELECT 1 FROM workbench_members m JOIN workbenches w ON w.id = m.workbench_id JOIN users u ON u.id = m.user_id
        WHERE m.workbench_id = v.workbench_id AND m.user_id = $1 AND w.deleted_at IS NULL AND u.status = 'active') AS member
      FROM file_versions v JOIN files f ON f.id = v.file_id WHERE v.id = ANY($2::uuid[])`, [user, ids]);
-  const granted = await grantedFiles(db, user, rows.filter((r) => !r.member && !r.deleted).map((r) => r.file_id));
+  const granted = await grantedFiles(db, user, rows.filter((r) => !r.member && !r.deleted).map((r) => r.file_id), from);
   return new Set(rows.filter((r) => r.member || granted.has(r.file_id)).map((r) => r.id));
 }
 

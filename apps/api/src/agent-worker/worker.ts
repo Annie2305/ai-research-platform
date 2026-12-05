@@ -17,7 +17,7 @@ export const DEVELOPMENT_MODEL_POLICY: ModelPolicy = { development: true, allowe
  * defaults to the development policy, for tests; the worker entry point always passes `loadModelPolicy()`.
  */
 export function runnerDeps(
-  config: Pick<WorkerConfig, "attribution" | "eventsRetentionSeconds" | "leaseSeconds" | "devStreamDelayMs" | "devToolDelayMs"> & { modelPolicy?: ModelPolicy; env?: NodeJS.ProcessEnv },
+  config: Pick<WorkerConfig, "attribution" | "eventsRetentionSeconds" | "leaseSeconds" | "devStreamDelayMs" | "devToolDelayMs"> & { modelPolicy?: ModelPolicy; env?: NodeJS.ProcessEnv; python?: WorkerConfig["python"] },
   pool: pg.Pool,
   redis: Redis,
 ): RunnerDeps {
@@ -31,6 +31,8 @@ export function runnerDeps(
       ...(config.env ? { env: config.env } : {}),
       devStreamDelayMs: config.devStreamDelayMs,
       devToolDelayMs: config.devToolDelayMs,
+      redis,
+      ...(config.python ? { python: config.python } : {}),
     }),
     eventsRetentionSeconds: config.eventsRetentionSeconds,
     leaseSeconds: config.leaseSeconds,

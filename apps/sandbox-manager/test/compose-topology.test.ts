@@ -59,6 +59,16 @@ describe.skipIf(SKIP_REASON !== null)(suiteTitle("Compose topology (RA-01 C1–C
     expect(tuning.filter((name) => !(name in env))).toEqual([]);
   });
 
+  it("forwards every shared run_python setting with the same value to api, agent-worker, job-worker and sandbox-manager (ticket 27)", () => {
+    const shared = ["PYTHON_EXECUTION_ENABLED", "PYTHON_DEFAULT_JOB_TIMEOUT_S", "PYTHON_MAX_JOB_TIMEOUT_S", "PYTHON_QUEUE_WAIT_BUDGET_S", "PYTHON_COLLECTION_MARGIN_S", "PYTHON_CANCEL_GRACE_S", "PYTHON_MAX_CONCURRENT_PER_WORKBENCH", "PYTHON_MAX_CONCURRENT_EXECUTIONS"];
+    const services = composeConfig().services;
+    const expected = { PYTHON_EXECUTION_ENABLED: "true", PYTHON_DEFAULT_JOB_TIMEOUT_S: "120", PYTHON_MAX_JOB_TIMEOUT_S: "600", PYTHON_QUEUE_WAIT_BUDGET_S: "120", PYTHON_COLLECTION_MARGIN_S: "60", PYTHON_CANCEL_GRACE_S: "10", PYTHON_MAX_CONCURRENT_PER_WORKBENCH: "2", PYTHON_MAX_CONCURRENT_EXECUTIONS: "4" };
+    for (const name of ["api", "agent-worker", "job-worker", "sandbox-manager"]) {
+      const env = services[name]!.environment ?? {};
+      expect(Object.fromEntries(shared.map((k) => [k, env[k]])), name).toEqual(expected);
+    }
+  });
+
   it("the manager mounts the project's staging volume and finds its name itself, so stacks on one engine stay apart", () => {
     const c = composeConfig();
     const manager = c.services["sandbox-manager"]!;

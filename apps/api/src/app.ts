@@ -32,6 +32,7 @@ import { Idempotency, idempotencyHeaders, idempotencySecret, jsonOperation, send
 import { Simulations } from "./simulation/simulations.ts";
 import { registerSimulationRoutes } from "./simulation/routes.ts";
 import { WorkbenchEvents } from "./events/workbench-events.ts";
+import { jobControlChannel, PythonExecutions, requestRunPythonCancel } from "./python/executions.ts";
 
 declare module "fastify" {
   interface FastifyRequest {
@@ -179,8 +180,11 @@ export function buildApp({ pool, redis, agentQueue, authenticate, modelPolicy, l
       registerMemberRoutes(v1, new Members(pool));
       registerGrantRoutes(v1, new Grants(pool), idempotency);
       const simulations = new Simulations(pool, { events: new WorkbenchEvents(redis), idempotencySecret: idempotency.secret });
+      const python = new PythonExecutions(pool, { events: new WorkbenchEvents(redis), redis });
       registerChatRoutes(v1, new Chat(pool, agentQueue, redis, modelPolicy, libraryCaps), redis, idempotency, simulations);
-      registerSimulationRoutes(v1, simulations, idempotency, { pool, redis });
+      registerSimulationRoutes(v1, simulations, idempotency, { pool, redis, python });
+      // Python executions (ticket 27, ADR-015): the record with its code, for members of its workbench.
+      v1.get<{ Params: { executionId: string } }>("/python-executions/:executionId", async (req) => python.get(me(req).id, req.params.executionId));
       registerCatalogRoutes(v1, new Catalog(pool, modelPolicy));
       registerAgentConfigRoutes(v1, new AgentConfigs(pool, modelPolicy, libraryCaps));
       registerLibraryRoutes(v1, new Library(pool, libraryCaps), new AgentConfigs(pool, modelPolicy, libraryCaps));
@@ -387,8 +391,14 @@ function registerChatRoutes(v1: FastifyInstance, chat: Chat, redis: Redis, idemp
       }
       let outcomes: Awaited<ReturnType<Simulations["forRunCancel"]>> = [];
       const stop = (body as { cancel_simulations?: boolean } | undefined)?.cancel_simulations === true;
-      const run = await chat.cancelRun(me(req).id, req.params.runId, async (tx) => { outcomes = await simulations.forRunCancel(me(req).id, req.params.runId, stop, tx); });
+      // ADR-022: the run's Python jobs are asked to stop in the same transaction (the tool asks too when it sees the cancel).
+      let pythonJobs: string[] = [];
+      const run = await chat.cancelRun(me(req).id, req.params.runId, async (tx) => {
+        outcomes = await simulations.forRunCancel(me(req).id, req.params.runId, stop, tx);
+        pythonJobs = await requestRunPythonCancel(tx, req.params.runId);
+      });
       await simulations.announceCancelled(outcomes);
+      for (const job of pythonJobs) await redis.publish(jobControlChannel(job), "cancel").catch(() => undefined);
       return reply.status(202).send({ ...run, simulations: outcomes });
     },
   );
@@ -528,6 +538,8 @@ function registerLineageRoutes(v1: FastifyInstance, lineage: Lineage) {
     lineage.agentRun(me(req).id, req.params.runId, Number(req.query.depth ?? 3), req.query.workbench_id));
   v1.get<{ Params: { runId: string } } & Q>("/lineage/simulations/:runId", { schema: { querystring: depth } }, async (req) =>
     lineage.simulation(me(req).id, req.params.runId, Number(req.query.depth ?? 3), req.query.workbench_id));
+  v1.get<{ Params: { executionId: string } } & Q>("/lineage/python-executions/:executionId", { schema: { querystring: depth } }, async (req) =>
+    lineage.pythonExecution(me(req).id, req.params.executionId, Number(req.query.depth ?? 3), req.query.workbench_id));
 }
 
 /**

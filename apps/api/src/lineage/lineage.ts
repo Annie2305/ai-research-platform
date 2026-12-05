@@ -102,8 +102,16 @@ export class Lineage {
          FROM simulation_runs s WHERE s.id = ANY($1::uuid[])`)) {
         out.set(r.id, { workbenchId: r.workbench_id, attributes: { job_id: r.job_id, status: r.status, simulator_version: r.simulator_version, parameters: r.parameters, label: r.label, output_folder: r.output_folder, inputs: r.inputs, error_code: r.error?.code ?? null, created_at: r.created_at.toISOString(), ended_at: r.ended_at?.toISOString() ?? null } });
       }
+    } else if (type === "sandbox_execution") {
+      // AR-10.4: code hash, environment, limits and job; the code text itself only through getPythonExecution.
+      for (const r of await q(`SELECT x.id, x.workbench_id, x.job_id, x.status, x.tool_id, x.tool_version, x.code_sha256, x.image_digest, x.python_version, x.package_manifest_sha256,
+                x.limits, x.output_folder, x.exit_code, x.failure_code, x.created_at, x.ended_at,
+                COALESCE((SELECT jsonb_agg(jsonb_build_object('name', i.mount_name, 'version_id', i.file_version_id, 'sha256', i.sha256) ORDER BY i.mount_name)
+                          FROM sandbox_execution_inputs i WHERE i.sandbox_execution_id = x.id), '[]'::jsonb) AS inputs
+         FROM sandbox_executions x WHERE x.id = ANY($1::uuid[])`)) {
+        out.set(r.id, { workbenchId: r.workbench_id, attributes: { job_id: r.job_id, status: r.status, tool_id: r.tool_id, tool_version: r.tool_version, code_sha256: r.code_sha256, image_digest: r.image_digest, python_version: r.python_version, package_manifest_sha256: r.package_manifest_sha256, limits: r.limits, output_folder: r.output_folder, exit_code: r.exit_code, failure_code: r.failure_code, inputs: r.inputs, created_at: r.created_at.toISOString(), ended_at: r.ended_at?.toISOString() ?? null } });
+      }
     }
-    // sandbox_execution nodes arrive with run_python (ticket 27): unknown until then, so redacted.
     return out;
   }
 
@@ -121,7 +129,7 @@ export class Lineage {
    * as `authorize` decides `workbench.read`) for their workbenches, and active grants for file versions of live
    * files outside them. Runs and tool executions are visible only to their run's user.
    */
-  private async readable(user: string, entities: Map<string, Entity>, member: Map<string, boolean>): Promise<Set<string>> {
+  private async readable(user: string, entities: Map<string, Entity>, member: Map<string, boolean>, from?: string): Promise<Set<string>> {
     const unknown = [...new Set([...entities.values()].map(e => e.workbenchId).filter(w => !member.has(w)))];
     if (unknown.length) {
       const { rows } = await this.pool.query<{ workbench_id: string }>(
@@ -131,7 +139,7 @@ export class Lineage {
       for (const w of unknown) member.set(w, found.has(w));
     }
     const viaGrant = [...entities.values()].filter(e => !member.get(e.workbenchId) && e.liveFileId).map(e => e.liveFileId!);
-    const granted = await grantedFiles(this.pool, user, [...new Set(viaGrant)]);
+    const granted = await grantedFiles(this.pool, user, [...new Set(viaGrant)], from);
     const out = new Set<string>();
     for (const [key, e] of entities) {
       if (e.ownerUserId && e.ownerUserId !== user) continue;
@@ -175,14 +183,14 @@ export class Lineage {
     const seenEdges = new Set<string>();
 
     /**
-     * A visible simulation run lists its pinned inputs; one the caller can't read now (another workbench's version, no
+     * A visible simulation run or Python execution lists its pinned inputs; one the caller can't read now (another workbench's version, no
      * active grant) shows its redacted key and no checksum, like the input's own node (review round 1).
      */
     const redactInputs = async (visible: { ref: string; e: Entity }[]) => {
-      const runs = visible.filter(v => v.ref.startsWith("simulation_run:"));
+      const runs = visible.filter(v => v.ref.startsWith("simulation_run:") || v.ref.startsWith("sandbox_execution:"));
       const ids = runs.flatMap(v => (v.e.attributes.inputs as { version_id: string }[]).map(i => i.version_id));
       if (!ids.length) return new Map<string, Record<string, unknown>>();
-      const readable = await readableVersions(this.pool, user, ids);
+      const readable = await readableVersions(this.pool, user, ids, viewer);
       return new Map(runs.map(v => [v.ref, {
         ...v.e.attributes,
         inputs: (v.e.attributes.inputs as { name: string; version_id: string; sha256: string }[]).map(i =>
@@ -191,11 +199,14 @@ export class Lineage {
     };
 
     /** Visits refs in order, loading every new one in bulk. `expand`: first seen here, and visible. */
-    const visit = async (refs: Ref[]): Promise<{ key: string; expand: boolean }[]> => {
+    // Past the root, a node outside the caller's workbenches is visible only through a grant reaching it from the viewer
+    // workbench (or to the user), as every read made from a workbench is scoped (ticket 25; ticket 27 review): another
+    // workbench's grant doesn't reveal what this one lost.
+    const visit = async (refs: Ref[], scoped = true): Promise<{ key: string; expand: boolean }[]> => {
       const seen = new Set<string>();
       const fresh = refs.filter(r => { const k = refKey(r); if (keyOf.has(k) || seen.has(k)) return false; seen.add(k); return true; });
       const loaded = fresh.length === 1 && refKey(fresh[0]!) === refKey(rootRef) ? rootEntities : await this.entities(fresh);
-      const visible = await this.readable(user, loaded, member);
+      const visible = await this.readable(user, loaded, member, scoped ? viewer : undefined);
       const attributes = await redactInputs([...visible].map(ref => ({ ref, e: loaded.get(ref)! })));
       const expanding = new Set<string>();
       for (const r of fresh) {
@@ -244,7 +255,7 @@ export class Lineage {
     };
     const unnest = (refs: (Ref & { key: string })[]) => [refs.map(r => r.type), refs.map(r => r.id)];
 
-    const rootVisit = (await visit([rootRef]))[0]!;
+    const rootVisit = (await visit([rootRef], false))[0]!;
     // Access may have changed since the first check (a revocation in between): a root that is no longer readable is
     // 404, never a redacted root.
     if (!rootVisit.expand) throw notFound();
@@ -308,4 +319,5 @@ export class Lineage {
   fileVersion(user: string, versionId: string, depth = 3, viewer?: string) { return this.graph(user, "file_version", versionId, depth, [], viewer); }
   agentRun(user: string, runId: string, depth = 3, viewer?: string) { return this.graph(user, "agent_run", runId, depth, ["executed_in", "generated_by"], viewer); }
   simulation(user: string, simulationId: string, depth = 3, viewer?: string) { return this.graph(user, "simulation_run", simulationId, depth, ["generated_by"], viewer); }
+  pythonExecution(user: string, executionId: string, depth = 3, viewer?: string) { return this.graph(user, "sandbox_execution", executionId, depth, ["generated_by"], viewer); }
 }

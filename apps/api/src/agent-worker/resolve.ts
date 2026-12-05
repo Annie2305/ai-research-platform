@@ -1,5 +1,7 @@
 import { createDevelopmentModel, createProviderModel, DEVELOPMENT_API, type PlatformTool } from "@arp/agent-runtime";
 import type pg from "pg";
+import type { Redis } from "ioredis";
+import { loadPythonConfig, type PythonConfig } from "../python/config.ts";
 import { loadRunConfiguration, RunConfigError } from "../agent-config/agent-config.ts";
 import { resolveTool } from "../catalog/tool-registry.ts";
 import { KEYLESS_PLACEHOLDER, resolveSecret, secretRefProblems, type ModelPolicy } from "../catalog/model-policy.ts";
@@ -19,6 +21,9 @@ export interface SnapshotResolverOptions {
   devStreamDelayMs?: number;
   /** Development knob for the mock tool. */
   devToolDelayMs?: number;
+  /** `run_python` (ticket 27): Redis for the job-worker's terminal notification, and the shared PYTHON_* settings. */
+  redis?: Redis;
+  python?: PythonConfig;
 }
 
 /**
@@ -34,14 +39,21 @@ export function snapshotResolver(options: SnapshotResolverOptions): RunResolver 
 
     // One context per run: its file tools share the versions this run has verified (ticket 47).
     const context = { userId: run.user_id, workbenchId: run.workbench_id, runId: run.id, verifiedVersions: new Set<string>() };
-    const tools: PlatformTool[] = await Promise.all(snapshot.tools.map((t) => resolveTool(options.pool, t, context, { mockDelayMs: options.devToolDelayMs ?? 0 })));
+    const python = {
+      config: options.python ?? loadPythonConfig(env),
+      ...(snapshot.limits?.python?.job_timeout_s !== undefined ? { snapshotTimeoutS: snapshot.limits.python.job_timeout_s } : {}),
+      ...(options.redis ? { redis: options.redis } : {}),
+    };
+    const tools: PlatformTool[] = await Promise.all(snapshot.tools.map((t) => resolveTool(options.pool, t, context, { mockDelayMs: options.devToolDelayMs ?? 0, python })));
 
     const secrets: string[] = [];
     let model;
     if (entry.pi_model.api === DEVELOPMENT_API) {
       // With read_file enabled, the script reads a message's first attachment instead (ticket 43).
       const readToolName = tools.some((t) => t.name === "read_file") ? "read_file" : undefined;
-      model = createDevelopmentModel({ toolName: MOCK_TOOL_ID, delayMs: options.devStreamDelayMs ?? 25, ...(readToolName ? { readToolName } : {}) });
+      // With run_python enabled too, an attached CSV is then analysed with fixed code (ticket 27, AC-15 E2E).
+      const pythonToolName = readToolName && tools.some((t) => t.name === "run_python") ? "run_python" : undefined;
+      model = createDevelopmentModel({ toolName: MOCK_TOOL_ID, delayMs: options.devStreamDelayMs ?? 25, ...(readToolName ? { readToolName } : {}), ...(pythonToolName ? { pythonToolName } : {}) });
     } else {
       // Resolve once now so a missing secret fails the run up front; the provider call resolves it again per request.
       const refProblems = secretRefProblems(entry.secret_ref, entry.pi_model.provider);

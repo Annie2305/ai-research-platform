@@ -1074,7 +1074,13 @@ export interface paths {
             };
             cookie?: never;
         };
-        /** @description Execution record, including `code_text` for authorised readers (owner decision, 2026-11-13). */
+        /**
+         * @description Execution record, including `code_text` for authorised readers (owner decision, 2026-11-13): members of the
+         *     execution's workbench, like its job (0.4.18). The tool execution and agent run that started it are shown only to
+         *     the run's user (runs are private). An input from another workbench that no active grant reaches from the
+         *     execution's workbench or the caller shows only its `mount_name` (`version_id` and `sha256` null), as simulation
+         *     inputs do.
+         */
         get: operations["getPythonExecution"];
         put?: never;
         post?: never;
@@ -1169,6 +1175,8 @@ export interface paths {
         parameters: {
             query?: {
                 depth?: components["parameters"]["Depth"];
+                /** @description The workbench the caller views lineage from; it scopes redacted keys (ADR-020). Default: the root's workbench, when the caller is a member there; otherwise required (422). */
+                workbench_id?: components["parameters"]["ViewerWorkbench"];
             };
             header?: never;
             path: {
@@ -1176,6 +1184,12 @@ export interface paths {
             };
             cookie?: never;
         };
+        /**
+         * @description Like file lineage from the Python execution (its inputs, the tool execution that invoked it, the agent run and the
+         *     configuration snapshot), plus its outputs and log (`generated_by`) pointing at the root (0.4.18). The
+         *     `sandbox_execution` node carries `code_sha256`, `image_digest`, `python_version`, `package_manifest_sha256`, `limits`,
+         *     `job_id` and its inputs with their SHA-256 (AR-10.4); the code text itself is only in `getPythonExecution`.
+         */
         get: operations["getPythonExecutionLineage"];
         put?: never;
         post?: never;
@@ -1714,11 +1728,13 @@ export interface components {
             type?: components["schemas"]["JobType"];
             status?: components["schemas"]["JobStatus"];
             progress?: number | null;
-            /** @description For a failed simulation, the error category (for example `timeout`, `simulator_failure`, `infrastructure`) */
+            /** @description For a failed simulation, the error category (for example `timeout`, `simulator_failure`, `infrastructure`); for a failed Python execution its failure code (`nonzero_exit`, `timeout`, `oom`, …) */
             failure_code?: string | null;
             error?: null | components["schemas"]["JobError"];
             agent_run_id?: string | null;
             simulation_id?: string | null;
+            /** @description 0.4.18: the `python_execution` job's execution */
+            python_execution_id?: string | null;
             cancel_requested?: boolean;
             /**
              * @description pending: recorded, not yet answered by the executor
@@ -1735,8 +1751,11 @@ export interface components {
         };
         /** @description Structured job error (AR-6.3). Simulator errors keep the Simulator Service category and code. */
         JobError: {
-            /** @enum {string} */
-            category: "input_validation" | "simulator_failure" | "timeout" | "cancelled" | "infrastructure" | "authentication" | "conflict" | "not_found" | "access_revoked";
+            /**
+             * @description `execution_failure` (0.4.18): a Python execution's own failure (`nonzero_exit`, `oom`, `output_quota_exceeded`); `code` is the execution's failure code
+             * @enum {string}
+             */
+            category: "input_validation" | "simulator_failure" | "timeout" | "cancelled" | "infrastructure" | "authentication" | "conflict" | "not_found" | "access_revoked" | "execution_failure";
             /** @description For example `solver_diverged`, `timeout`, `worker_lost`, `job_lost`, `checksum_mismatch`, `not_cancellable` */
             code: string;
             message: string;
@@ -1791,31 +1810,52 @@ export interface components {
             }[];
         };
         PythonExecution: {
-            id?: components["schemas"]["Uuid"];
-            job_id?: components["schemas"]["Uuid"];
-            status?: components["schemas"]["JobStatus"];
+            id: components["schemas"]["Uuid"];
+            job_id: components["schemas"]["Uuid"];
+            workbench_id: components["schemas"]["Uuid"];
+            /** @description `run_python`, or the `script` tool that supplied the code */
+            tool_id?: string;
+            tool_version?: string;
+            /** @description Only for the run's own user */
+            tool_execution_id?: string | null;
+            /** @description Only for the run's own user */
+            agent_run_id?: string | null;
+            status: components["schemas"]["JobStatus"];
+            /** @description nonzero_exit, timeout, oom, output_quota_exceeded, cancelled, sandbox_lost, worker_lost, access_revoked, queue_timeout, staging_capacity_exceeded or internal */
             failure_code?: string | null;
             exit_code?: number | null;
-            code_text?: string;
-            code_sha256?: string;
+            code_text: string;
+            code_sha256: string;
             environment?: {
-                image_digest?: string;
-                python_version?: string;
-                package_manifest_sha256?: string;
+                image_digest?: string | null;
+                python_version?: string | null;
+                package_manifest_sha256?: string | null;
             };
             limits?: {
                 [key: string]: unknown;
             };
-            inputs?: {
+            /** @description The logical folder the outputs and the log are committed to */
+            output_folder?: string;
+            inputs: {
                 mount_name?: string;
-                version_id?: components["schemas"]["Uuid"];
-                sha256?: string;
+                version_id?: string | null;
+                sha256?: string | null;
             }[];
-            outputs?: components["schemas"]["FileVersion"][];
+            outputs: (components["schemas"]["FileVersion"] & {
+                path?: string;
+            })[];
             log_version_id?: string | null;
             rejected_outputs?: {
                 [key: string]: unknown;
             }[];
+            stdout_bytes?: number | null;
+            stderr_bytes?: number | null;
+            /** Format: date-time */
+            created_at?: string;
+            /** Format: date-time */
+            started_at?: string | null;
+            /** Format: date-time */
+            ended_at?: string | null;
         };
         LineageGraph: {
             root: string;
@@ -4203,6 +4243,8 @@ export interface operations {
         parameters: {
             query?: {
                 depth?: components["parameters"]["Depth"];
+                /** @description The workbench the caller views lineage from; it scopes redacted keys (ADR-020). Default: the root's workbench, when the caller is a member there; otherwise required (422). */
+                workbench_id?: components["parameters"]["ViewerWorkbench"];
             };
             header?: never;
             path: {
@@ -4219,6 +4261,16 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["LineageGraph"];
+                };
+            };
+            404: components["responses"]["Error"];
+            /** @description `validation_failed`: `workbench_id` is required for a root shared with the caller */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
                 };
             };
         };

@@ -59,6 +59,8 @@ export const REAL_API_ROUTES = [
   "/api/v1/workbenches/:workbenchId/members", "/api/v1/workbenches/:workbenchId/members/:userId",
   // Ticket 25: read-only resource grants.
   "/api/v1/resource-grants", "/api/v1/resource-grants/:grantId",
+  // Ticket 27: Python execution records (with their code) and their lineage.
+  "/api/v1/python-executions/:executionId", "/api/v1/lineage/python-executions/:executionId",
 ] as const;
 
 const REAL_API_PATTERNS = REAL_API_ROUTES.map(

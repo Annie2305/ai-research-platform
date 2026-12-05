@@ -2,6 +2,9 @@
  * A small streaming tar reader and writer (POSIX ustar with PAX and GNU long-name extensions), so the manager needs
  * no dependency. The reader parses the Docker archive API's output and the staging bundles the job-worker sends; it
  * reports every entry's type, so callers can refuse anything that isn't a regular file.
+ *
+ * Known limit: `apps/api/src/python/tar.ts` is a copy for the job-worker's side (ticket 27); neither image installs the
+ * other's workspace. Change both together.
  */
 
 const BLOCK = 512;

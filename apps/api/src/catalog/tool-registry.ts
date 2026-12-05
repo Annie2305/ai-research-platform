@@ -6,18 +6,24 @@ import { RunConfigError } from "../agent-config/agent-config.ts";
 import { presetBase, presetDefinition, presetInputValidator, type PresetRow } from "../library/presets.ts";
 import { authorize, type WorkbenchAction } from "../workbench/authorization.ts";
 import { Simulations } from "../simulation/simulations.ts";
+import { PythonExecutions } from "../python/executions.ts";
+import { loadPythonConfig, type PythonConfig } from "../python/config.ts";
+import type { Redis } from "ioredis";
+import { WorkbenchEvents } from "../events/workbench-events.ts";
 import { recordAudit, type AuditOutcome } from "../audit/audit.ts";
 import { isDenial } from "../errors.ts";
 
 interface Context { userId: string; workbenchId: string; runId?: string; verifiedVersions?: Set<string> }
+/** What `run_python` needs beyond the run's identity (ticket 27): its configuration, the snapshot's timeout, Redis. */
+export interface PythonOptions { config?: PythonConfig; snapshotTimeoutS?: number; redis?: Redis; pollMs?: number }
 type Db = pg.Pool;
 type ToolRow = PresetRow & { tool_id: string; version: string; kind: string; name: string; description: string; required_permission: WorkbenchAction; status: string; owner_workbench_id: string | null };
 
 /**
  * Tools whose calls are audited whatever their outcome (AR-13.4, AR-4.1 audit metadata). Every other tool records an
- * event only when authorisation refuses a call. `run_python` joins with ticket 27.
+ * event only when authorisation refuses a call.
  */
-export const AUDITED_TOOLS: Readonly<Record<string, string>> = Object.freeze({ run_simulation: "simulation.submit" });
+export const AUDITED_TOOLS: Readonly<Record<string, string>> = Object.freeze({ run_simulation: "simulation.submit", run_python: "python.execute" });
 
 /** Never fails the call: a tool whose effect committed must not report an error because its audit insert failed. */
 async function auditToolCall(db: Db, context: Context, toolId: string, toolCallId: string, outcome: AuditOutcome, action: string, result?: Record<string, unknown>, code?: string): Promise<void> {
@@ -54,7 +60,9 @@ async function checkCall(db: Db, context: Context, row: ToolRow, toolCallId: str
 /**
  * Builtin dispatch without the access check (`checkCall` runs first). An audited tool's refusals and errors are
  * recorded here; its success is recorded by the handler inside the transaction that commits the effect
- * (`run_simulation`: `Simulations.submit`, `toolAudit`), so the effect and its record commit together.
+ * (`run_simulation`: `Simulations.submit`, `toolAudit`; `run_python`: `PythonExecutions.create`), so the effect and its
+ * record commit together. A `run_python` call whose execution was recorded has its one event already: how the execution
+ * ended (a timeout, a cancel) is on the execution record, not a second audit event.
  */
 function audited(db: Db, context: Context, row: ToolRow, tool: PlatformTool): PlatformTool["execute"] {
   const action = AUDITED_TOOLS[row.tool_id];
@@ -67,9 +75,16 @@ function audited(db: Db, context: Context, row: ToolRow, tool: PlatformTool): Pl
       await auditToolCall(db, context, row.tool_id, ctx.toolCallId, "failed", action, undefined, "interrupted");
       throw e;
     }
-    if (result.isError) {
+    const denied = result.details?.denied === true;
+    if (result.isError && typeof result.details?.execution_id !== "string") {
       const code = typeof result.details?.code === "string" ? result.details.code : "internal";
-      await auditToolCall(db, context, row.tool_id, ctx.toolCallId, code === "forbidden" ? "denied" : "failed", action, undefined, code);
+      await auditToolCall(db, context, row.tool_id, ctx.toolCallId, code === "forbidden" || denied ? "denied" : "failed", action, undefined, code);
+    }
+    // The denial marker is for the audit only: the model and transcript get the same result for a resource that doesn't
+    // exist and one the user can't read (AR-11.3).
+    if (result.details && "denied" in result.details) {
+      const { denied: _marker, ...details } = result.details;
+      return { ...result, details };
     }
     return result;
   };
@@ -77,8 +92,13 @@ function audited(db: Db, context: Context, row: ToolRow, tool: PlatformTool): Pl
 
 // Dispatchers are platform code; Library data cannot register a handler. Script arrives with the Phase 5 sandbox.
 const HANDLERS = Object.freeze({
-  builtin: async (db: Db, row: ToolRow, context: Context, options: BuiltinToolOptions): Promise<PlatformTool> => {
-    const tool = builtinTool(row.tool_id, row.version, { ...options, fileContext: { files: new Files(db), ...context }, simulationContext: { simulations: new Simulations(db), pool: db, ...context } });
+  builtin: async (db: Db, row: ToolRow, context: Context, options: BuiltinToolOptions & { python?: PythonOptions }): Promise<PlatformTool> => {
+    const { python, ...builtinOptions } = options;
+    const pythonContext = {
+      executions: new PythonExecutions(db, python?.redis ? { redis: python.redis, events: new WorkbenchEvents(python.redis) } : {}), files: new Files(db), pool: db, config: python?.config ?? loadPythonConfig(), ...context,
+      ...(python?.snapshotTimeoutS !== undefined ? { snapshotTimeoutS: python.snapshotTimeoutS } : {}), ...(python?.redis ? { redis: python.redis } : {}), ...(python?.pollMs ? { pollMs: python.pollMs } : {}),
+    };
+    const tool = builtinTool(row.tool_id, row.version, { ...builtinOptions, fileContext: { files: new Files(db), ...context }, simulationContext: { simulations: new Simulations(db), pool: db, ...context }, pythonContext });
     if (!tool) throw new RunConfigError(`tool ${row.tool_id} ${row.version} has no builtin handler`);
     const run = audited(db, context, row, tool);
     return { ...tool, toolId: row.tool_id, execute: async (args, ctx) => {
@@ -86,7 +106,7 @@ const HANDLERS = Object.freeze({
       return run(args, ctx);
     } };
   },
-  preset: async (db: Db, row: ToolRow, context: Context, options: BuiltinToolOptions): Promise<PlatformTool> => {
+  preset: async (db: Db, row: ToolRow, context: Context, options: BuiltinToolOptions & { python?: PythonOptions }): Promise<PlatformTool> => {
     const base = await presetBase(db, presetDefinition(row));
     const tool = await HANDLERS.builtin(db, base, context, options);
     const validate = presetInputValidator(row.input_schema);
@@ -115,7 +135,7 @@ const HANDLERS = Object.freeze({
 /** Exported for the closed-handler regression test. */
 export const TOOL_DISPATCHERS = Object.freeze(Object.keys(HANDLERS));
 
-export async function resolveTool(db: Db, ref: { tool_id: string; version: string }, context: Context, options: BuiltinToolOptions = {}): Promise<PlatformTool> {
+export async function resolveTool(db: Db, ref: { tool_id: string; version: string }, context: Context, options: BuiltinToolOptions & { python?: PythonOptions } = {}): Promise<PlatformTool> {
   const row = (await db.query<ToolRow>("SELECT * FROM tool_definitions WHERE tool_id=$1 AND version=$2", [ref.tool_id, ref.version])).rows[0];
   if (!row || row.status !== "approved" || (row.owner_workbench_id !== null && row.owner_workbench_id !== context.workbenchId)) throw new RunConfigError("Tool version is not available");
   if (!Object.hasOwn(HANDLERS, row.kind)) throw new RunConfigError(`Unsupported tool handler ${row.kind}`);

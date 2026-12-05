@@ -12,6 +12,7 @@ import { migrateUp } from "../src/db/migrate.ts";
 import { createPool } from "../src/db/pool.ts";
 import { Members } from "../src/workbench/members.ts";
 import { storeCapabilities } from "../src/simulation/simulations.ts";
+import { finishPythonJob, PythonExecutions } from "../src/python/executions.ts";
 import { createDatabase, dropDatabase } from "../scripts/local-postgres.ts";
 import { call, readSse, startServer, unique, type TestServer } from "./helpers.ts";
 
@@ -174,6 +175,10 @@ class Fixture {
       expect(r.status, JSON.stringify(r.json)).toBe(202);
       return { id: json(r).id as string, jobId: json(r).job_id as string };
     });
+  }
+  /** A queued Python execution the owner started (ticket 27). */
+  pythonExecution() {
+    return this.once("python", async () => (await new PythonExecutions(pool).create(this.ownerId, { workbenchId: this.wb, code: "print(1)", inputs: [], timeoutS: 5 })).id);
   }
   libraryItem() {
     return this.once("item", async () => {
@@ -350,15 +355,15 @@ const CASES: Record<string, Entry> = {
   getSimulationResults: { roles: "AAA", ok: [409], run: async (f, req) => status(req("GET", `/api/v1/simulations/${(await f.simulation()).id}/results`)) },
   cancelSimulation: { roles: "AAD", run: async (f, req) => status(req("POST", `/api/v1/simulations/${(await f.simulation()).id}/cancel`)) },
 
-  getPythonExecution: { notBuilt: "ticket 27 (run_python)" },
+  getPythonExecution: { roles: "AAA", run: async (f, req) => status(req("GET", `/api/v1/python-executions/${await f.pythonExecution()}`)) },
   getFileVersionLineage: { roles: "AAA", run: async (f, req) => status(req("GET", `/api/v1/lineage/files/${(await f.file()).id}`)) },
   getSimulationLineage: { roles: "AAA", run: async (f, req) => status(req("GET", `/api/v1/lineage/simulations/${(await f.simulation()).id}`)) },
   getAgentRunLineage: { roles: "AAA", run: async (f, req) => status(req("GET", `/api/v1/lineage/agent-runs/${(await f.run()).id}`)) },
-  getPythonExecutionLineage: { notBuilt: "ticket 27 (run_python)" },
+  getPythonExecutionLineage: { roles: "AAA", run: async (f, req) => status(req("GET", `/api/v1/lineage/python-executions/${await f.pythonExecution()}`)) },
   streamWorkbenchEvents: { roles: "AAA", run: async (f) => (await readSse(`${s.base}/api/v1/workbenches/${f.wb}/events`, { as: f.as, timeoutMs: 800 })).status },
 };
 
-/** AR-13.4's audited actions among the built operations (run_python: ticket 27; sign-in: SSO). */
+/** AR-13.4's audited actions among the built operations (run_python is a tool: AUDITED_TOOLS; sign-in: SSO). */
 const AUDITED_OPERATIONS = [
   "addMember", "changeMemberRole", "removeMember", // member and role changes
   "saveAgentConfig", // configuration snapshots
@@ -400,7 +405,7 @@ describe("role matrix: every API operation (PR-1.4, AC-01)", () => {
       expect(built, `${op.id} (${op.method} ${op.path}) route ${built ? "exists but is marked notBuilt" : "is missing"}`).toBe(!("notBuilt" in CASES[op.id]!));
     }
     expect(Object.values(AUDITED_ROUTES).map((r) => r.operation).sort()).toEqual([...AUDITED_OPERATIONS].sort());
-    expect(Object.keys(AUDITED_TOOLS)).toEqual(["run_simulation"]);
+    expect(Object.keys(AUDITED_TOOLS)).toEqual(["run_simulation", "run_python"]);
     // Every audited route is a contract operation with a matrix case.
     for (const [key, route] of Object.entries(AUDITED_ROUTES)) {
       const op = OPERATIONS.find((o) => o.id === route.operation);
@@ -450,7 +455,7 @@ describe("role matrix: every API operation (PR-1.4, AC-01)", () => {
 // ---------------------------------------------------------------- tools
 
 /** Arguments that succeed for an allowed caller (`errorCode`: the expected non-access error, if any). */
-const TOOL_CASES: Record<string, { args: (f: Fixture) => Promise<Record<string, unknown>>; errorCode?: string }> = {
+const TOOL_CASES: Record<string, { args: (f: Fixture) => Promise<Record<string, unknown>>; errorCode?: string; settle?: (runId: string) => Promise<void> }> = {
   list_files: { args: async () => ({}) },
   read_file: { args: async (f) => ({ file_id: (await f.file()).file_id }) },
   write_file: { args: async () => ({ path: "/agent/out.txt", content: "x" }) },
@@ -459,6 +464,19 @@ const TOOL_CASES: Record<string, { args: (f: Fixture) => Promise<Record<string, 
   get_simulation_status: { args: async (f) => ({ simulation_id: (await f.simulation()).id }) },
   get_simulation_results: { args: async (f) => ({ simulation_id: (await f.simulation()).id }), errorCode: "validation_failed" },
   mock_lookup: { args: async () => ({ query: "q" }) },
+  // No job-worker here: the job is ended as the job-worker would after a non-zero exit (a result, not an error).
+  run_python: {
+    args: async () => ({ code: "raise SystemExit(1)" }),
+    settle: async (runId) => {
+      const deadline = Date.now() + 10_000;
+      for (;;) {
+        const job = (await pool.query<{ id: string }>("SELECT id FROM jobs WHERE agent_run_id = $1 AND type = 'python_execution'", [runId])).rows[0];
+        if (job) { await finishPythonJob(pool, job.id, "failed", { failureCode: "nonzero_exit", exitCode: 1 }); return; }
+        if (Date.now() > deadline) throw new Error("no python job");
+        await new Promise((r) => setTimeout(r, 50));
+      }
+    },
+  },
 };
 
 /** The actor's run, admitted (running), with the tool resolved as the agent-worker would. */
@@ -489,6 +507,7 @@ describe("role matrix: every registered tool (ADR-007)", () => {
         const { run, toolCallId, outcome } = await runTool(f, toolId, await c.args(f));
         const audited = AUDITED_TOOLS[toolId];
         if (allowed) {
+          if (c.settle) await c.settle(run.id);
           const result = await outcome;
           if (c.errorCode) expect(result.details?.code).toBe(c.errorCode);
           else expect(result.isError ?? false, JSON.stringify(result)).toBe(false);
@@ -504,9 +523,11 @@ describe("role matrix: every registered tool (ADR-007)", () => {
             workbench_id: f.wb, request_id: run.requestId, details: expect.objectContaining({ tool_id: toolId }),
           });
           if (audited && allowed) {
-            expect(events[0]).toMatchObject({ resource_type: "simulation", resource_id: expect.any(String) });
+            const python = toolId === "run_python";
+            expect(events[0]).toMatchObject({ resource_type: python ? "python_execution" : "simulation", resource_id: expect.any(String) });
             // The tool's job carries the run's request ID, so the job-worker's later records do too.
-            expect((await pool.query("SELECT j.request_id FROM jobs j JOIN simulation_runs r ON r.job_id = j.id WHERE r.id = $1", [events[0]!.resource_id])).rows[0]).toEqual({ request_id: run.requestId });
+            const jobOf = python ? "SELECT j.request_id FROM jobs j JOIN sandbox_executions r ON r.job_id = j.id WHERE r.id = $1" : "SELECT j.request_id FROM jobs j JOIN simulation_runs r ON r.job_id = j.id WHERE r.id = $1";
+            expect((await pool.query(jobOf, [events[0]!.resource_id])).rows[0]).toEqual({ request_id: run.requestId });
           }
         }
       });

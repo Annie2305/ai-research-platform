@@ -35,6 +35,11 @@ export interface DevelopmentModelOptions {
    * answer from what the read returned (ticket 43).
    */
   readToolName?: string;
+  /**
+   * With `readToolName`, a Python tool (`run_python`, ticket 27): after reading an attached CSV the script analyses it
+   * with fixed code (`DEVELOPMENT_ANALYSIS_CODE`: summary.csv, plot.png, report.md), then answers from the result.
+   */
+  pythonToolName?: string;
   /** Milliseconds before each streamed event, so a browser sees tokens arrive. Default 25. */
   delayMs?: number;
   /** Characters per text delta. Default 6. */
@@ -65,6 +70,35 @@ export function firstAttachment(message: Message | undefined): { path: string; f
   return m ? { path: m[1]!, file_id: m[2]!, version: Number(m[3]) } : null;
 }
 
+/**
+ * The development model's fixed analysis of an attached CSV mounted at /input/data.csv (AC-15). Text cells are copied
+ * into report.md verbatim (under Notes), so a CSV carrying markup checks that the viewer sanitises it.
+ */
+export const DEVELOPMENT_ANALYSIS_CODE = `import pandas as pd
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+
+df = pd.read_csv("/input/data.csv")
+numeric = df.select_dtypes("number")
+summary = numeric.describe().T
+summary.to_csv("/output/summary.csv", index_label="column")
+ax = numeric.plot(kind="line", figsize=(6, 4), title="data.csv")
+ax.figure.savefig("/output/plot.png", dpi=80)
+plt.close("all")
+with open("/output/report.md", "w", encoding="utf-8") as f:
+    f.write("# Analysis of data.csv\\n\\n")
+    f.write(f"{len(df)} rows, {len(df.columns)} columns.\\n\\n")
+    for name, row in summary.iterrows():
+        f.write(f"- **{name}**: mean {row['mean']:.3f}, min {row['min']:.3f}, max {row['max']:.3f}\\n")
+    notes = df.select_dtypes(exclude="number")
+    if len(notes.columns):
+        f.write("\\n## Notes\\n\\n")
+        for value in notes.stack().astype(str).unique():
+            f.write(f"- {value}\\n")
+print("analysed", len(df), "rows")
+`;
+
 /** What a read returned, for the reply: the file's text, or the error the tool reported. */
 function readOutcome(result: Message): { ok: boolean; text: string } {
   const raw = textOf(result);
@@ -90,8 +124,32 @@ export function createDevelopmentModel(options: DevelopmentModelOptions): AgentM
     const last = messages[messages.length - 1];
     const users = messages.filter((m) => m.role === "user");
     const input = estimate(messages);
+    if (last?.role === "toolResult" && options.pythonToolName && last.toolName === options.pythonToolName) {
+      let text: string;
+      try {
+        const r = JSON.parse(textOf(last)) as { status?: string; outputs?: { path: string }[]; code?: string; message?: string };
+        text = r.status ? `The analysis ${r.status}. Outputs: ${(r.outputs ?? []).map((o) => o.path).join(", ") || "none"}.` : `The analysis couldn't run (${r.code ?? "error"}: ${r.message ?? ""}).`;
+      } catch {
+        text = `The analysis returned: ${textOf(last).slice(0, 200)}`;
+      }
+      return { content: [{ type: "text", text }], usage: { input, output: estimate(text) } };
+    }
     if (last?.role === "toolResult" && options.readToolName && last.toolName === options.readToolName) {
       const read = readOutcome(last);
+      if (read.ok && options.pythonToolName && !("isError" in last && last.isError)) {
+        let csv: { version_id?: string; media_type?: string } = {};
+        try { csv = JSON.parse(textOf(last)) as typeof csv; } catch { /* not a read result */ }
+        if (csv.media_type === "text/csv" && csv.version_id) {
+          const intro = "I read the CSV. Let me analyse it with Python.";
+          return {
+            content: [
+              { type: "text", text: intro },
+              { type: "toolCall", id: `call_${randomUUID().replace(/-/g, "").slice(0, 16)}`, name: options.pythonToolName, arguments: { code: DEVELOPMENT_ANALYSIS_CODE, inputs: [{ version_id: csv.version_id, as: "data.csv" }] } },
+            ],
+            usage: { input, output: estimate(intro) },
+          };
+        }
+      }
       const text = read.ok
         ? `I read the attached file. It begins: "${read.text.slice(0, 160)}"`
         : `I couldn't read the attached file (${read.text.slice(0, 200)}), so I haven't used its content. Attach a file you can access and ask again.`;
