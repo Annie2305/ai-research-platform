@@ -82,7 +82,7 @@ export const MAX_PYTHON_RUN_OUTPUT_BYTES = 200 * 1024 * 1024;
 
 interface JobRow {
   job_id: string; execution_id: string; workbench_id: string; status: string; submitted_attempt: number | null; cancel_requested_at: Date | null; cancel_status: string | null;
-  created_at: Date; started_at: Date | null; request_id: string | null; transient_failures: number; created_by_user: string; code_text: string;
+  created_at: Date; started_at: Date | null; request_id: string | null; transient_failures: number; created_by_user: string; code_text: string; args: Record<string, unknown> | null;
   limits: { timeout_s: number }; output_folder: string; worker_lost_at: Date | null; agent_run_id: string | null;
 }
 interface Lease {
@@ -431,7 +431,7 @@ export class PythonWorker {
   private async load(jobId: string): Promise<JobRow | undefined> {
     return (await this.o.pool.query<JobRow>(
       `SELECT j.id AS job_id, x.id AS execution_id, j.workbench_id, j.status, j.submitted_attempt, j.cancel_requested_at, j.cancel_status, j.created_at, j.started_at,
-              j.request_id, j.transient_failures, j.created_by_user, x.code_text, x.limits, x.output_folder, x.worker_lost_at, j.agent_run_id
+              j.request_id, j.transient_failures, j.created_by_user, x.code_text, x.args, x.limits, x.output_folder, x.worker_lost_at, j.agent_run_id
        FROM jobs j JOIN sandbox_executions x ON x.job_id = j.id WHERE j.id = $1`, [jobId])).rows[0];
   }
 
@@ -527,7 +527,8 @@ export class PythonWorker {
     if (gate === "busy") return this.defer(lease, job);
     let status: ExecutionStatus;
     try {
-      status = (await this.o.manager.create({ execution_id: job.execution_id, workbench_id: job.workbench_id, timeout_s: job.limits.timeout_s }, job.code_text, inputs)).status;
+      // A script tool call's arguments go to /input/.platform/args.json (ticket 36); run_python stages none.
+      status = (await this.o.manager.create({ execution_id: job.execution_id, workbench_id: job.workbench_id, timeout_s: job.limits.timeout_s }, job.code_text, inputs, job.args ? JSON.stringify(job.args) : undefined)).status;
     } catch (e) {
       // Refused for capacity (429) or staging space (503): nothing was created; it waits, still queued.
       if (e instanceof SandboxError && (e.status === 429 || e.status === 503)) {

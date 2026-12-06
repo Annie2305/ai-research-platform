@@ -29,7 +29,8 @@ Work strictly in this order, one ticket at a time. Before starting one, check th
 | 15 | `26-sandbox-manager-security.md` | **Done** (2026-12-06). Three review rounds; C7 pending a CI run. |
 | 16 | `49-shared-file-source-on-right-click.md` | **Done** (2026-12-06). Three review rounds plus a test-race fix. |
 | 17 | `27-run-python-workflow.md` | **Done** (2026-12-06). Three review rounds plus a targeted concurrency round. |
-| 18 | `28-python-interruption-cancel.md` | **Done** (2026-12-07). Three review rounds plus a final targeted round (Product Owner). Next: 36. |
+| 18 | `28-python-interruption-cancel.md` | **Done** (2026-12-07). Three review rounds plus a final targeted round (Product Owner). |
+| 19 | `36-script-tools.md` | **Done** (2026-12-07). Three review rounds plus a micro-fix. Next: 29 (MVP exit). |
 | — | HC-06 | **Left as is** (Product Owner, 2026-11-19): recovery and purge policy undecided (F-07). |
 
 MVP tickets are in `.scratch/mvp/issues/` (`**Status:**` line); HC tickets in `.scratch/ui-healthcheck/issues/` (`Status:` line, plus the table in `.scratch/ui-healthcheck/tickets.md`). When the queue changes, update this table.

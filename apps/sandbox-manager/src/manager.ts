@@ -529,7 +529,7 @@ export class SandboxManager {
       pendingKill: null,
       sandboxId: null,
       keeperId: null,
-      inputBytes: this.limits.inputMaxBytes + this.limits.codeMaxBytes,
+      inputBytes: this.limits.inputMaxBytes + 2 * this.limits.codeMaxBytes, // inputs, main.py and args.json (reservationBytes)
       resultBytes: this.limits.outputQuotaBytes + 2 * this.limits.logMaxBytes,
       error: null,
       result: null,
@@ -545,7 +545,7 @@ export class SandboxManager {
     try {
       dir = await this.acquireDir(ex.id);
       const staged = await stageBundle(rest, join(dir, "input"), this.limits);
-      ex.inputBytes = staged.inputs.reduce((n, i) => n + i.size, 0) + this.limits.codeMaxBytes;
+      ex.inputBytes = staged.inputs.reduce((n, i) => n + i.size, 0) + this.limits.codeMaxBytes * (staged.args ? 2 : 1);
     } catch (e) {
       // Nothing exists on the engine yet. Remove only a directory this request created, then forget the execution.
       if (dir) await rm(dir, { recursive: true, force: true });

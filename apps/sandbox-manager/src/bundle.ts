@@ -2,9 +2,12 @@
  * Staging an execution bundle (security-boundaries §4.2). The job-worker sends `POST /v1/executions` a tar:
  *   execution.json   first: { execution_id, workbench_id, timeout_s? }
  *   main.py          the code (≤ SANDBOX_CODE_MAX_BYTES)
+ *   args.json        optional: a script tool call's validated arguments (≤ SANDBOX_CODE_MAX_BYTES; ticket 36)
  *   input/<as>       each pinned input, already authorised and hash-verified by the job-worker
- * Only regular files are accepted. Inputs are written to `<staging>/<id>/input/<as>` and the code to
- * `<staging>/<id>/input/.platform/main.py`, files mode 0444; that directory is mounted read-only at /input.
+ * Only regular files are accepted. Inputs are written to `<staging>/<id>/input/<as>`, the code to
+ * `<staging>/<id>/input/.platform/main.py` and the arguments to `.platform/args.json`, files mode 0444; that directory
+ * is mounted read-only at /input. `.platform` is reserved: no input may take that name, so only the platform's own
+ * files are ever there.
  */
 import { createWriteStream } from "node:fs";
 import { chmod, mkdir } from "node:fs/promises";
@@ -82,12 +85,13 @@ function capped(max: number, what: () => string) {
 }
 
 /** Writes main.py and the inputs into `inputDir`, enforcing names, types, counts and sizes. */
-export async function stageBundle(rest: AsyncIterator<{ entry: TarEntry; body: AsyncIterable<Buffer> }>, inputDir: string, limits: Limits): Promise<{ inputs: Array<{ name: string; size: number }> }> {
+export async function stageBundle(rest: AsyncIterator<{ entry: TarEntry; body: AsyncIterable<Buffer> }>, inputDir: string, limits: Limits): Promise<{ inputs: Array<{ name: string; size: number }>; args: boolean }> {
   const platformDir = join(inputDir, ".platform");
   await mkdir(platformDir, { recursive: true, mode: 0o755 });
   const inputs: Array<{ name: string; size: number }> = [];
   const names = new Set<string>();
   let haveCode = false;
+  let haveArgs = false;
   let inputBytes = 0;
 
   for (;;) {
@@ -107,6 +111,17 @@ export async function stageBundle(rest: AsyncIterator<{ entry: TarEntry; body: A
       continue;
     }
 
+    if (entry.name === "args.json") {
+      // After main.py and before the inputs, as the job-worker sends it.
+      if (!haveCode || haveArgs || names.size) throw new BundleError("validation_failed", "args.json must come once, after main.py and before the inputs");
+      if (entry.size > limits.codeMaxBytes) throw new BundleError("payload_too_large", `the arguments exceed ${limits.codeMaxBytes} bytes`);
+      const target = join(platformDir, "args.json");
+      await pipeline(Readable.from(body), capped(limits.codeMaxBytes, () => "the arguments are too large"), createWriteStream(target, { flags: "wx", mode: 0o444 }));
+      await chmod(target, 0o444);
+      haveArgs = true;
+      continue;
+    }
+
     const name = entry.name.startsWith("input/") ? entry.name.slice("input/".length) : null;
     if (name === null || !INPUT_NAME.test(name) || name === "." || name === ".." || name === ".platform") {
       throw new BundleError("validation_failed", `unexpected bundle entry ${JSON.stringify(entry.name.slice(0, 200))}; inputs are input/<name> with name matching [A-Za-z0-9._-]{1,128}`);
@@ -123,5 +138,5 @@ export async function stageBundle(rest: AsyncIterator<{ entry: TarEntry; body: A
   }
   if (!haveCode) throw new BundleError("validation_failed", "the bundle has no main.py");
   // Directories stay root-owned 0755 (the sandbox's UID can't write them, and the mount is read-only anyway).
-  return { inputs };
+  return { inputs, args: haveArgs };
 }

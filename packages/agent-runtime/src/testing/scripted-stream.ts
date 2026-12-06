@@ -22,7 +22,8 @@ import {
 export type ScriptedBlock =
   | { type: "text"; text: string }
   | { type: "thinking"; thinking: string; signature?: string; redacted?: boolean }
-  | { type: "toolCall"; id: string; name: string; arguments: JsonObject };
+  /** `argumentsError`: the provider couldn't parse the call's arguments (pi-ai's flag on a tool call). */
+  | { type: "toolCall"; id: string; name: string; arguments: JsonObject; argumentsError?: string };
 
 export interface ScriptedResponse {
   /** Content blocks, streamed in order. */
@@ -231,13 +232,14 @@ export function createScriptedStreamFn(script: Script, streamOptions: ScriptedSt
         if (await step()) return;
         stream.push({ type: "thinking_end", contentIndex, content: block.thinking, partial: output });
       } else {
-        const toolCall = { type: "toolCall" as const, id: block.id, name: block.name, arguments: {} as JsonObject };
+        const toolCall: { type: "toolCall"; id: string; name: string; arguments: JsonObject; argumentsError?: string } = { type: "toolCall" as const, id: block.id, name: block.name, arguments: {} as JsonObject };
         output.content.push(toolCall);
         if (await step()) return;
         stream.push({ type: "toolcall_start", contentIndex, partial: output });
         if (await step()) return;
         stream.push({ type: "toolcall_delta", contentIndex, delta: JSON.stringify(block.arguments), partial: output });
         toolCall.arguments = structuredClone(block.arguments);
+        if (block.argumentsError !== undefined) toolCall.argumentsError = block.argumentsError;
         if (await step()) return;
         stream.push({ type: "toolcall_end", contentIndex, toolCall, partial: output });
       }

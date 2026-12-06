@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { BundleError, openBundle, stageBundle } from "../src/bundle.ts";
-import { ConfigError, DEFAULT_LIMITS, KNOWN_DEV_VERIFIERS, LIMIT_VARIABLES, loadConfig, loadLimits, unexpectedVariables } from "../src/config.ts";
+import { ConfigError, DEFAULT_LIMITS, KNOWN_DEV_VERIFIERS, LIMIT_VARIABLES, loadConfig, loadLimits, reservationBytes, unexpectedVariables } from "../src/config.ts";
 import { killUntilStopped } from "../src/retry.ts";
 import { demux } from "../src/docker.ts";
 import { collectOutputs, normaliseOutputPath } from "../src/outputs.ts";
@@ -225,6 +225,34 @@ describe("bundle staging", () => {
     expect((await stat(join(dir, ".platform/main.py"))).mode & 0o777).toBe(0o444);
   });
 
+  it("stages a script call's args.json under .platform, read-only, and nothing else can land there (ticket 36)", async () => {
+    const dir = join(await tempDir(), "input");
+    const tar = buildTar([{ name: "execution.json", data: JSON.stringify(spec) }, { name: "main.py", data: "print(1)" }, { name: "args.json", data: '{"a":1}' }, { name: "input/data.csv", data: "a,b" }]);
+    const { rest } = await openBundle(chunks(tar), limits);
+    expect(await stageBundle(rest, dir, limits)).toEqual({ inputs: [{ name: "data.csv", size: 3 }], args: true });
+    expect(await readFile(join(dir, ".platform/args.json"), "utf8")).toBe('{"a":1}');
+    expect((await stat(join(dir, ".platform/args.json"))).mode & 0o777).toBe(0o444);
+    const refuse = async (entries: Parameters<typeof buildTar>[0], code: string) => {
+      const err = await (async () => {
+        const { rest: r } = await openBundle(chunks(buildTar([{ name: "execution.json", data: JSON.stringify(spec) }, ...entries])), limits);
+        await stageBundle(r, join(await tempDir(), "input"), limits);
+      })().catch((e: unknown) => e);
+      expect((err as BundleError).code, JSON.stringify(entries.map((e) => e.name))).toBe(code);
+    };
+    await refuse([{ name: "args.json", data: "{}" }, { name: "main.py", data: "x" }], "validation_failed"); // before main.py
+    await refuse([{ name: "main.py", data: "x" }, { name: "args.json", data: "{}" }, { name: "args.json", data: "{}" }], "validation_failed");
+    await refuse([{ name: "main.py", data: "x" }, { name: "input/a", data: "1" }, { name: "args.json", data: "{}" }], "validation_failed"); // after an input
+    await refuse([{ name: "main.py", data: "x" }, { name: "args.json", data: "x".repeat(21) }], "payload_too_large");
+    await refuse([{ name: "main.py", data: "x" }, { name: "input/.platform", data: "{}" }], "validation_failed");
+    await refuse([{ name: "main.py", data: "x" }, { name: "input/.platform/args.json", data: "{}" }], "validation_failed");
+    await refuse([{ name: "main.py", data: "x" }, { name: ".platform/args.json", data: "{}" }], "validation_failed");
+    // Without args.json there is none.
+    const plain = join(await tempDir(), "input");
+    const { rest: r2 } = await openBundle(chunks(bundle(spec, "print(1)")), limits);
+    expect((await stageBundle(r2, plain, limits)).args).toBe(false);
+    await expect(stat(join(plain, ".platform/args.json"))).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
   it("defaults the timeout and refuses bad specs, names, types, counts and sizes", async () => {
     const { spec: s } = await openBundle(chunks(bundle(spec, "x")), limits);
     expect(s.timeoutS).toBe(120);
@@ -324,9 +352,22 @@ describe("configuration (D-03 defaults, every limit configurable)", () => {
     expect(createHash("sha256").update("arp-local-sandbox-manager-only-26").digest("hex")).toBe(dev);
   });
 
+  it("an admission reserves room for args.json too: the largest bundle a script call can stage fits its reservation (ticket 36)", async () => {
+    const l = { ...DEFAULT_LIMITS, inputMaxFiles: 1, inputMaxBytes: 10, codeMaxBytes: 20 };
+    expect(reservationBytes(l)).toBe(10 + 2 * 20 + l.outputQuotaBytes + 2 * l.logMaxBytes);
+    // Every byte staging may write for the largest accepted bundle: inputs, main.py and args.json at their maximums.
+    const tar = buildTar([{ name: "execution.json", data: JSON.stringify({ execution_id: "11111111-2222-4333-8444-555555555555", workbench_id: "66666666-7777-4888-8999-000000000000" }) }, { name: "main.py", data: "x".repeat(20) }, { name: "args.json", data: "y".repeat(20) }, { name: "input/a", data: "z".repeat(10) }]);
+    const dir = join(await tempDir(), "input");
+    const { rest } = await openBundle(chunks(tar), l);
+    await stageBundle(rest, dir, l);
+    const staged = (await Promise.all([".platform/main.py", ".platform/args.json", "a"].map(async (f) => (await stat(join(dir, f))).size))).reduce((a, b) => a + b, 0);
+    expect(staged).toBe(50);
+    expect(staged).toBeLessThanOrEqual(reservationBytes(l) - l.outputQuotaBytes - 2 * l.logMaxBytes);
+  });
+
   it("caps aggregate staging: the default holds 16 executions, and at least one must fit", () => {
     const c = loadConfig(base);
-    expect(c.stagingMaxBytes).toBe(16 * (256 * MiB + 64 * 1024 + 512 * MiB + 2 * MiB));
+    expect(c.stagingMaxBytes).toBe(16 * (256 * MiB + 2 * 64 * 1024 + 512 * MiB + 2 * MiB));
     expect(() => loadConfig({ ...base, SANDBOX_STAGING_MAX_BYTES: String(512 * MiB) })).toThrow(/must hold at least one execution/);
   });
 

@@ -235,7 +235,7 @@ export async function ac15(s: TestServer, manager: SandboxManagerClient, options
 // ---------------------------------------------------------------- a fake Sandbox Manager
 
 export interface FakeScript { outputsDelayMs?: number; exitCode?: number; files?: Record<string, Buffer | string>; stdout?: string; stderr?: string; polls?: number; failure?: "timeout" | "oom" | "output_quota_exceeded" | "sandbox_lost" }
-interface FakeExecution { spec: { execution_id: string; workbench_id: string; timeout_s: number }; code: string; inputs: Map<string, Buffer>; polls: number; cancelled: boolean; script: FakeScript }
+interface FakeExecution { spec: { execution_id: string; workbench_id: string; timeout_s: number }; code: string; inputs: Map<string, Buffer>; args: string | undefined; polls: number; cancelled: boolean; script: FakeScript }
 
 export const FAKE_ENVIRONMENT = { image_digest: "sha256:fakeimage", python_version: "3.13.9", package_manifest_sha256: "a".repeat(64) };
 export const FAKE_LIMITS = { cpus: 2, memory_bytes: 4294967296, swap_bytes: 0 as const, pids: 256, scratch_bytes: 1073741824, output_quota_bytes: 536870912, output_max_files: 50, output_max_file_bytes: 104857600, nofile: 1024 };
@@ -286,14 +286,17 @@ export class FakeManager implements SandboxManagerClient {
       outputs_ready: done && e.script.failure !== "sandbox_lost", limits: FAKE_LIMITS, environment: FAKE_ENVIRONMENT,
     };
   }
-  async create(spec: FakeExecution["spec"], code: string, inputs: { name: string; bytes: Buffer }[]) {
+  /** Every bundle the manager accepted, as sent (code, input names and bytes, the args.json text of a script call). */
+  bundles: { execution_id: string; code: string; inputs: Map<string, Buffer>; args: string | undefined }[] = [];
+  async create(spec: FakeExecution["spec"], code: string, inputs: { name: string; bytes: Buffer }[], args?: string) {
     this.posts++;
     if (this.loseNextCreate) { this.loseNextCreate = false; throw new SandboxError(0, "sandbox_unreachable", "connection reset", true); }
     const known = this.executions.get(spec.execution_id);
     if (known) return { created: false, status: this.state(known) };
     if (this.refuseNext > 0) { this.refuseNext--; throw new SandboxError(429, "capacity_exceeded", "cap reached", true); }
     if (this.running(spec.workbench_id) >= 2) throw new SandboxError(429, "capacity_exceeded", "per-workbench cap reached", true);
-    const e: FakeExecution = { spec, code, inputs: new Map(inputs.map((i) => [i.name, i.bytes])), polls: 0, cancelled: false, script: this.script(code) };
+    const e: FakeExecution = { spec, code, inputs: new Map(inputs.map((i) => [i.name, i.bytes])), args, polls: 0, cancelled: false, script: this.script(code) };
+    this.bundles.push({ execution_id: spec.execution_id, code, inputs: e.inputs, args });
     this.executions.set(spec.execution_id, e);
     this.created.push(spec.execution_id);
     this.maxConcurrent.set(spec.workbench_id, Math.max(this.maxConcurrent.get(spec.workbench_id) ?? 0, this.running(spec.workbench_id)));

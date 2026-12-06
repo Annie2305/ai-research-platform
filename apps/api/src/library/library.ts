@@ -12,12 +12,17 @@ import { authorize } from "../workbench/authorization.ts";
 import { loadLibraryCaps, type LibraryCaps } from "./caps.ts";
 
 import { checkPresetSimulatorParameters, presetBase, type PresetDefinition } from "./presets.ts";
+import { loadPythonConfig, toolTimeoutS, type PythonConfig } from "../python/config.ts";
+import { sha256Text, validateScriptDefinition } from "../python/script.ts";
 
 type Db = Pick<pg.Pool, "query"> | Pick<pg.PoolClient, "query">;
 type Kind = "skill" | "prompt" | "tool" | "bundle";
 export interface ItemInput {
   kind: "skill" | "prompt" | "bundle" | "tool";
-  tool_kind?: "preset";
+  tool_kind?: "preset" | "script";
+  /** Script tools (ticket 36): the Python code and the job's wall-clock limit. */
+  code_text?: string;
+  timeout_s?: number;
   base_tool?: PresetDefinition["base_tool"];
   fixed_arguments?: Record<string, unknown>;
   input_schema?: Record<string, unknown>;
@@ -42,7 +47,7 @@ interface Identity {
 
 /** Explicit version reads include withdrawn content for history; only snapshot validation decides usability. */
 export class Library {
-  constructor(private readonly pool: pg.Pool, private readonly caps: LibraryCaps = loadLibraryCaps()) {}
+  constructor(private readonly pool: pg.Pool, private readonly caps: LibraryCaps = loadLibraryCaps(), private readonly python: PythonConfig = loadPythonConfig()) {}
 
   private async identity(db: Db, p: Principal, itemId: string, mutate = false): Promise<Identity> {
     const row = (await db.query<Identity>("SELECT * FROM library_items WHERE item_id = $1", [itemId])).rows[0];
@@ -76,7 +81,11 @@ export class Library {
     if (kind === "bundle") return { ...common, bundle_id: item_id, domain: row.domain, manifest: row.manifest, manifest_sha256: row.manifest_sha256 };
     if (kind === "skill") return { ...common, skill_id: item_id, body_md: row.body_md, text_resources: row.text_resources, allowed_tools: row.allowed_tools, rendered_bytes: row.rendered_bytes };
     if (kind === "prompt") return { ...common, prompt_id: item_id, prompt_kind: row.kind, body: row.body, variables: row.variables };
-    return { ...common, tool_id: item_id, tool_kind: row.kind, input_schema: row.input_schema, output_schema: row.output_schema, required_permission: row.required_permission, ...(row.kind === "preset" ? { base_tool: { tool_id: row.base_tool_id, version: row.base_tool_version }, fixed_arguments: row.fixed_arguments } : {}) };
+    return {
+      ...common, tool_id: item_id, tool_kind: row.kind, input_schema: row.input_schema, output_schema: row.output_schema, required_permission: row.required_permission,
+      ...(row.kind === "preset" ? { base_tool: { tool_id: row.base_tool_id, version: row.base_tool_version }, fixed_arguments: row.fixed_arguments } : {}),
+      ...(row.kind === "script" ? { code_text: row.code_text, code_sha256: row.code_sha256, ...(row.script_timeout_s !== null ? { timeout_s: row.script_timeout_s } : {}) } : {}),
+    };
   }
 
   async get(p: Principal, itemId: string, version: string) {
@@ -132,7 +141,10 @@ export class Library {
     };
     text(input.name, "name"); text(input.description, "description");
     if (!/^\d+\.\d+\.\d+$/.test(input.version)) throw validationFailed("version must be semver");
-    if (input.kind === "tool") {
+    if (input.kind === "tool" && input.tool_kind === "script") {
+      if (!/^[a-z][a-z0-9_]{2,47}$/.test(input.name) || !input.input_schema || typeof input.code_text !== "string") throw validationFailed("A script tool requires a tool name, code_text and input_schema");
+      validateScriptDefinition({ code_text: input.code_text, input_schema: input.input_schema, timeout_s: input.timeout_s }, this.python);
+    } else if (input.kind === "tool") {
       if (input.tool_kind !== "preset" || !/^[a-z][a-z0-9_]{2,47}$/.test(input.name) || !input.base_tool || !input.fixed_arguments || !input.input_schema) throw validationFailed("A preset requires a tool name, base_tool, fixed_arguments and input_schema");
     } else if (input.kind === "bundle") {
       text(input.domain, "domain");
@@ -169,7 +181,16 @@ export class Library {
     this.validate(input);
     if (input.kind !== identity.kind) throw validationFailed("A Library Item's kind cannot change");
     try {
-      if (input.kind === "tool") {
+      if (input.kind === "tool" && input.tool_kind === "script") {
+        // agent-tools.md › script: edit in its own workbench (read on file arguments is checked per call), never
+        // replayed, and the tool timeout is run_python's `tool_timeout` for the definition's job limit.
+        const jobTimeoutS = input.timeout_s ?? this.python.defaultTimeoutS;
+        await db.query(
+          `INSERT INTO tool_definitions(tool_id,version,kind,owner_workbench_id,name,description,input_schema,output_schema,required_permission,replay,timeout_ms,status,created_by,code_text,code_sha256,script_timeout_s)
+           VALUES($1,$2,'script',$3,$4,$5,$6::jsonb,'{}'::jsonb,'file.write','never',$7,'approved',$8,$9,$10,$11)`,
+          [identity.item_id,input.version,identity.owner_workbench_id,input.name,input.description,JSON.stringify(input.input_schema),toolTimeoutS(this.python, jobTimeoutS) * 1000,createdBy,input.code_text,sha256Text(input.code_text!),input.timeout_s ?? null],
+        );
+      } else if (input.kind === "tool") {
         const base = await presetBase(db, input as PresetDefinition);
         await checkPresetSimulatorParameters(db, input as PresetDefinition);
         await db.query(
@@ -226,7 +247,8 @@ export class Library {
   }
 
   async create(p: Principal, workbenchId: string | null, input: ItemInput) {
-    this.validate(input);
+    // Authorised before the definition is looked at: a refused author never makes the server compile their schema.
+    // The definition is validated once, by insertVersion, inside the transaction (a refusal rolls the identity back).
     if (workbenchId) await authorize(this.pool, p.id, workbenchId, "library.write");
     else if (!p.is_platform_admin) throw forbidden("Platform Admin only");
     return inTransaction(this.pool, async (tx) => {
@@ -253,7 +275,7 @@ export class Library {
       if (source.owner_workbench_id && source.owner_workbench_id !== workbenchId) throw notFound();
       await this.checkVersionVisibility(tx, p, source, version, workbenchId);
       const content = await this.readVersion(tx, source, version);
-      if (source.kind !== "skill" && source.kind !== "prompt" && !(source.kind === "tool" && "tool_kind" in content && content.tool_kind === "preset")) throw validationFailed("Only skills, prompts and preset tools can be forked here");
+      if (source.kind !== "skill" && source.kind !== "prompt" && !(source.kind === "tool" && "tool_kind" in content && (content.tool_kind === "preset" || content.tool_kind === "script"))) throw validationFailed("Only skills, prompts, preset and script tools can be forked here");
       if (content.status !== "approved") throw validationFailed("Cannot fork a withdrawn version");
       await this.quota(tx, workbenchId);
       const identity: Identity = { item_id: `${source.kind === "skill" ? "ws" : source.kind === "tool" ? "wt" : "wp"}_${uuidv7().replace(/-/g, "")}`, kind: source.kind, owner_workbench_id: workbenchId, forked_from: { item_id: itemId, version } };
@@ -305,6 +327,7 @@ function seedContent(v: Record<string, unknown>) {
   const common = { kind: v.kind, name: v.name, description: v.description, version: v.version };
   if (v.kind === "skill") return { ...common, body_md: v.body_md, text_resources: v.text_resources ?? {}, allowed_tools: v.allowed_tools ?? [] };
   if (v.kind === "prompt") return { ...common, prompt_kind: v.prompt_kind, body: v.body, variables: v.variables ?? [] };
+  if (v.kind === "tool" && v.tool_kind === "script") return { ...common, tool_kind: v.tool_kind, code_text: v.code_text, input_schema: v.input_schema, timeout_s: v.timeout_s ?? null };
   if (v.kind === "tool") return { ...common, tool_kind: v.tool_kind, base_tool: v.base_tool, fixed_arguments: v.fixed_arguments, input_schema: v.input_schema };
   return { ...common, domain: v.domain, manifest: v.manifest };
 }

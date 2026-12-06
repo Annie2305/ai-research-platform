@@ -245,6 +245,44 @@ describe("runAgentTurn", () => {
     await expect(runAgentTurn({ ...base, transcript: [{ role: "system", content: "old", timestamp: 1 }, user("hi")] })).rejects.toThrow(/system/);
     await expect(runAgentTurn({ ...base, transcript: [] })).rejects.toThrow(/user message/);
   });
+  it("known limit (ticket 36): a call whose arguments the provider couldn't parse is refused by the agent loop, even for a self-validating tool; the tool never runs", async () => {
+    const executed: unknown[] = [];
+    const tool: PlatformTool = { ...echoTool, name: "self_checked", validatesArguments: true, execute: async (args) => { executed.push(args); return { text: "ok" }; } };
+    let step = 0;
+    const model = agentModel(scriptedModel(), createScriptedStreamFn((): ScriptedResponse => (++step === 1
+      ? { content: [{ type: "toolCall", id: "c1", name: "self_checked", arguments: {}, argumentsError: "Unexpected end of JSON input" }] }
+      : { content: [{ type: "text", text: "done" }] })));
+    const { sink, calls } = recordingSink();
+    await runAgentTurn({ sessionId: "s-parse", model, systemPrompt: "x", tools: [tool], transcript: [user("go")], attribution: "none", sink });
+    expect(executed).toEqual([]);
+    expect(calls.some((c) => c.startsWith("toolFinished:self_checked:failed:Invalid arguments for tool \"self_checked\": Unexpected end of JSON input"))).toBe(true);
+  });
+
+  it("a tool that validates its own arguments gets them unvalidated and uncoerced, while the model sees its schema (ticket 36)", async () => {
+    const schema = { type: "object", properties: { query: { type: "string" } }, required: ["query"], additionalProperties: false };
+    const received: unknown[] = [];
+    const declared: unknown[] = [];
+    const strict = (name: string, validatesArguments: boolean): PlatformTool => ({
+      ...echoTool, name, parameters: schema, ...(validatesArguments ? { validatesArguments } : {}),
+      execute: async (args) => { received.push([name, args]); return { text: "ok" }; },
+    });
+    let step = 0;
+    const model = agentModel(scriptedModel(), createScriptedStreamFn((r: ScriptedRequest): ScriptedResponse => {
+      for (const m of r.context.messages as { role: string; toolsAdded?: { name: string; parameters: unknown }[] }[]) if (m.role === "system" && m.toolsAdded) declared.push(...m.toolsAdded.map((t) => [t.name, t.parameters]));
+      step++;
+      if (step === 1) return { content: [
+        { type: "toolCall", id: "c1", name: "self_checked", arguments: { query: 42, extra: true } as never },
+        { type: "toolCall", id: "c2", name: "loop_checked", arguments: { query: 42, extra: true } as never },
+      ] };
+      return { content: [{ type: "text", text: "done" }] };
+    }));
+    const { sink, calls } = recordingSink();
+    await runAgentTurn({ sessionId: "s-self", model, systemPrompt: "x", tools: [strict("self_checked", true), strict("loop_checked", false)], transcript: [user("go")], attribution: "none", sink });
+    // The self-validating tool ran with exactly what the model sent; the loop refused the other before it ran.
+    expect(received).toEqual([["self_checked", { query: 42, extra: true }]]);
+    expect(calls.some((c) => c.startsWith("toolFinished:loop_checked:failed:Validation failed"))).toBe(true);
+    expect(declared).toEqual(expect.arrayContaining([["self_checked", schema], ["loop_checked", schema]]));
+  });
 });
 
 /** Structural provider validity: each assistant tool call has exactly one result before the next non-tool message. */

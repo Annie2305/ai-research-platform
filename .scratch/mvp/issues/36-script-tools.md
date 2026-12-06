@@ -4,14 +4,28 @@
 
 **Blocked by:** 27 run_python analysis workflow, 33 Library UI, 34 Seeded underfill Domain Bundle
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] An owner or editor creates a workbench-scope script tool with code, an input schema and file parameters; an admin registers a platform-scope one
-- [ ] A call produces a Python execution with the same limits, queue budget, concurrency caps, output validation and commit as `run_python`
-- [ ] The code that runs is the definition's: `code_sha256` on the execution equals the tool version's, and nothing from the model's arguments is executed as code
-- [ ] Lineage from an output names the script tool ID and version, the inputs, the agent run and the snapshot
-- [ ] File arguments are authorised for read at call time and again at job start; a revoked input fails with `access_revoked`
-- [ ] With `run_python` disabled in the snapshot, an enabled script tool works and `run_python` is blocked
-- [ ] Cancellation and timeout behave as in ticket 28
-- [ ] The handler allowlist test asserts 8 builtin handlers plus the two dispatchers
-- [ ] The Library UI can create, version and fork a script tool; the `underfill` bundle's new version includes the analysis scripts from ticket 35
+- [x] An owner or editor creates a workbench-scope script tool with code, an input schema and file parameters; an admin registers a platform-scope one
+- [x] A call produces a Python execution with the same limits, queue budget, concurrency caps, output validation and commit as `run_python`
+- [x] The code that runs is the definition's: `code_sha256` on the execution equals the tool version's, and nothing from the model's arguments is executed as code
+- [x] Lineage from an output names the script tool ID and version, the inputs, the agent run and the snapshot
+- [x] File arguments are authorised for read at call time and again at job start; a revoked input fails with `access_revoked`
+- [x] With `run_python` disabled in the snapshot, an enabled script tool works and `run_python` is blocked
+- [x] Cancellation and timeout behave as in ticket 28
+- [x] The handler allowlist test asserts 8 builtin handlers plus the two dispatchers
+- [x] The Library UI can create, version and fork a script tool; the `underfill` bundle's new version includes the analysis scripts from ticket 35
+
+## Comments
+
+**2026-12-07 (orchestrator): done after three review rounds plus a final micro-fix (same handling the Product Owner chose for 28).** Worker (Claude) implemented; a separate testing agent ran every suite; Codex `gpt-6.2-astra` reviewed read-only each round.
+
+**What was built:** a `script` Library tool kind (migration 0020: `tool_definitions.code_text`, `code_sha256`, `script_timeout_s`, checked to be set only for scripts; `sandbox_executions.args`). A call runs through the same `python_execution` job path as `run_python` (`apps/api/src/python/tool.ts` shared function): limits, queue budget, per-workbench and platform caps, output validation, one-transaction commit, cancel/timeout/interruption from 28. The executed `main.py` is always the version's `code_text` (hash checked at dispatch); model arguments reach only `/input/.platform/args.json` (Sandbox Manager contract 1.1.0, read-only, nothing else can land in `.platform`) and the file inputs they name (`x-platform-file`), authorised at call time and at job start with the run's workbench. Author schemas: JSON Schema 2020-12 compiled in short-lived Ajv instances after authorisation, own-property semantics, no coercion; `pattern`, `patternProperties`, `$ref`/`$dynamicRef`/`$recursiveRef`/anchors/`$defs`/`definitions`, `$async`, `contains`/`minContains`/`maxContains` refused; the 64 KiB argument limit is checked first; `$id`/`$schema` ignored. Script tools validate their own arguments inside `execute` (after the access check, audited as `python.execute`) via `PlatformTool.validatesArguments`. D-09 counts the schema the model receives. Library UI: create/version/fork script tools with code, schema and timeout (drafts and save footer reused). `underfill` bundle 0.2.0 adds `compare-recipes` (matches on pass + observation point, lists unmatched pairs) and `compare-experiment` (refuses an ambiguous observation label unless a pass is given; 2 percentage points on the synthetic fixture; flow speed/fill time unavailable), no fixed timeout. Platform API 0.4.19.
+
+**Evidence (testing agent, 2026-12-07, scratch copy, AC power, `SANDBOX_TESTS_REQUIRED=1`; code before the final three-line micro-fix):** typecheck and lint pass; `npm test`: api 716 / 2 skipped (live model), mock-api 74, sandbox-manager 85, web 63, agent-runtime 40; `script-tools.test.ts` 2× (24/24); five Python files together (95/95, real manager); `domain-bundles` + `domain-boundary` 14/14; `compose-python-sigkill.sh` PASS; API suite on S3 716 / 2 skipped (bucket 0 → 59 objects); mock E2E 163/163; real E2E 92/92; `script-tools-real.spec.ts --repeat-each=3` 3/3; `python-real.spec.ts --repeat-each=2` 2/2; AC-14 11/11; migration 0001–0020 smoke; `docker compose config` renders. Micro-fix (refuse `contains`-family keywords, async-validator guard before invoking, `tool_kind: null` invalid): worker ran `script-tools` + `domain-bundles` 35/35; confirmation run on the final code (testing agent, fresh copy matching the checkout): typecheck and lint pass, `npm test` api 716 / 2 skipped, mock-api 74, sandbox-manager 85, web 63, agent-runtime 40; `script-tools.test.ts` 24/24; five Python files 95/95; `domain-bundles` + `domain-boundary` 14/14; mock `library-script.spec.ts` 1/1; real `script-tools-real.spec.ts` + `library-ui-real.spec.ts` 6/6. `trail check`: word-match false positives only.
+
+**Review rounds:** round 1: authorise before compiling and no shared compiler, author regex DoS, host execution of bundle code in a test, claim scope documented, malformed-call audit, `$id` collisions, staging reservation for args, D-09 rendered schema, seeding vs stricter timeouts, same-pass comparison, coercion, marker scanner. Round 2: `$async`, `$ref` to unchecked positions, `argumentsError` (known limit), 2020-12 dialect, experiment ambiguity, own properties, dev resolver, bundle `tool_kind`, redaction note, hash-mismatch test. Round 3: confirmed; micro-fix for `maxContains` validation workload, stored async rows, `tool_kind: null`.
+
+**Decisions (orchestrator):** handler allowlist = 8 spec builtins + `mock_lookup` dev tool + dispatchers `builtin`, `preset`, `script`; `args.json` shares the 64 KiB code limit; skill text stays 0.1.0 (script descriptions carry guidance); `run_python` and presets keep Pi's coercing validation (their malformed calls aren't audited: known limit); checkbox 3 read as "the platform never executes model arguments as code" — a script whose own code interprets an argument is in scope of enabling it (documented for owners).
+
+**Known limits:** a provider-level `argumentsError` is failed by Pi before any hook (no access check/audit, no job); experiment file format is synthetic and **pending Product Owner/engineering sign-off** (recorded on ticket 35); no live-provider check that Gemini accepts the rendered script schema; double validation on the platform seeding path; the 64 KiB code size is enforced by the app, not a DB constraint; deployments must run the sandbox-manager image from the same commit (contract 1.1.0).

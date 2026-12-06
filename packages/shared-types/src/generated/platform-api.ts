@@ -319,7 +319,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** @description Owner/editor copies an authorised skill, prompt or preset tool version into a new workbench identity at version 1.0.0, recording forked_from. Builtin tools cannot be forked. No source version is changed. */
+        /** @description Owner/editor copies an authorised skill, prompt, preset or script tool version into a new workbench identity at version 1.0.0, recording forked_from. Builtin tools cannot be forked. No source version is changed. */
         post: operations["forkLibraryItem"];
         delete?: never;
         options?: never;
@@ -1341,19 +1341,20 @@ export interface components {
         LibraryItemId: string;
         /** @description Immutable semantic version; forks start at 1.0.0. */
         LibraryVersion: string;
-        LibraryItemInput: components["schemas"]["LibrarySkillInput"] | components["schemas"]["LibraryPromptInput"] | components["schemas"]["LibraryBundleInput"] | components["schemas"]["LibraryPresetInput"];
+        LibraryItemInput: components["schemas"]["LibrarySkillInput"] | components["schemas"]["LibraryPromptInput"] | components["schemas"]["LibraryBundleInput"] | components["schemas"]["LibraryToolInput"];
+        LibraryToolInput: components["schemas"]["LibraryPresetInput"] | components["schemas"]["LibraryScriptInput"];
         PresetBaseTool: {
             tool_id: string;
             version: components["schemas"]["LibraryVersion"];
         };
         /** @description Preset over one approved builtin. Fixed arguments must satisfy the base schema and are excluded from the exposed input schema. Schemas must be closed objects and retain all unfixed required fields. Narrowing supports recursive objects and arrays, matching types, tighter numeric/length/item bounds, enum/const restrictions, and unchanged pattern/uniqueItems constraints. Unsupported schema keywords are rejected conservatively. Runtime calls reject unknown properties; fixed values win on merge. */
         LibraryPresetInput: {
+            /** @constant */
+            kind: "tool";
             /**
              * @description discriminator enum property added by openapi-typescript
              * @enum {string}
              */
-            kind: "tool";
-            /** @constant */
             tool_kind: "preset";
             version: components["schemas"]["LibraryVersion"];
             name: string;
@@ -1365,6 +1366,26 @@ export interface components {
             input_schema: {
                 [key: string]: unknown;
             };
+        };
+        /** @description Script tool (ADR-023, AR-4.7; 0.4.19). A call runs code_text as a python_execution job through the run_python path (same limits, queue budget, caps, output validation and commit); the model supplies only arguments, validated against input_schema and staged read-only at /input/.platform/args.json. input_schema must be a closed object (additionalProperties false) using standard JSON Schema keywords; a top-level string property marked "x-platform-file": true takes a file version ID, authorised for read at call time and at job start and staged as /input/<property name> (the name must match [A-Za-z0-9._-]{1,128} and not be ., .. or .platform; at most 20). Malformed schemas are config_invalid. Needs Python execution enabled on the platform, not run_python in the snapshot. Permission: edit in its own workbench; replay never. */
+        LibraryScriptInput: {
+            /** @constant */
+            kind: "tool";
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            tool_kind: "script";
+            version: components["schemas"]["LibraryVersion"];
+            name: string;
+            description: string;
+            /** @description Python 3 source */
+            code_text: string;
+            input_schema: {
+                [key: string]: unknown;
+            };
+            /** @description The job's wall-clock limit (at most PYTHON_MAX_JOB_TIMEOUT_S); default: the snapshot's limits.python.job_timeout_s, else the platform default. */
+            timeout_s?: number;
         };
         LibrarySkillInput: {
             /**
@@ -1543,6 +1564,9 @@ export interface components {
             fixed_arguments?: {
                 [key: string]: unknown;
             };
+            code_text?: string;
+            code_sha256?: string;
+            timeout_s?: number;
         } & {
             /**
              * @description discriminator enum property added by openapi-typescript

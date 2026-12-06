@@ -28,7 +28,8 @@ export interface ExecutionResult {
 }
 
 export interface SandboxManagerClient {
-  create(spec: { execution_id: string; workbench_id: string; timeout_s: number }, code: string, inputs: { name: string; bytes: Buffer }[]): Promise<{ created: boolean; status: ExecutionStatus }>;
+  /** `args`: a script tool call's arguments as JSON text, staged at /input/.platform/args.json (ticket 36). */
+  create(spec: { execution_id: string; workbench_id: string; timeout_s: number }, code: string, inputs: { name: string; bytes: Buffer }[], args?: string): Promise<{ created: boolean; status: ExecutionStatus }>;
   status(id: string): Promise<ExecutionStatus>;
   cancel(id: string): Promise<ExecutionStatus>;
   /** `timeoutMs`: the whole read, bounded by what remains of the job's collection margin. */
@@ -72,11 +73,12 @@ export class HttpSandboxClient implements SandboxManagerClient {
     }
   }
 
-  async create(spec: { execution_id: string; workbench_id: string; timeout_s: number }, code: string, inputs: { name: string; bytes: Buffer }[]) {
-    // Order fixed by the contract: execution.json, main.py, then input/<as>.
+  async create(spec: { execution_id: string; workbench_id: string; timeout_s: number }, code: string, inputs: { name: string; bytes: Buffer }[], args?: string) {
+    // Order fixed by the contract: execution.json, main.py, args.json (a script tool call only), then input/<as>.
     const bundle = buildTar([
       { name: "execution.json", data: JSON.stringify(spec) },
       { name: "main.py", data: code },
+      ...(args !== undefined ? [{ name: "args.json", data: args }] : []),
       ...inputs.map((i) => ({ name: `input/${i.name}`, data: i.bytes })),
     ]);
     const res = await this.request("POST", "/v1/executions", { body: bundle, contentType: "application/x-tar", timeoutMs: this.o.uploadTimeoutMs ?? 300_000 });

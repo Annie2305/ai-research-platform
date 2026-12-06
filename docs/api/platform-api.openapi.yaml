@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: AI Research Platform API
-  version: 0.4.18
+  version: 0.4.19
   summary: Public REST and SSE API of the AI Research Platform (v1 routes).
   description: |
     Phase 0 contract for spec v0.4. The frontend (Phase 1 mocks included) and all integration tests use only this API.
@@ -44,6 +44,9 @@ info:
       `cancelJob` cover it (`python_execution_id`); `getPythonExecution` returns the execution record with its `code_text` to
       members of its workbench, and its lineage is `getPythonExecutionLineage`. Its outputs and log are file versions with
       provenance `sandbox_execution`, published on the workbench event stream like simulation outputs.
+    - Script tools (ticket 36, 0.4.19): the Library authoring routes take `tool_kind: script` (`LibraryScriptInput`) and
+      fork it; a script tool version carries its `code_text`, `code_sha256` and optional `timeout_s`. A call is a Python
+      execution whose `tool_id`/`tool_version` name the script tool and whose `code_sha256` equals the version's.
 servers:
   - url: http://localhost:8080
     description: Compose app API
@@ -371,7 +374,7 @@ paths:
     post:
       tags: [library]
       operationId: forkLibraryItem
-      description: Owner/editor copies an authorised skill, prompt or preset tool version into a new workbench identity at version 1.0.0, recording forked_from. Builtin tools cannot be forked. No source version is changed.
+      description: Owner/editor copies an authorised skill, prompt, preset or script tool version into a new workbench identity at version 1.0.0, recording forked_from. Builtin tools cannot be forked. No source version is changed.
       requestBody:
         required: true
         content: { application/json: { schema: { type: object, additionalProperties: false, required: [version], properties: { version: { $ref: "#/components/schemas/LibraryVersion" } } } } }
@@ -1199,14 +1202,23 @@ components:
         - { $ref: "#/components/schemas/LibrarySkillInput" }
         - { $ref: "#/components/schemas/LibraryPromptInput" }
         - { $ref: "#/components/schemas/LibraryBundleInput" }
-        - { $ref: "#/components/schemas/LibraryPresetInput" }
+        - { $ref: "#/components/schemas/LibraryToolInput" }
       discriminator:
         propertyName: kind
         mapping:
           skill: '#/components/schemas/LibrarySkillInput'
           prompt: '#/components/schemas/LibraryPromptInput'
           bundle: '#/components/schemas/LibraryBundleInput'
-          tool: '#/components/schemas/LibraryPresetInput'
+          tool: '#/components/schemas/LibraryToolInput'
+    LibraryToolInput:
+      oneOf:
+        - { $ref: "#/components/schemas/LibraryPresetInput" }
+        - { $ref: "#/components/schemas/LibraryScriptInput" }
+      discriminator:
+        propertyName: tool_kind
+        mapping:
+          preset: '#/components/schemas/LibraryPresetInput'
+          script: '#/components/schemas/LibraryScriptInput'
     PresetBaseTool:
       type: object
       additionalProperties: false
@@ -1233,6 +1245,28 @@ components:
         base_tool: { $ref: "#/components/schemas/PresetBaseTool" }
         fixed_arguments: { type: object, additionalProperties: true }
         input_schema: { type: object, additionalProperties: true }
+    LibraryScriptInput:
+      type: object
+      additionalProperties: false
+      required: [kind, tool_kind, version, name, description, code_text, input_schema]
+      description: >-
+        Script tool (ADR-023, AR-4.7; 0.4.19). A call runs code_text as a python_execution job through the run_python
+        path (same limits, queue budget, caps, output validation and commit); the model supplies only arguments,
+        validated against input_schema and staged read-only at /input/.platform/args.json. input_schema must be a
+        closed object (additionalProperties false) using standard JSON Schema keywords; a top-level string property
+        marked "x-platform-file": true takes a file version ID, authorised for read at call time and at job start
+        and staged as /input/<property name> (the name must match [A-Za-z0-9._-]{1,128} and not be ., .. or
+        .platform; at most 20). Malformed schemas are config_invalid. Needs Python execution enabled on the
+        platform, not run_python in the snapshot. Permission: edit in its own workbench; replay never.
+      properties:
+        kind: { type: string, const: tool }
+        tool_kind: { type: string, const: script }
+        version: { $ref: "#/components/schemas/LibraryVersion" }
+        name: { type: string, pattern: '^[a-z][a-z0-9_]{2,47}$' }
+        description: { type: string, minLength: 1, maxLength: 2000 }
+        code_text: { type: string, minLength: 1, maxLength: 65536, description: Python 3 source, UTF-8, at most 64 KiB (bytes). }
+        input_schema: { type: object, additionalProperties: true }
+        timeout_s: { type: integer, minimum: 1, description: "The job's wall-clock limit (at most PYTHON_MAX_JOB_TIMEOUT_S); default: the snapshot's limits.python.job_timeout_s, else the platform default." }
     LibrarySkillInput:
       type: object
       additionalProperties: false
@@ -1381,7 +1415,7 @@ components:
       allOf:
         - { $ref: "#/components/schemas/LibraryItemCommon" }
         - type: object
-          description: Builtin or custom tool metadata. Presets include immutable base_tool and fixed_arguments.
+          description: Builtin or custom tool metadata. Presets include immutable base_tool and fixed_arguments; script tools their code_text, code_sha256 and optional timeout_s.
           required: [tool_id, input_schema, output_schema, required_permission]
           properties:
             kind: { type: string, const: tool }
@@ -1392,6 +1426,9 @@ components:
             required_permission: { type: string }
             base_tool: { $ref: "#/components/schemas/PresetBaseTool" }
             fixed_arguments: { type: object, additionalProperties: true }
+            code_text: { type: string }
+            code_sha256: { type: string, pattern: '^[0-9a-f]{64}$' }
+            timeout_s: { type: integer, minimum: 1 }
     LibraryItemVersion:
       oneOf:
         - { $ref: "#/components/schemas/LibrarySkillVersion" }

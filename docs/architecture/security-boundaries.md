@@ -124,7 +124,7 @@ sequenceDiagram
     JW->>SM: POST /v1/executions (bundle: manifest, code, inputs), over sandbox-control, with bearer token
     SM->>SM: write inputs to per-execution staging dir (inputs/, outputs/)
     SM->>SB: create container: /input ro mount, /output quota mount, network none, limits
-    SB->>SB: python /input/.platform/main.py (writes only to /output, /work, /tmp)
+    SB->>SB: python /input/.platform/main.py (a script tool's arguments in /input/.platform/args.json, writes only to /output, /work, /tmp)
     SB-->>SM: exit (or killed: timeout, OOM, cancel)
     SM->>SM: structural validation of /output (§4.3)
     JW->>SM: GET /v1/executions/{id}/outputs

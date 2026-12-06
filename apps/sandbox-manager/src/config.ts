@@ -75,7 +75,8 @@ export interface Config {
 }
 
 /** The staging space one execution can use at most: its inputs and code, then its outputs and two logs. */
-export const reservationBytes = (l: Limits) => l.inputMaxBytes + l.codeMaxBytes + l.outputQuotaBytes + 2 * l.logMaxBytes;
+/** The most one execution can stage: inputs, main.py and a script call's args.json (each ≤ the code limit; ticket 36), outputs and two logs. */
+export const reservationBytes = (l: Limits) => l.inputMaxBytes + 2 * l.codeMaxBytes + l.outputQuotaBytes + 2 * l.logMaxBytes;
 
 export const DEFAULT_LIMITS: Limits = {
   defaultTimeoutS: 120,
@@ -260,7 +261,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   // Room for 16 executions at their largest (inputs, outputs, logs); finished results count until deleted.
   const stagingMaxBytes = positiveInt(env, "SANDBOX_STAGING_MAX_BYTES", 16 * reservationBytes(DEFAULT_LIMITS));
   if (stagingMaxBytes < reservationBytes(limits)) {
-    throw new ConfigError(`SANDBOX_STAGING_MAX_BYTES (${stagingMaxBytes}) must hold at least one execution (${reservationBytes(limits)} bytes: inputs + code + output quota + logs)`);
+    throw new ConfigError(`SANDBOX_STAGING_MAX_BYTES (${stagingMaxBytes}) must hold at least one execution (${reservationBytes(limits)} bytes: inputs + code + arguments + output quota + logs)`);
   }
   // The job-worker's one collection margin (PYTHON_COLLECTION_MARGIN_S) covers the POST (at most half of it), this
   // collection and its own download and commit (ticket 28, closing ticket 27's timeline overrun): a collection allowed

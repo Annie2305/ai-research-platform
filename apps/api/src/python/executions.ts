@@ -11,7 +11,7 @@ import { recordAudit } from "../audit/audit.ts";
 import { authorize } from "../workbench/authorization.ts";
 import { grantedFiles, grantReachesFile } from "../workbench/grants.ts";
 import type { WorkbenchEvents } from "../events/workbench-events.ts";
-import { PYTHON_CODE_MAX_BYTES, PYTHON_MAX_INPUT_BYTES, PYTHON_MAX_INPUTS } from "./config.ts";
+import { PYTHON_ARGS_MAX_BYTES, PYTHON_CODE_MAX_BYTES, PYTHON_MAX_INPUT_BYTES, PYTHON_MAX_INPUTS } from "./config.ts";
 import { LOG_NAME } from "./outputs.ts";
 
 /**
@@ -47,6 +47,11 @@ export interface CreatePythonInput {
   inputs: { version_id: string; as: string }[];
   outputFolder?: string;
   timeoutS: number;
+  /**
+   * A script tool call's validated arguments (ticket 36), staged by the job-worker at /input/.platform/args.json. Never
+   * code: the code is `code`, the tool version's `code_text`.
+   */
+  args?: Record<string, unknown>;
 }
 export interface CreatePythonContext {
   agentRunId?: string;
@@ -107,6 +112,8 @@ export class PythonExecutions {
     if (new Set(names).size !== names.length) throw validationFailed("Input names (`as`) must be unique", { field: "inputs" });
     if (input.outputFolder !== undefined && pathSegments(input.outputFolder).length === 0) throw validationFailed("output_folder must name a folder, not the workbench root", { field: "output_folder" });
     if (!Number.isSafeInteger(input.timeoutS) || input.timeoutS < 1) throw validationFailed("timeout_s must be a positive integer", { field: "timeout_s" });
+    const argsText = input.args === undefined ? undefined : JSON.stringify(input.args);
+    if (argsText !== undefined && Buffer.byteLength(argsText, "utf8") > PYTHON_ARGS_MAX_BYTES) throw new ApiProblem(413, "payload_too_large", `The arguments are larger than ${PYTHON_ARGS_MAX_BYTES} bytes`, { field: "arguments" });
 
     const key = context.agentRunId && context.toolCallId ? `run_python:${context.agentRunId}:${context.toolCallId}` : null;
     const existing = async (db: Db) => key ? (await db.query<{ id: string; job_id: string; workbench_id: string }>(
@@ -144,9 +151,9 @@ export class PythonExecutions {
         await tx.query(`INSERT INTO jobs(id, workbench_id, type, status, payload, max_attempts, created_by_user, agent_run_id, tool_execution_id, request_id, idempotency_key, idempotency_expires_at)
           VALUES ($1, $2, 'python_execution', 'queued', $3::jsonb, 1, $4, $5, $6, $7, $8, CASE WHEN $8::text IS NULL THEN NULL ELSE now() + interval '24 hours' END)`,
         [jobId, wb, JSON.stringify({ python_execution_id: id }), user, context.agentRunId ?? null, context.toolExecutionId ?? null, requestId, key]);
-        await tx.query(`INSERT INTO sandbox_executions(id, job_id, workbench_id, tool_execution_id, tool_id, tool_version, code_text, code_sha256, limits, output_folder, status)
-          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10, 'queued')`,
-        [id, jobId, wb, context.toolExecutionId ?? null, context.toolId ?? PYTHON_TOOL_ID, context.toolVersion ?? "1.0.0", input.code, sha256(input.code), JSON.stringify({ timeout_s: input.timeoutS }), outputFolder]);
+        await tx.query(`INSERT INTO sandbox_executions(id, job_id, workbench_id, tool_execution_id, tool_id, tool_version, code_text, code_sha256, limits, output_folder, status, args)
+          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10, 'queued', $11::jsonb)`,
+        [id, jobId, wb, context.toolExecutionId ?? null, context.toolId ?? PYTHON_TOOL_ID, context.toolVersion ?? "1.0.0", input.code, sha256(input.code), JSON.stringify({ timeout_s: input.timeoutS }), outputFolder, argsText ?? null]);
         if (pinned.length) {
           await tx.query(`INSERT INTO sandbox_execution_inputs(sandbox_execution_id, file_version_id, mount_name, sha256) SELECT $1, * FROM unnest($2::uuid[], $3::text[], $4::text[])`,
             [id, pinned.map(p => p.version_id), pinned.map(p => p.as), pinned.map(p => p.sha256)]);

@@ -190,10 +190,14 @@ These are data, not code. Each one becomes a pi-agent-core `AgentTool` whose `na
 ### `script` tools
 
 - **Definition:** `{ code_text (UTF-8, <= 64 KiB), input_schema, timeout_s? }`. In `input_schema`, a property marked `"x-platform-file": true` takes a file **version ID**.
+  - `input_schema` is a closed object (`additionalProperties: false`) in JSON Schema 2020-12; the file marker is allowed only on a top-level `type: "string"` property whose name is a valid mount name (`[A-Za-z0-9._-]{1,128}`, not `.`, `..` or `.platform`), at most 20. Anything else is `config_invalid` at registration (ticket 36).
+  - `timeout_s` is the job's wall-clock limit (at most `PYTHON_MAX_JOB_TIMEOUT_S`); without it, the snapshot's `limits.python.job_timeout_s`, else the default. The output folder is always the default one.
+  - `pattern`, `patternProperties`, `contains`, `minContains`, `maxContains`, `$async`, `$ref`/`$dynamicRef`, anchors, `$defs` and `definitions` are refused (no author regular expression is evaluated, validation is synchronous, and subschemas are written in place); `$id` and `$schema` are ignored. Only an argument object's own properties count.
+  - The model sees the schema with the marker replaced by a description note. The arguments are validated by the dispatcher after the access check, without coercion, and must be at most 64 KiB as JSON.
 - **Call:** runs as a `python_execution` job through the same steps as [`run_python`](#run_python):
-  - the validated arguments are staged as `/input/.platform/args.json`;
+  - the validated arguments are staged as `/input/.platform/args.json` (read-only, next to the code; `.platform` is reserved, so no input can take that name);
   - each file property is authorised (read) and staged as `/input/<property name>`;
-  - the code is the definition's `code_text`, never text from the model;
+  - the executed `main.py` is always the definition's `code_text`; the model's arguments reach only `args.json` and the file inputs they name. What the script's own code does with an argument is the author's choice: if it interprets an argument as code, enabling the script lets the model supply that code, so an owner should review a script before enabling it;
   - limits, queue budget, concurrency caps, cancellation, output validation and commit are `run_python`'s.
 - **Output:** the `run_python` output shape.
 - **Lineage:** as for `run_python`. The `sandbox_executions` row records the script tool's `tool_id` and `tool_version`, and `code_sha256` equals the definition's.

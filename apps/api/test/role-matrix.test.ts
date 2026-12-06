@@ -494,7 +494,9 @@ const toolEvents = async (runId: string, toolCallId: string) =>
 describe("role matrix: every registered tool (ADR-007)", () => {
   it("has an entry for every builtin handler, and the dispatchers are the closed set", () => {
     expect(Object.keys(TOOL_CASES).sort()).toEqual([...BUILTIN_HANDLER_IDS].sort());
-    expect([...TOOL_DISPATCHERS].sort()).toEqual(["builtin", "preset"]);
+    // The 8 builtin handlers (plus the development mock_lookup, in TOOL_CASES too) and the preset and script dispatchers
+    // (I-1). Script tools are checked per call like run_python (`file.write`): script-tools.test.ts.
+    expect([...TOOL_DISPATCHERS].sort()).toEqual(["builtin", "preset", "script"]);
   });
 
   for (const toolId of BUILTIN_HANDLER_IDS) {

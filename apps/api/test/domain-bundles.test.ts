@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { cpSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -26,6 +27,7 @@ import { SimulationWorker } from "../src/simulation/worker.ts";
 import { createDatabase, dropDatabase, freePort } from "../scripts/local-postgres.ts";
 import { call, startServer, unique, waitFor, type TestServer } from "./helpers.ts";
 import { SIMULATOR_DIR, startMockSimulator, type MockSimulatorProcess } from "./mock-simulator.ts";
+import { PYTHON_DEFAULTS } from "../src/python/config.ts";
 
 /**
  * Ticket 34 (PR-2.10, AC-19, AC-20 preset parts; ADR-023, ADR-024): the built-in Domain Bundle seeded from
@@ -36,9 +38,12 @@ import { SIMULATOR_DIR, startMockSimulator, type MockSimulatorProcess } from "./
 
 const TOKEN = "arp-test-simulator-token-34";
 const FIXTURES = join(SIMULATOR_DIR, "fixtures/inputs");
-const BUNDLE = { bundle_id: "underfill", version: "0.1.0" };
+// 0.2.0 (ticket 36) adds the analysis script tools; 0.1.0 had the presets only.
+const BUNDLE = { bundle_id: "underfill", version: "0.2.0" };
 const QUICK = "underfill_quick_preview";
 const DETAILED = "underfill_detailed_run";
+const COMPARE_RECIPES = "underfill_compare_recipes";
+const COMPARE_EXPERIMENT = "underfill_compare_experiment";
 const policy = { development: true, allowedOrigins: null };
 
 let s: TestServer;
@@ -128,7 +133,7 @@ describe("seeded built-in Domain Bundle (ticket 34, PR-2.10)", () => {
     expect(items.map((i) => `${i.input.kind} ${i.item_id}`)).toEqual([
       "skill underfill-simulation-workflows",
       "prompt underfill-system", "prompt underfill-run-recipe", "prompt underfill-compare-recipes", "prompt underfill-compare-experiment",
-      `tool ${QUICK}`, `tool ${DETAILED}`,
+      `tool ${QUICK}`, `tool ${DETAILED}`, `tool ${COMPARE_RECIPES}`, `tool ${COMPARE_EXPERIMENT}`,
       "bundle underfill",
     ]);
     // Placeholder content until ticket 35: clearly marked, and on 0.x versions.
@@ -148,13 +153,35 @@ describe("seeded built-in Domain Bundle (ticket 34, PR-2.10)", () => {
     expect(before.items.map((r) => [r.item_id, r.owner_workbench_id, r.created_by])).toEqual(SEEDED_IDS.slice().sort().map((id) => [id, null, null]));
     expect(before.bundles).toHaveLength(1);
     expect(before.tools.map((r) => [r.tool_id, r.kind, r.base_tool_id, r.fixed_arguments])).toEqual([
+      [COMPARE_EXPERIMENT, "script", null, null],
+      [COMPARE_RECIPES, "script", null, null],
       [DETAILED, "preset", "run_simulation", { parameters: { detail: "detailed" } }],
       [QUICK, "preset", "run_simulation", { parameters: { detail: "summary" } }],
     ]);
+    // The scripts' code is the bundle's .py files, exactly (code_sha256 of the file's bytes).
+    for (const [id, file] of [[COMPARE_RECIPES, "compare-recipes.py"], [COMPARE_EXPERIMENT, "compare-experiment.py"]]) {
+      const code = readFileSync(join(DOMAIN_BUNDLES_DIR, "underfill/scripts", file!), "utf8");
+      expect(before.tools.find((r) => r.tool_id === id)).toMatchObject({ code_text: code, code_sha256: createHash("sha256").update(code).digest("hex"), required_permission: "file.write", replay: "never", script_timeout_s: null });
+    }
+    // The code is run in the real sandbox by python-sandbox.test.ts; here only parsed (no Library code runs on the host).
 
     const again = await seedDomainBundles(s.pool);
     expect(again).toEqual({ inserted: [], unchanged: first.inserted });
     expect(await seededRows()).toEqual(before);
+  });
+
+  it("seeds the script tools on a deployment with a stricter job timeout: they inherit the deployment's limit (review round 1)", async () => {
+    const dir = renamedCopy(`tm${Math.random().toString(36).slice(2, 8)}`);
+    try {
+      const strict = new Library(s.pool, undefined, { ...PYTHON_DEFAULTS, maxTimeoutS: 30, defaultTimeoutS: 30 });
+      const result = await seedDomainBundles(s.pool, dir, strict);
+      const scripts = loadDomainBundles(dir).filter((i) => i.input.kind === "tool" && i.input.tool_kind === "script");
+      expect(scripts).toHaveLength(2);
+      for (const { item_id, input } of scripts) {
+        expect(input.timeout_s).toBeUndefined();
+        expect(result.inserted).toContain(`tool ${item_id} ${input.version}`);
+      }
+    } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
   it("serialises concurrent seeds (several job-workers): one inserts, the other finds every version unchanged", async () => {
@@ -175,12 +202,12 @@ describe("seeded built-in Domain Bundle (ticket 34, PR-2.10)", () => {
     } finally { rmSync(changed, { recursive: true, force: true }); }
     // A new bundle version whose new preset fixes a parameter the simulator's schema rejects: nothing of it is kept.
     const invalid = bundleCopy((file) => {
-      file.skills[0].version = "0.2.0";
-      file.tools[0].version = "0.2.0";
+      file.skills[0].version = "0.3.0";
+      file.tools[0].version = "0.3.0";
       file.tools[0].fixed_arguments = { parameters: { detail: "everything" } };
-      file.bundle.version = "0.2.0";
-      file.bundle.manifest.skills[0].version = "0.2.0";
-      file.bundle.manifest.tools.find((t: any) => t.tool_id === QUICK).version = "0.2.0";
+      file.bundle.version = "0.3.0";
+      file.bundle.manifest.skills[0].version = "0.3.0";
+      file.bundle.manifest.tools.find((t: any) => t.tool_id === QUICK).version = "0.3.0";
     });
     try {
       const error = await seedDomainBundles(s.pool, invalid).catch((e) => e);
@@ -261,6 +288,10 @@ describe("seeding gates and input checks (ticket 34 review)", () => {
       [(file) => { file.tools[0].timeout_ms = 1; }, /tool underfill_quick_preview doesn't match the Library registration schema: .*must NOT have additional properties/],
       [(file) => { file.prompts[0].variables = "none"; }, /prompt underfill-system doesn't match the Library registration schema: .*\/variables must be array/],
       [(file) => { file.skills[0].allowed_tools = ["Not A Tool"]; }, /skill underfill-simulation-workflows doesn't match the Library registration schema: .*\/allowed_tools\/0 must match pattern/],
+      [(file) => { file.tools.find((t: any) => t.tool_id === COMPARE_RECIPES).timeout_s = 0; }, /tool underfill_compare_recipes doesn't match the Library registration schema: .*\/timeout_s must be >= 1/],
+      // tool_kind defaults to preset only when absent; an unknown explicit kind fails (review round 2).
+      [(file) => { file.tools[0].tool_kind = "builtin"; }, /tool underfill_quick_preview: unknown tool_kind "builtin"/],
+      [(file) => { file.tools[0].tool_kind = null; }, /tool underfill_quick_preview: unknown tool_kind null/],
     ];
     for (const [edit, problem] of cases) {
       const dir = bundleCopy(edit);
@@ -348,7 +379,7 @@ describe("AC-19: applying the seeded bundle to a fresh workbench (ticket 34)", (
     await seedDomainBundles(s.pool);
     const w = await workbench();
     const listed = (await req("GET", `/workbenches/${w.id}/library/items`, { as: w.as })).json.items;
-    expect(listed.find((i: any) => i.item_id === "underfill")).toMatchObject({ kind: "bundle", scope: "platform", domain: "underfill", version: "0.1.0", status: "approved" });
+    expect(listed.find((i: any) => i.item_id === "underfill")).toMatchObject({ kind: "bundle", scope: "platform", domain: "underfill", version: "0.2.0", status: "approved" });
     const applied = await apply(w);
     expect(applied.status, JSON.stringify(applied.json)).toBe(200);
     expect(applied.json.base_etag).toBe('"0"');
@@ -357,7 +388,7 @@ describe("AC-19: applying the seeded bundle to a fresh workbench (ticket 34)", (
     const snapshot = saved.json.snapshot;
     expect(snapshot.schema).toBe("agent-config-snapshot/2");
     expect(snapshot.bundles).toEqual([{ ...BUNDLE, customised: false }]);
-    expect(snapshot.tools.map((t: any) => t.tool_id).sort()).toEqual(["get_simulation_results", "get_simulation_status", "list_files", "read_file", "search_files", DETAILED, QUICK, "write_file"].sort());
+    expect(snapshot.tools.map((t: any) => t.tool_id).sort()).toEqual(["get_simulation_results", "get_simulation_status", "list_files", "read_file", "search_files", DETAILED, QUICK, COMPARE_RECIPES, COMPARE_EXPERIMENT, "write_file"].sort());
     expect(snapshot.skills.map((k: any) => k.skill_id)).toEqual(["underfill-simulation-workflows"]);
     expect(snapshot.prompts.map((p: any) => [p.prompt_id, p.kind])).toEqual([
       ["underfill-system", "system"], ["underfill-run-recipe", "message"], ["underfill-compare-recipes", "message"], ["underfill-compare-experiment", "message"],

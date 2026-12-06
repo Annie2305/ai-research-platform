@@ -33,6 +33,8 @@ export const PYTHON_DEFAULTS: PythonConfig = {
 
 /** Code larger than this is refused before anything is recorded (agent-tools.md: ≤ 64 KiB; `SANDBOX_CODE_MAX_BYTES`). */
 export const PYTHON_CODE_MAX_BYTES = 64 * 1024;
+/** A script tool call's arguments file (`/input/.platform/args.json`): the manager takes it within its code limit. */
+export const PYTHON_ARGS_MAX_BYTES = PYTHON_CODE_MAX_BYTES;
 /** agent-tools.md input constraints: at most 20 inputs, 256 MiB in total. */
 export const PYTHON_MAX_INPUTS = 20;
 export const PYTHON_MAX_INPUT_BYTES = 256 * 1024 * 1024;

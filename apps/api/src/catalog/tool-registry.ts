@@ -12,18 +12,22 @@ import type { Redis } from "ioredis";
 import { WorkbenchEvents } from "../events/workbench-events.ts";
 import { recordAudit, type AuditOutcome } from "../audit/audit.ts";
 import { isDenial } from "../errors.ts";
+import { scriptTool, type ScriptRow } from "../python/script.ts";
 
 interface Context { userId: string; workbenchId: string; runId?: string; verifiedVersions?: Set<string> }
 /** What `run_python` needs beyond the run's identity (ticket 27): its configuration, the snapshot's timeout, Redis. */
 export interface PythonOptions { config?: PythonConfig; snapshotTimeoutS?: number; redis?: Redis; pollMs?: number }
 type Db = pg.Pool;
-type ToolRow = PresetRow & { tool_id: string; version: string; kind: string; name: string; description: string; required_permission: WorkbenchAction; status: string; owner_workbench_id: string | null };
+type ToolRow = PresetRow & ScriptRow & { tool_id: string; version: string; kind: string; name: string; description: string; required_permission: WorkbenchAction; status: string; owner_workbench_id: string | null };
 
 /**
  * Tools whose calls are audited whatever their outcome (AR-13.4, AR-4.1 audit metadata). Every other tool records an
  * event only when authorisation refuses a call.
  */
 export const AUDITED_TOOLS: Readonly<Record<string, string>> = Object.freeze({ run_simulation: "simulation.submit", run_python: "python.execute" });
+/** Every script tool call runs Python, so it is audited as `run_python` is (its success inside `PythonExecutions.create`). */
+const SCRIPT_AUDIT_ACTION = "python.execute";
+const auditActionOf = (row: Pick<ToolRow, "tool_id" | "kind">) => row.kind === "script" ? SCRIPT_AUDIT_ACTION : AUDITED_TOOLS[row.tool_id];
 
 /** Never fails the call: a tool whose effect committed must not report an error because its audit insert failed. */
 async function auditToolCall(db: Db, context: Context, toolId: string, toolCallId: string, outcome: AuditOutcome, action: string, result?: Record<string, unknown>, code?: string): Promise<void> {
@@ -52,7 +56,7 @@ async function checkCall(db: Db, context: Context, row: ToolRow, toolCallId: str
     await authorize(db, context.userId, context.workbenchId, "agent.run");
     await authorize(db, context.userId, context.workbenchId, row.required_permission);
   } catch (e) {
-    if (isDenial(e)) await auditToolCall(db, context, row.tool_id, toolCallId, "denied", AUDITED_TOOLS[row.tool_id] ?? "authorization.denied", undefined, (e as { code: string }).code);
+    if (isDenial(e)) await auditToolCall(db, context, row.tool_id, toolCallId, "denied", auditActionOf(row) ?? "authorization.denied", undefined, (e as { code: string }).code);
     throw e;
   }
 }
@@ -65,7 +69,7 @@ async function checkCall(db: Db, context: Context, row: ToolRow, toolCallId: str
  * ended (a timeout, a cancel) is on the execution record, not a second audit event.
  */
 function audited(db: Db, context: Context, row: ToolRow, tool: PlatformTool): PlatformTool["execute"] {
-  const action = AUDITED_TOOLS[row.tool_id];
+  const action = auditActionOf(row);
   return async (args, ctx) => {
     if (!action) return tool.execute(args, ctx);
     let result: Awaited<ReturnType<typeof tool.execute>>;
@@ -90,14 +94,20 @@ function audited(db: Db, context: Context, row: ToolRow, tool: PlatformTool): Pl
   };
 }
 
-// Dispatchers are platform code; Library data cannot register a handler. Script arrives with the Phase 5 sandbox.
+/** The Python path's context for one run (`run_python` and script tools). */
+function pythonContextFor(db: Db, context: Context, python: PythonOptions | undefined) {
+  return {
+    executions: new PythonExecutions(db, python?.redis ? { redis: python.redis, events: new WorkbenchEvents(python.redis) } : {}), files: new Files(db), pool: db, config: python?.config ?? loadPythonConfig(), ...context,
+    ...(python?.snapshotTimeoutS !== undefined ? { snapshotTimeoutS: python.snapshotTimeoutS } : {}), ...(python?.redis ? { redis: python.redis } : {}), ...(python?.pollMs ? { pollMs: python.pollMs } : {}),
+  };
+}
+
+// Dispatchers are platform code; Library data cannot register a handler (I-1: the 8 builtin handlers, one preset and
+// one script dispatcher).
 const HANDLERS = Object.freeze({
   builtin: async (db: Db, row: ToolRow, context: Context, options: BuiltinToolOptions & { python?: PythonOptions }): Promise<PlatformTool> => {
     const { python, ...builtinOptions } = options;
-    const pythonContext = {
-      executions: new PythonExecutions(db, python?.redis ? { redis: python.redis, events: new WorkbenchEvents(python.redis) } : {}), files: new Files(db), pool: db, config: python?.config ?? loadPythonConfig(), ...context,
-      ...(python?.snapshotTimeoutS !== undefined ? { snapshotTimeoutS: python.snapshotTimeoutS } : {}), ...(python?.redis ? { redis: python.redis } : {}), ...(python?.pollMs ? { pollMs: python.pollMs } : {}),
-    };
+    const pythonContext = pythonContextFor(db, context, python);
     const tool = builtinTool(row.tool_id, row.version, { ...builtinOptions, fileContext: { files: new Files(db), ...context }, simulationContext: { simulations: new Simulations(db), pool: db, ...context }, pythonContext });
     if (!tool) throw new RunConfigError(`tool ${row.tool_id} ${row.version} has no builtin handler`);
     const run = audited(db, context, row, tool);
@@ -129,6 +139,17 @@ const HANDLERS = Object.freeze({
         return tool.execute(merged, ctx); // the builtin checks again: a role change in between still applies
       },
     };
+  },
+  // ADR-023, AR-4.7: the definition's code runs as a python_execution job through the run_python path. It needs Python
+  // execution enabled on the platform (`tool_disabled` otherwise), not `run_python` in the snapshot.
+  script: async (db: Db, row: ToolRow, context: Context, options: BuiltinToolOptions & { python?: PythonOptions }): Promise<PlatformTool> => {
+    const tool = scriptTool(row, pythonContextFor(db, context, options.python));
+    const run = audited(db, context, row, tool);
+    return { ...tool, toolId: row.tool_id, execute: async (args, ctx) => {
+      // Authorised (agent.run, then edit in this workbench) before the arguments are looked at (ticket 24).
+      await checkCall(db, context, row, ctx.toolCallId);
+      return run(args, ctx);
+    } };
   },
 });
 

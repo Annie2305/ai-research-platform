@@ -1,5 +1,5 @@
 import { Ajv } from "ajv";
-import type { PlatformTool } from "@arp/agent-runtime";
+import type { PlatformTool, PlatformToolResult } from "@arp/agent-runtime";
 import type { Redis } from "ioredis";
 import type pg from "pg";
 import { ApiProblem, isDenial } from "../errors.ts";
@@ -67,47 +67,78 @@ export function pythonTool(context?: PythonToolContext): PlatformTool {
         invocation.signal?.throwIfAborted();
         if (!validate(args)) throw new ApiProblem(422, "validation_failed", "Invalid run_python arguments");
         if (!context) throw new Error("Python tool context missing");
-        const { config, executions, userId: user, workbenchId: wb } = context;
-        if (!config.enabled) return problem("tool_disabled", "Python execution is disabled on this platform.");
-        const timeoutS = (args.timeout_s as number | undefined) ?? context.snapshotTimeoutS ?? config.defaultTimeoutS;
-        if (timeoutS > config.maxTimeoutS) throw new ApiProblem(422, "validation_failed", `timeout_s must be at most ${config.maxTimeoutS}`, { field: "timeout_s" });
-        const outputFolder = args.output_folder as string | undefined;
-        // The output folder must be this workbench's own, never a shared one (agent-tools.md input constraints).
-        if (outputFolder !== undefined && await context.files.listSharedPath(user, wb, outputFolder)) throw new ApiProblem(403, "forbidden", "output_folder is a folder shared with this workbench (read-only)", { field: "output_folder" });
-        const toolExecutionId = context.runId
-          ? (await context.pool.query<{ id: string }>("SELECT id FROM tool_executions WHERE agent_run_id = $1 AND tool_call_id = $2", [context.runId, invocation.toolCallId])).rows[0]?.id
-          : undefined;
-        const execution = await executions.create(user, {
-          workbenchId: wb, code: args.code as string, inputs: (args.inputs as { version_id: string; as: string }[] | undefined) ?? [], timeoutS,
-          ...(outputFolder !== undefined ? { outputFolder } : {}),
-        }, { ...(context.runId ? { agentRunId: context.runId } : {}), ...(toolExecutionId ? { toolExecutionId } : {}), toolCallId: invocation.toolCallId, toolId: PYTHON_TOOL_ID, toolVersion: "1.0.0" });
-
-        // The job-worker's deadline is the same sum counted from the job's creation, a moment after this call began; the
-        // grace keeps the tool from giving up first.
-        const ended = await waitForJob(context, execution.job_id, toolTimeoutS(config, timeoutS) * 1000 + TOOL_GRACE_MS, invocation.signal);
-        if (ended === "aborted") {
-          // ADR-022: the run was cancelled. The job-worker cancels the sandbox and commits only the log.
-          await executions.requestCancel(execution.job_id);
-          const settled = await waitForJob(context, execution.job_id, config.cancelGraceS * 1000);
-          const output = settled === "terminal" ? await executions.toolOutput(execution.id) : undefined;
-          return { text: JSON.stringify({ code: "cancelled", message: "The run was cancelled; the Python execution was cancelled.", ...(output ? { execution: output } : { execution_id: execution.id, job_id: execution.job_id }) }), isError: true, details: { code: "cancelled", execution_id: execution.id } };
-        }
-        if (ended === "timeout") {
-          // Never expected: tool_timeout exceeds every budget of the job. An internal fault; the job is stopped.
-          await executions.requestCancel(execution.job_id);
-          return problem("internal", "The Python execution didn't finish within the tool timeout; it was cancelled.", { execution_id: execution.id });
-        }
-        const output: PythonToolOutput = await executions.toolOutput(execution.id);
-        const isError = output.failure_code !== null && ERROR_FAILURES.has(output.failure_code);
-        return { text: JSON.stringify(output), details: { ...(isError ? { code: output.failure_code } : {}), ...output }, ...(isError ? { isError: true } : {}) };
+        return await runPythonExecution(context, {
+          code: args.code as string, inputs: (args.inputs as { version_id: string; as: string }[] | undefined) ?? [],
+          ...(args.timeout_s !== undefined ? { timeoutS: args.timeout_s as number } : {}),
+          ...(args.output_folder !== undefined ? { outputFolder: args.output_folder as string } : {}),
+          toolId: PYTHON_TOOL_ID, toolVersion: "1.0.0",
+        }, invocation);
       } catch (error) {
-        // `denied`: an authorisation denial (a foreign input no grant reaches, a shared output folder), audited as one.
-        if (error instanceof ApiProblem) return { text: JSON.stringify({ code: error.code, message: error.message, ...(error.details ? { details: error.details } : {}) }), isError: true, details: { code: error.code, ...(isDenial(error) ? { denied: true } : {}) } };
-        if (invocation.signal?.aborted) throw error;
-        return problem("internal", "Python execution failed");
+        return pythonToolError(error, invocation);
       }
     },
   };
+}
+
+/** What one call runs: `run_python`'s arguments, or a script tool's code and its staged arguments (ticket 36). */
+export interface PythonCallRequest {
+  code: string;
+  inputs: { version_id: string; as: string }[];
+  /** The call's (or the script definition's) limit; else the snapshot's, else the platform default. */
+  timeoutS?: number;
+  outputFolder?: string;
+  /** A script tool call's validated arguments, staged at /input/.platform/args.json. */
+  args?: Record<string, unknown>;
+  toolId: string;
+  toolVersion: string;
+}
+
+/**
+ * The shared path of `run_python` and every script tool (agent-tools.md › script tools: "the same steps as
+ * run_python"): limits, the output folder check, recording the execution, waiting for the job and the result shape.
+ * Throws `ApiProblem` for a refusal (the caller turns it into a result with `pythonToolError`).
+ */
+export async function runPythonExecution(context: PythonToolContext, request: PythonCallRequest, invocation: { toolCallId: string; signal: AbortSignal | undefined }): Promise<PlatformToolResult> {
+  const { config, executions, userId: user, workbenchId: wb } = context;
+  if (!config.enabled) return problem("tool_disabled", "Python execution is disabled on this platform.");
+  const timeoutS = request.timeoutS ?? context.snapshotTimeoutS ?? config.defaultTimeoutS;
+  if (timeoutS > config.maxTimeoutS) throw new ApiProblem(422, "validation_failed", `timeout_s must be at most ${config.maxTimeoutS}`, { field: "timeout_s" });
+  const outputFolder = request.outputFolder;
+  // The output folder must be this workbench's own, never a shared one (agent-tools.md input constraints).
+  if (outputFolder !== undefined && await context.files.listSharedPath(user, wb, outputFolder)) throw new ApiProblem(403, "forbidden", "output_folder is a folder shared with this workbench (read-only)", { field: "output_folder" });
+  const toolExecutionId = context.runId
+    ? (await context.pool.query<{ id: string }>("SELECT id FROM tool_executions WHERE agent_run_id = $1 AND tool_call_id = $2", [context.runId, invocation.toolCallId])).rows[0]?.id
+    : undefined;
+  const execution = await executions.create(user, {
+    workbenchId: wb, code: request.code, inputs: request.inputs, timeoutS,
+    ...(outputFolder !== undefined ? { outputFolder } : {}), ...(request.args !== undefined ? { args: request.args } : {}),
+  }, { ...(context.runId ? { agentRunId: context.runId } : {}), ...(toolExecutionId ? { toolExecutionId } : {}), toolCallId: invocation.toolCallId, toolId: request.toolId, toolVersion: request.toolVersion });
+
+  // The job-worker's deadline is the same sum counted from the job's creation, a moment after this call began; the
+  // grace keeps the tool from giving up first.
+  const ended = await waitForJob(context, execution.job_id, toolTimeoutS(config, timeoutS) * 1000 + TOOL_GRACE_MS, invocation.signal);
+  if (ended === "aborted") {
+    // ADR-022: the run was cancelled. The job-worker cancels the sandbox and commits only the log.
+    await executions.requestCancel(execution.job_id);
+    const settled = await waitForJob(context, execution.job_id, config.cancelGraceS * 1000);
+    const output = settled === "terminal" ? await executions.toolOutput(execution.id) : undefined;
+    return { text: JSON.stringify({ code: "cancelled", message: "The run was cancelled; the Python execution was cancelled.", ...(output ? { execution: output } : { execution_id: execution.id, job_id: execution.job_id }) }), isError: true, details: { code: "cancelled", execution_id: execution.id } };
+  }
+  if (ended === "timeout") {
+    // Never expected: tool_timeout exceeds every budget of the job. An internal fault; the job is stopped.
+    await executions.requestCancel(execution.job_id);
+    return problem("internal", "The Python execution didn't finish within the tool timeout; it was cancelled.", { execution_id: execution.id });
+  }
+  const output: PythonToolOutput = await executions.toolOutput(execution.id);
+  const isError = output.failure_code !== null && ERROR_FAILURES.has(output.failure_code);
+  return { text: JSON.stringify(output), details: { ...(isError ? { code: output.failure_code } : {}), ...output }, ...(isError ? { isError: true } : {}) };
+}
+
+/** A refusal or failure as the model's result. `denied`: an authorisation denial (a foreign input no grant reaches, a shared output folder), audited as one. */
+export function pythonToolError(error: unknown, invocation: { signal: AbortSignal | undefined }): PlatformToolResult {
+  if (error instanceof ApiProblem) return { text: JSON.stringify({ code: error.code, message: error.message, ...(error.details ? { details: error.details } : {}) }), isError: true, details: { code: error.code, ...(isDenial(error) ? { denied: true } : {}) } };
+  if (invocation.signal?.aborted) throw error;
+  return problem("internal", "Python execution failed");
 }
 
 /**

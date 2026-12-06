@@ -40,6 +40,12 @@ export interface DevelopmentModelOptions {
    * with fixed code (`DEVELOPMENT_ANALYSIS_CODE`: summary.csv, plot.png, report.md), then answers from the result.
    */
   pythonToolName?: string;
+  /**
+   * With `readToolName`, a script tool (ticket 36) whose only required argument is one file parameter: after reading an
+   * attachment the script calls it with that file's version ID (taking precedence over `pythonToolName`), then answers
+   * from the result. Only the arguments come from the script; the code is the tool definition's.
+   */
+  scriptTool?: { name: string; fileParameter: string };
   /** Milliseconds before each streamed event, so a browser sees tokens arrive. Default 25. */
   delayMs?: number;
   /** Characters per text delta. Default 6. */
@@ -124,7 +130,7 @@ export function createDevelopmentModel(options: DevelopmentModelOptions): AgentM
     const last = messages[messages.length - 1];
     const users = messages.filter((m) => m.role === "user");
     const input = estimate(messages);
-    if (last?.role === "toolResult" && options.pythonToolName && last.toolName === options.pythonToolName) {
+    if (last?.role === "toolResult" && ((options.pythonToolName && last.toolName === options.pythonToolName) || (options.scriptTool && last.toolName === options.scriptTool.name))) {
       let text: string;
       try {
         const r = JSON.parse(textOf(last)) as { status?: string; outputs?: { path: string }[]; code?: string; message?: string };
@@ -136,6 +142,20 @@ export function createDevelopmentModel(options: DevelopmentModelOptions): AgentM
     }
     if (last?.role === "toolResult" && options.readToolName && last.toolName === options.readToolName) {
       const read = readOutcome(last);
+      if (read.ok && options.scriptTool && !("isError" in last && last.isError)) {
+        let file: { version_id?: string } = {};
+        try { file = JSON.parse(textOf(last)) as typeof file; } catch { /* not a read result */ }
+        if (file.version_id) {
+          const intro = `I read the file. Let me run ${options.scriptTool.name} on it.`;
+          return {
+            content: [
+              { type: "text", text: intro },
+              { type: "toolCall", id: `call_${randomUUID().replace(/-/g, "").slice(0, 16)}`, name: options.scriptTool.name, arguments: { [options.scriptTool.fileParameter]: file.version_id } },
+            ],
+            usage: { input, output: estimate(intro) },
+          };
+        }
+      }
       if (read.ok && options.pythonToolName && !("isError" in last && last.isError)) {
         let csv: { version_id?: string; media_type?: string } = {};
         try { csv = JSON.parse(textOf(last)) as typeof csv; } catch { /* not a read result */ }

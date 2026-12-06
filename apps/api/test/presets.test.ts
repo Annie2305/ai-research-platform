@@ -8,6 +8,7 @@ import { loadRunConfiguration } from "../src/agent-config/agent-config.ts";
 import { snapshotResolver } from "../src/agent-worker/resolve.ts";
 import { BUILTIN_HANDLER_IDS, builtinTool } from "../src/catalog/builtin-tools.ts";
 import { resolveTool, TOOL_DISPATCHERS } from "../src/catalog/tool-registry.ts";
+import { MOCK_TOOL_ID } from "../src/agent-worker/mock-tool.ts";
 import { ensureDevelopmentModel } from "../src/catalog/dev-catalog.ts";
 import { Chat } from "../src/chat/chat.ts";
 import { validatePreset } from "../src/library/presets.ts";
@@ -83,8 +84,8 @@ describe("preset Library and closed handlers (ADR-023, AC-20)", () => {
     const wb = await setup();
     const first = await create(wb);
     const scriptId = `script_${Math.random().toString(36).slice(2, 10)}`;
-    await s.pool.query(`INSERT INTO tool_definitions(tool_id,version,kind,name,description,input_schema,required_permission,replay,timeout_ms,status)
-      VALUES($1,'1.0.0','script',$1,'Future script','{}','agent.run','never',1000,'approved')`, [scriptId]);
+    await s.pool.query(`INSERT INTO tool_definitions(tool_id,version,kind,name,description,input_schema,required_permission,replay,timeout_ms,status,code_text,code_sha256)
+      VALUES($1,'1.0.0','script',$1,'A script','{}','file.write','never',1000,'approved','print(1)',encode(sha256('print(1)'::bytea),'hex'))`, [scriptId]);
     for (const override of [
       { base_tool: { tool_id: first.json.item_id, version: "1.0.0" } },
       { base_tool: { tool_id: scriptId, version: "1.0.0" } },
@@ -154,9 +155,12 @@ describe("preset Library and closed handlers (ADR-023, AC-20)", () => {
     ]);
   });
 
-  it("only the implemented builtin and preset dispatcher are registered in Phase 2", async () => {
-    expect(BUILTIN_HANDLER_IDS).toEqual(["list_files", "read_file", "write_file", "search_files", "run_simulation", "get_simulation_status", "get_simulation_results", "run_python", "mock_lookup"]);
-    expect(TOOL_DISPATCHERS).toEqual(["builtin", "preset"]);
+  it("the handler allowlist is closed: the 8 builtin handlers plus the preset and script dispatchers (I-1, AC-20)", async () => {
+    // The 8 builtin tools of the spec, plus ticket 10's development mock tool (not a spec builtin).
+    expect(BUILTIN_HANDLER_IDS.filter((id) => id !== MOCK_TOOL_ID)).toEqual(["list_files", "read_file", "write_file", "search_files", "run_simulation", "get_simulation_status", "get_simulation_results", "run_python"]);
+    expect(BUILTIN_HANDLER_IDS).toEqual([...BUILTIN_HANDLER_IDS.filter((id) => id !== MOCK_TOOL_ID), MOCK_TOOL_ID]);
+    // `builtin` dispatches to those handlers; the two dispatchers for Library-defined tools are preset and script.
+    expect(TOOL_DISPATCHERS).toEqual(["builtin", "preset", "script"]);
     expect(builtinTool("arbitrary_handler", "1.0.0")).toBeUndefined();
     const wb = await setup();
     await expect(resolveTool(s.pool, { tool_id: "arbitrary_handler", version: "1.0.0" }, { userId: wb.userId, workbenchId: wb.id })).rejects.toThrow();

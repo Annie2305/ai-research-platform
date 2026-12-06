@@ -32,10 +32,12 @@ export interface paths {
         /**
          * @description Stages the bundle and starts the sandbox. Idempotent on `execution_id`: a repeat answers 200 with the current
          *     status without reading the rest of the body. The bundle is a tar of regular files, in this order:
-         *     `execution.json` (`ExecutionSpec`), `main.py` (the code, at most `SANDBOX_CODE_MAX_BYTES`), then
+         *     `execution.json` (`ExecutionSpec`), `main.py` (the code, at most `SANDBOX_CODE_MAX_BYTES`), optionally
+         *     `args.json` (a script tool call's arguments, at most `SANDBOX_CODE_MAX_BYTES`; 1.1.0), then
          *     `input/<as>` for each input (at most `SANDBOX_INPUT_MAX_FILES` files and `SANDBOX_INPUT_MAX_BYTES` in total;
-         *     `<as>` matches `[A-Za-z0-9._-]{1,128}` and isn't `.platform`). The sandbox sees `/input/<as>` read-only and
-         *     the code at `/input/.platform/main.py`.
+         *     `<as>` matches `[A-Za-z0-9._-]{1,128}` and isn't `.platform`). The sandbox sees `/input/<as>` read-only,
+         *     the code at `/input/.platform/main.py` and the arguments, when sent, at `/input/.platform/args.json`.
+         *     `.platform` is reserved for these two files.
          */
         post: operations["createExecution"];
         delete?: never;
