@@ -327,8 +327,16 @@ describe("configuration (D-03 defaults, every limit configurable)", () => {
   it("caps aggregate staging: the default holds 16 executions, and at least one must fit", () => {
     const c = loadConfig(base);
     expect(c.stagingMaxBytes).toBe(16 * (256 * MiB + 64 * 1024 + 512 * MiB + 2 * MiB));
-    expect(c.collectionTimeoutS).toBe(60);
     expect(() => loadConfig({ ...base, SANDBOX_STAGING_MAX_BYTES: String(512 * MiB) })).toThrow(/must hold at least one execution/);
+  });
+
+  it("the collection timeout fits inside the job-worker's collection margin (ticket 28): a third by default, at most half", () => {
+    expect(loadConfig(base).collectionTimeoutS).toBe(20);
+    expect(loadConfig({ ...base, PYTHON_COLLECTION_MARGIN_S: "90" }).collectionTimeoutS).toBe(30);
+    expect(loadConfig({ ...base, SANDBOX_COLLECTION_TIMEOUT_S: "30" }).collectionTimeoutS).toBe(30);
+    expect(() => loadConfig({ ...base, SANDBOX_COLLECTION_TIMEOUT_S: "31" })).toThrow(/at most half of PYTHON_COLLECTION_MARGIN_S/);
+    expect(() => loadConfig({ ...base, PYTHON_COLLECTION_MARGIN_S: "30", SANDBOX_COLLECTION_TIMEOUT_S: "20" })).toThrow(/lower SANDBOX_COLLECTION_TIMEOUT_S to 15 or less \(or unset it to use 10\), or raise PYTHON_COLLECTION_MARGIN_S to 40/);
+    expect(loadConfig({ ...base, SANDBOX_COLLECTION_TIMEOUT_S: "" }).collectionTimeoutS).toBe(20); // Compose passes it empty
   });
 });
 
@@ -377,7 +385,15 @@ describe("retried kills (a failed kill never stops further attempts)", () => {
     expect(calls).toBe(3);
     const gone = { kill: async () => void calls++, running: async () => null };
     expect(await killUntilStopped(gone, "c1", { attempts: 3, firstDelayMs: 1, maxDelayMs: 1, attemptTimeoutMs: 1_000 })).toBe(true);
-    expect(calls).toBe(3); // already gone: no kill sent
+    expect(calls).toBe(4); // the kill goes first (ticket 28); a gone container answers it harmlessly, and one attempt confirms
+  });
+
+  it("sends the kill before any state read, so a stalled read can't delay it (ticket 28)", async () => {
+    const order: string[] = [];
+    const double = { kill: async () => void order.push("kill"), running: () => { order.push("read"); return new Promise<boolean | null>(() => {}); } };
+    void killUntilStopped(double, "c1", { attempts: 1, firstDelayMs: 1, maxDelayMs: 1, attemptTimeoutMs: 50 });
+    await new Promise((r) => setTimeout(r, 10));
+    expect(order).toEqual(["kill", "read"]);
   });
 });
 

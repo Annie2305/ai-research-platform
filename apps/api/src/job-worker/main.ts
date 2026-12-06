@@ -13,7 +13,7 @@ import { SimulationWorker } from "../simulation/worker.ts";
 import { DomainBundleSeeder } from "../library/seed.ts";
 import { loadPythonConfig } from "../python/config.ts";
 import { HttpSandboxClient } from "../python/sandbox-client.ts";
-import { expireUnstartablePython, PythonWorker } from "../python/worker.ts";
+import { expireUnstartablePython, PYTHON_JOB_LEASE_SECONDS, pythonLeaseProblem, PythonWorker } from "../python/worker.ts";
 import { JOB_CONTROL_PATTERN } from "../python/executions.ts";
 
 /**
@@ -53,7 +53,9 @@ try {
   if (sandboxUrl && !sandboxToken) throw new ConfigError("SANDBOX_MANAGER_TOKEN is required with SANDBOX_MANAGER_URL.");
   if (sandboxUrl && !/^https?:\/\/[^/]+/.test(sandboxUrl)) throw new ConfigError("SANDBOX_MANAGER_URL must be an http(s) URL.");
   const pythonConfig = loadPythonConfig();
-  const python = sandboxUrl ? { url: sandboxUrl, token: sandboxToken!, pollMs: positive("PYTHON_POLL_INTERVAL_MS", 500, 100), config: pythonConfig } : undefined;
+  const python = sandboxUrl ? { url: sandboxUrl, token: sandboxToken!, pollMs: positive("PYTHON_POLL_INTERVAL_MS", 500, 100), leaseSeconds: positive("PYTHON_JOB_LEASE_SECONDS", PYTHON_JOB_LEASE_SECONDS, 3), config: pythonConfig } : undefined;
+  const leaseProblem = python && pythonLeaseProblem(python.leaseSeconds, python.pollMs, pythonConfig.collectionMarginS);
+  if (leaseProblem) throw new ConfigError(leaseProblem);
   config = { python, pythonConfig, databaseUrl, intervalMs, storage: storageSetupFromEnv(), faults: faultFromEnv(process.env, (msg, fields) => log("warn", msg, fields)), simulation, redisUrl: process.env.REDIS_URL?.trim() || undefined };
 } catch (e) {
   if (e instanceof ConfigError) {
@@ -112,7 +114,7 @@ if (control) {
 const pythonJobs = config.python ? (async (py) => {
   const worker = new PythonWorker({
     pool, files: new Files(pool, storage), manager: new HttpSandboxClient({ baseUrl: py.url, token: py.token, uploadTimeoutMs: py.config.collectionMarginS * 500 }), config: py.config,
-    ...(redis ? { events: new WorkbenchEvents(redis), redis } : {}), log,
+    ...(redis ? { events: new WorkbenchEvents(redis), redis } : {}), log, leaseSeconds: py.leaseSeconds,
   });
   while (!stopping) {
     try {
@@ -124,7 +126,9 @@ const pythonJobs = config.python ? (async (py) => {
     if (stopping) break;
     await new Promise<void>(resolve => { wakePython = resolve; setTimeout(resolve, py.pollMs); });
   }
-  await worker.drain(); // steps in flight finish (or their leases lapse and another job-worker continues)
+  // Steps in flight finish, then this worker's sent jobs are released and another job-worker continues them. A worker
+  // killed instead leaves its leases to expire: those jobs end worker_lost (ticket 28, AC-16c).
+  await worker.drain();
 })(config.python) : Promise.resolve();
 // Without a manager nothing can start, but a cancelled job, and one past the queue budget, still end (queue_timeout).
 const pythonExpiry = config.python ? Promise.resolve() : (async () => {

@@ -11,6 +11,7 @@ import { recordEdges } from "../lineage/lineage.ts";
 import { recordAudit } from "../audit/audit.ts";
 import { AccessDenied, ApiProblem } from "../errors.ts";
 import { authorize } from "../workbench/authorization.ts";
+import { jobControlChannel, requestRunPythonCancel } from "../python/executions.ts";
 
 /**
  * Executes one queued agent run (component-architecture §4.1, pi-integration §6.2).
@@ -344,6 +345,8 @@ export interface SweepOptions {
 
 /**
  * Fail abandoned queued work and expired worker leases; PostgreSQL remains the authority and jobs are never retried.
+ * A swept run's active Python jobs are asked to stop in the same transaction (AR-6.5a, F-54; ticket 28, AC-16b), and
+ * the job-worker is told after the commit (`job-control:<job>`; it also polls the flag).
  * A queued run is abandoned only when its job is gone (`unknown`) or finished without claiming it: a backlog of
  * waiting jobs behind busy workers is normal and is never swept.
  */
@@ -362,6 +365,7 @@ export async function sweepStaleRuns(deps: RunnerDeps, options: SweepOptions): P
 
   const client = await deps.pool.connect();
   const abandoned: { id: string; session_id: string; status: "failed" | "cancelled"; code: string }[] = [];
+  const pythonJobs: string[] = [];
   try {
     await client.query("BEGIN");
     const { rows } = await client.query<{ id: string; session_id: string; status: string; cancel_requested_at: Date | null }>(
@@ -380,6 +384,7 @@ export async function sweepStaleRuns(deps: RunnerDeps, options: SweepOptions): P
         [run.id, status, cancelled ? null : code],
       );
       await repairInterruptedTurns(client, run.session_id, { runId: run.id, reason: code });
+      pythonJobs.push(...await requestRunPythonCancel(client, run.id));
       abandoned.push({ id: run.id, session_id: run.session_id, status, code });
     }
     await client.query("COMMIT");
@@ -389,6 +394,7 @@ export async function sweepStaleRuns(deps: RunnerDeps, options: SweepOptions): P
   } finally {
     client.release();
   }
+  for (const job of pythonJobs) await deps.redis.publish(jobControlChannel(job), "cancel").catch(() => undefined);
   for (const run of abandoned) {
     const publisher = new RunEventPublisher(deps.redis, run.id);
     try {

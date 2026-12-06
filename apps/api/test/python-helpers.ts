@@ -37,7 +37,7 @@ export const noQueue = { add: async () => undefined } as unknown as Queue<AgentR
  * A server on this file's own database (handoff › API test isolation): job-worker passes claim every due Python job
  * in their database, so files that run them must not share one.
  */
-export async function ownServer(prefix: string): Promise<{ s: TestServer; close: () => Promise<void> }> {
+export async function ownServer(prefix: string): Promise<{ s: TestServer; databaseUrl: string; close: () => Promise<void> }> {
   const url = new URL(inject("databaseUrl"));
   url.pathname = "";
   const serverUrl = url.toString().replace(/\/+$/, "");
@@ -47,7 +47,7 @@ export async function ownServer(prefix: string): Promise<{ s: TestServer; close:
   await migrateUp(setup);
   await setup.end();
   const s = await startServer({ databaseUrl });
-  return { s, close: async () => { await s.close(); await dropDatabase(serverUrl, name).catch((e) => console.error(`drop ${name}:`, e)); } };
+  return { s, databaseUrl, close: async () => { await s.close(); await dropDatabase(serverUrl, name).catch((e) => console.error(`drop ${name}:`, e)); } };
 }
 
 export interface Bench { as: string; id: string; userId: string }
@@ -260,6 +260,11 @@ export class FakeManager implements SandboxManagerClient {
   onOutputs?: (id: string) => Promise<void>;
   /** Status reads fail as if the manager were unreachable. */
   unreachable = false;
+  /** How long each status read takes (ticket 28). */
+  statusDelayMs = 0;
+  /** Cancels and DELETEs fail as if the manager were unreachable (ticket 28). */
+  controlUnreachable = false;
+  removed: string[] = [];
   /** How long reading the result archive takes, and the bound each read was given. */
   outputsDelayMs = 0;
   outputsTimeouts: (number | undefined)[] = [];
@@ -297,6 +302,7 @@ export class FakeManager implements SandboxManagerClient {
     return { created: true, status };
   }
   async status(id: string) {
+    if (this.statusDelayMs) await new Promise((r) => setTimeout(r, this.statusDelayMs));
     if (this.unreachable) throw new SandboxError(0, "sandbox_unreachable", "connection refused", true);
     const e = this.executions.get(id);
     if (!e) throw new SandboxError(404, "not_found", "unknown execution", false);
@@ -304,6 +310,7 @@ export class FakeManager implements SandboxManagerClient {
     return this.state(e);
   }
   async cancel(id: string) {
+    if (this.controlUnreachable) throw new SandboxError(0, "sandbox_unreachable", "connection refused", true);
     const e = this.executions.get(id);
     if (!e) throw new SandboxError(404, "not_found", "unknown execution", false);
     if (!this.terminal(e)) e.cancelled = true;
@@ -328,7 +335,11 @@ export class FakeManager implements SandboxManagerClient {
       stdout, stderr, files: new Map([...files].filter(([k]) => !this.dropFromArchive.includes(k))), overLimit: [],
     };
   }
-  async remove(id: string) { this.executions.delete(id); }
+  async remove(id: string) {
+    if (this.controlUnreachable) throw new SandboxError(0, "sandbox_unreachable", "connection refused", true);
+    this.executions.delete(id);
+    this.removed.push(id);
+  }
   /** Forget everything (a manager restart). */
   restart() { this.executions.clear(); }
 }

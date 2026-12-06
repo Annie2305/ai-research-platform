@@ -64,7 +64,10 @@ export interface Config {
   /** Finished executions nobody deletes are destroyed after this long. */
   resultTtlS: number;
   janitorIntervalS: number;
-  /** Collecting a finished sandbox's logs and outputs is abandoned after this long (`sandbox_lost`). */
+  /**
+   * Collecting a finished sandbox's logs and outputs is abandoned after this long (`sandbox_lost`). Default a third of
+   * `PYTHON_COLLECTION_MARGIN_S`, at most half of it (see `loadConfig`).
+   */
   collectionTimeoutS: number;
   /** Cap on staged inputs plus results kept until DELETE or the TTL; past it, new executions get 503. */
   stagingMaxBytes: number;
@@ -259,6 +262,14 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   if (stagingMaxBytes < reservationBytes(limits)) {
     throw new ConfigError(`SANDBOX_STAGING_MAX_BYTES (${stagingMaxBytes}) must hold at least one execution (${reservationBytes(limits)} bytes: inputs + code + output quota + logs)`);
   }
+  // The job-worker's one collection margin (PYTHON_COLLECTION_MARGIN_S) covers the POST (at most half of it), this
+  // collection and its own download and commit (ticket 28, closing ticket 27's timeline overrun): a collection allowed
+  // more than half the margin could end the execution after the job's deadline, so it is refused at start.
+  const marginS = positiveInt(env, "PYTHON_COLLECTION_MARGIN_S", 60);
+  const collectionTimeoutS = positiveInt(env, "SANDBOX_COLLECTION_TIMEOUT_S", Math.max(1, Math.floor(marginS / 3)));
+  if (collectionTimeoutS * 2 > marginS) {
+    throw new ConfigError(`SANDBOX_COLLECTION_TIMEOUT_S (${collectionTimeoutS}) must be at most half of PYTHON_COLLECTION_MARGIN_S (${marginS}), because that margin also covers the job-worker's upload and its own download and commit: lower SANDBOX_COLLECTION_TIMEOUT_S to ${Math.floor(marginS / 2)} or less (or unset it to use ${Math.max(1, Math.floor(marginS / 3))}), or raise PYTHON_COLLECTION_MARGIN_S to ${collectionTimeoutS * 2} or more on every service`);
+  }
   const port = positiveInt(env, "SANDBOX_MANAGER_PORT", 8080);
   if (port > 65535) throw new ConfigError("SANDBOX_MANAGER_PORT must be a TCP port");
 
@@ -274,7 +285,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     instance,
     resultTtlS: positiveInt(env, "SANDBOX_RESULT_TTL_S", 900),
     janitorIntervalS: positiveInt(env, "SANDBOX_JANITOR_INTERVAL_S", 60),
-    collectionTimeoutS: positiveInt(env, "SANDBOX_COLLECTION_TIMEOUT_S", 60),
+    collectionTimeoutS,
     stagingMaxBytes,
     limits,
   };

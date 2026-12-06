@@ -266,6 +266,10 @@ runs the API suite against S3 (a fresh bucket per run), for example a SeaweedFS 
 `docker run -d -p 127.0.0.1:58333:8333 chrislusf/seaweedfs:3.97 server -s3 -dir=/data -volume.max=200`. Without it,
 objects go to a throwaway directory. `apps/api/scripts/compose-storage-sigkill.sh` is the Compose-level AC-07 test:
 it SIGKILLs the job-worker container mid-pack and verifies every committed version after a restart.
+`apps/api/scripts/compose-python-sigkill.sh` is the Compose-level AC-16 test (ticket 28): during a `run_python`
+analysis in the real sandbox it SIGKILLs the agent-worker (b), the job-worker (c) and the sandbox-manager (d), and checks
+`worker_lost`/`sandbox_lost`, the cancelled job, the repaired transcript, sandbox cleanup and the next message (about
+3 minutes; its own Compose project and ports 18190–18192).
 
 ### Library API (tickets 30–31)
 

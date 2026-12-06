@@ -21,7 +21,7 @@
  */
 import { createHash, randomUUID } from "node:crypto";
 import { createReadStream } from "node:fs";
-import { mkdir, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { lstat, mkdir, readdir, readFile, rename, rm, rmdir, stat, writeFile } from "node:fs/promises";
 import { hostname } from "node:os";
 import { join } from "node:path";
 import { INSTANCE, reservationBytes, type Config, type Limits } from "./config.ts";
@@ -58,6 +58,19 @@ const KEEPER = { memoryBytes: 64 * MiB, pids: 16, nanoCpus: 250_000_000 };
 const outputInodes = (l: Limits) => l.outputMaxFiles * 4 + 64;
 /** A deadline missed by this much (the timer didn't fire, or the kill failed) is enforced by the janitor. */
 const DEADLINE_GRACE_MS = 10_000;
+/**
+ * While a sandbox runs, its state is also read this often (fixed internal): a `wait` response that never arrives
+ * (a dropped long poll) can't hold the execution, its slot and its result past the sandbox's actual end (ticket 28).
+ */
+const WAIT_POLL_MS = 5_000;
+/** The deadline's state read is given this long; one that doesn't answer kills (fixed internal; ticket 28). */
+const DEADLINE_INSPECT_MS = 2_000;
+/** While a `start` is unanswered past the deadline, kills are retried with this longest gap (fixed internal). */
+const START_KILL_MAX_GAP_MS = 500;
+/** A kill, or the state read confirming it, is given this long, not the ordinary engine timeout (fixed internal). */
+const KILL_CALL_MS = 2_000;
+/** A staging directory under construction (`acquireDir`): the prefix and a UUID. */
+const TMP_DIR = /^\.tmp-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
 export type State = "created" | "running" | "exited" | "killed" | "failed_to_start";
 export type KillReason = "timeout" | "cancelled" | "oom" | "internal_error";
@@ -73,6 +86,12 @@ export interface ManagerOptions {
   /** Bound on every engine call that isn't `wait` or a collection read (fixed internal ENGINE_TIMEOUT_MS). */
   engineTimeoutMs?: number;
   backoff?: Backoff;
+  /** How often a running sandbox's state is read besides the `wait` long poll (default WAIT_POLL_MS). */
+  waitPollMs?: number;
+  /** Bound on the deadline's state read (default DEADLINE_INSPECT_MS). */
+  deadlineInspectMs?: number;
+  /** Bound on each kill and its confirming state read (default KILL_CALL_MS). */
+  killCallMs?: number;
 }
 
 interface Result {
@@ -115,6 +134,18 @@ interface Execution {
   result: Result | null;
   killing: Promise<boolean> | null;
   releasing: Promise<boolean> | null;
+  /** The DELETE in progress: a concurrent DELETE joins it instead of racing it (ticket 28). */
+  deleting: Promise<void> | null;
+  /** Reads the sandbox's state now instead of at the next poll (set while `waitStopped` runs). */
+  wakeWait?: () => void;
+  /** The deadline as wall-clock milliseconds, compared with the engine's `FinishedAt`. */
+  deadlineAt?: number;
+  /** The `start` call is sent and unanswered. */
+  startPending?: boolean;
+  /** The engine's `FinishedAt` showed it stopped by itself by its deadline: a late deadline callback changes nothing. */
+  finishedInTime?: boolean;
+  /** Kills retried while `start` is unanswered past the deadline. */
+  startKiller?: Promise<void> | null;
   collectAbort: AbortController | null;
   /** Settles once the execution is terminal and cleaned. */
   done: Promise<void>;
@@ -165,6 +196,9 @@ export class SandboxManager {
   private readonly limits: Limits;
   private readonly engineTimeoutMs: number;
   private readonly backoff: Backoff;
+  private readonly waitPollMs: number;
+  private readonly deadlineInspectMs: number;
+  private readonly killCallMs: number;
 
   constructor(
     private readonly config: Config,
@@ -175,6 +209,9 @@ export class SandboxManager {
     this.limits = config.limits;
     this.engineTimeoutMs = options.engineTimeoutMs ?? ENGINE_TIMEOUT_MS;
     this.backoff = options.backoff ?? { ...DEFAULT_BACKOFF, attemptTimeoutMs: this.engineTimeoutMs * 3 + 1_000 };
+    this.waitPollMs = options.waitPollMs ?? WAIT_POLL_MS;
+    this.deadlineInspectMs = options.deadlineInspectMs ?? DEADLINE_INSPECT_MS;
+    this.killCallMs = options.killCallMs ?? KILL_CALL_MS;
   }
 
   /** Every engine call (but `wait` and collection reads) goes through here: a call that never settles fails. */
@@ -387,8 +424,21 @@ export class SandboxManager {
     for (const entry of await readdir(this.config.stagingDir)) {
       if (this.acquiring.has(entry)) continue;
       if (!all && this.executions.has(entry)) continue;
-      const owner = await readFile(join(this.config.stagingDir, entry, OWNER_MARKER), "utf8").catch(() => null);
-      if (owner === null) continue; // not created by a Sandbox Manager: never deleted
+      let markerMissing = false;
+      const owner = await readFile(join(this.config.stagingDir, entry, OWNER_MARKER), "utf8").catch((e: NodeJS.ErrnoException) => {
+        markerMissing = e.code === "ENOENT";
+        return null;
+      });
+      if (owner === null) {
+        // A temporary directory a crash left between its `mkdir` and its marker (ticket 28). Only at start (one manager
+        // per staging volume; nothing is being acquired yet), only an empty directory with that name whose marker is
+        // confirmed absent, and never recursively: anything else is left in place and logged.
+        if (all && TMP_DIR.test(entry)) {
+          if (markerMissing && (await this.removeEmptyDir(join(this.config.stagingDir, entry)))) dirs++;
+          else this.log("left an unmarked temporary staging entry in place", { entry });
+        }
+        continue; // otherwise not created by a Sandbox Manager: never deleted
+      }
       const ours = owner === this.instance || (await this.orphaned({ [LABEL_INSTANCE]: owner, [LABEL_SCOPE]: this.scope }, dead));
       if (!ours) continue;
       await rm(join(this.config.stagingDir, entry), { recursive: true, force: true });
@@ -396,6 +446,17 @@ export class SandboxManager {
     }
     if (dirs > 0) this.log("reaped staging directories", { dirs });
     return dirs;
+  }
+
+  /** Removes `path` only if it is a directory (not a link) and empty; false when it isn't, or couldn't be removed. */
+  private async removeEmptyDir(path: string): Promise<boolean> {
+    try {
+      if (!(await lstat(path)).isDirectory()) return false;
+      await rmdir(path); // fails on a non-empty directory
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   /**
@@ -409,7 +470,7 @@ export class SandboxManager {
     const cutoff = Date.now() - this.config.resultTtlS * 1000;
     for (const ex of [...this.executions.values()]) {
       if (ex.state === "created" || (ex.state === "running" && ex.finishedMono === null)) {
-        if (!ex.killReason && ex.deadlineMono !== null && ex.deadlineMono + DEADLINE_GRACE_MS < now) this.requestKill(ex, "timeout");
+        if (!ex.killReason && ex.deadlineMono !== null && ex.deadlineMono + DEADLINE_GRACE_MS < now) this.onDeadline(ex);
         else if (ex.killReason) this.ensureKilled(ex);
       } else if (isTerminal(ex.state) && !ex.cleaned) {
         void this.release(ex);
@@ -474,6 +535,7 @@ export class SandboxManager {
       result: null,
       killing: null,
       releasing: null,
+      deleting: null,
       collectAbort: null,
       done,
       resolveDone,
@@ -516,7 +578,8 @@ export class SandboxManager {
       if (ex.cancelRequested) throw new ManagerError(409, "cancelled", "killed before start");
     };
     ex.deadlineMono = performance.now() + ex.timeoutS * 1000;
-    ex.deadlineTimer = setTimeout(() => this.requestKill(ex, "timeout"), ex.timeoutS * 1000);
+    ex.deadlineAt = Date.now() + ex.timeoutS * 1000;
+    ex.deadlineTimer = setTimeout(() => this.onDeadline(ex), ex.timeoutS * 1000);
     try {
       checkCancel();
       const volume = await this.call("create volume", () =>
@@ -590,12 +653,26 @@ export class SandboxManager {
         }),
       );
       checkCancel();
-      await this.call("start sandbox", () => this.docker.start(ex.sandboxId!));
+      ex.startPending = true;
+      try {
+        await this.call("start sandbox", () => this.docker.start(ex.sandboxId!));
+      } finally {
+        ex.startPending = false;
+      }
       ex.state = "running";
       ex.startedAt = new Date();
       ex.startedMono = performance.now();
-      // A kill asked for while `start` was pending (a cancel, or the deadline): the sandbox runs now, so kill it.
-      if (ex.cancelRequested) this.requestKill(ex, ex.pendingKill ?? "cancelled");
+      // A kill asked for while `start` was pending (a cancel, or the deadline): the sandbox runs now, so kill it. A kill
+      // already sent then may have found it not yet running, so it is sent again once that one settles.
+      if (ex.cancelRequested) {
+        await ex.startKiller;
+        await ex.killing;
+        // Whatever a state read said while `start` was unanswered, the sandbox runs now: kill it outright, then until
+        // the engine confirms it stopped.
+        const sandbox = ex.sandboxId!;
+        await this.call("kill after start", () => this.docker.kill(sandbox)).catch(() => undefined);
+        this.requestKill(ex, ex.pendingKill ?? "cancelled");
+      }
     } catch (e) {
       if (ex.deadlineTimer) clearTimeout(ex.deadlineTimer);
       if (ex.cancelRequested) {
@@ -613,12 +690,73 @@ export class SandboxManager {
     }
   }
 
+  /**
+   * The deadline (ticket 28): a running sandbox whose stop the manager hasn't noticed yet (a lost `wait` between state
+   * reads) may already have exited by itself; its state is read first, and only one still running (or unreadable) is
+   * killed as `timeout`. One that exited keeps its own exit code, and its wait is woken at once.
+   */
+  private onDeadline(ex: Execution) {
+    if (ex.state !== "running" || !ex.sandboxId) return this.requestKill(ex, "timeout");
+    const id = ex.sandboxId;
+    // Bounded (DEADLINE_INSPECT_MS): a read that doesn't answer kills. An exit after the deadline is still `timeout`.
+    // A callback that settles after supervise() recorded an on-time finish (finishedInTime) changes nothing.
+    void withTimeout(this.docker.inspect(id), this.deadlineInspectMs, "inspect at deadline").then(
+      (info) => {
+        if (ex.finishedInTime) return;
+        if (info.State.Running) return this.requestKill(ex, "timeout");
+        if (this.finishedAfterDeadline(ex, info.State.FinishedAt)) ex.killReason ??= "timeout";
+        ex.wakeWait?.();
+      },
+      () => {
+        if (!ex.finishedInTime) this.requestKill(ex, "timeout");
+      },
+    );
+  }
+
+  /** Whether the engine's `FinishedAt` (a real time) is strictly before the execution's deadline (a kill can't be). */
+  private finishedByDeadline(ex: Execution, finishedAt: string | undefined): boolean {
+    const t = finishedAt ? Date.parse(finishedAt) : NaN;
+    return ex.deadlineAt !== undefined && Number.isFinite(t) && t > 0 && t < ex.deadlineAt;
+  }
+
+  /** Whether the engine's `FinishedAt` is later than the execution's deadline (then it ran out of time). */
+  private finishedAfterDeadline(ex: Execution, finishedAt: string | undefined): boolean {
+    const t = finishedAt ? Date.parse(finishedAt) : NaN;
+    return ex.deadlineAt !== undefined && Number.isFinite(t) && t > ex.deadlineAt;
+  }
+
+  /**
+   * A `start` unanswered past the deadline (ticket 28): the engine may start the sandbox at any moment, so "not running"
+   * isn't final until `start` settles. A kill is sent again and again (100 ms, then doubling up to START_KILL_MAX_GAP_MS,
+   * each bounded by KILL_CALL_MS) until then; after it, `launch` kills outright and until confirmed.
+   */
+  private killWhileStarting(ex: Execution) {
+    if (ex.startKiller || !ex.sandboxId) return;
+    const id = ex.sandboxId;
+    ex.startKiller = (async () => {
+      let gap = 100;
+      while (ex.startPending) {
+        // The kill itself, bounded (KILL_CALL_MS): no state read first, which could stall it. A sandbox not running yet
+        // answers it harmlessly.
+        await withTimeout(this.docker.kill(id), this.killCallMs, "kill while starting").catch(() => undefined);
+        if (!ex.startPending) break;
+        await sleep(gap);
+        gap = Math.min(gap * 2, START_KILL_MAX_GAP_MS);
+      }
+    })().finally(() => {
+      ex.startKiller = null;
+    });
+  }
+
   /** Asks for the sandbox to be killed. Accepted until the execution is `terminal` (see `cancelDuringCleanup`). */
   private requestKill(ex: Execution, reason: KillReason) {
     if (ex.cleaned) return;
     if (ex.state === "created") {
       ex.cancelRequested = true;
       ex.pendingKill ??= reason;
+      // `start` was sent and hasn't answered (ticket 28): the engine may already run the sandbox, or start it any moment,
+      // so it is killed whenever it is seen running until `start` settles, not when the delayed answer arrives.
+      if (ex.sandboxId && ex.startPending) this.killWhileStarting(ex);
       return;
     }
     if (ex.state === "running") {
@@ -651,7 +789,11 @@ export class SandboxManager {
   private ensureKilled(ex: Execution) {
     if (!ex.sandboxId || ex.killing) return;
     const id = ex.sandboxId;
-    const engine = { kill: (c: string) => this.call("kill", () => this.docker.kill(c)), running: (c: string) => this.call("running", () => this.docker.running(c)) };
+    // Each kill and its confirming read get KILL_CALL_MS, not the ordinary engine timeout (ticket 28).
+    const engine = {
+      kill: (c: string) => withTimeout(this.docker.kill(c), this.killCallMs, "kill"),
+      running: (c: string) => withTimeout(this.docker.running(c), this.killCallMs, "running after kill"),
+    };
     ex.killing = killUntilStopped(engine, id, this.backoff, (e, n) => this.log("kill failed", { execution_id: ex.id, attempt: n, error: String(e) }))
       .then((ok) => {
         if (!ok) this.log("kill not confirmed; the janitor will retry", { execution_id: ex.id });
@@ -669,8 +811,9 @@ export class SandboxManager {
     const abort = new AbortController();
     ex.collectAbort = abort;
     let collectTimer: NodeJS.Timeout | null = null;
+    let captured: { stdout: Buffer; stderr: Buffer } | null = null;
     try {
-      await this.docker.wait(ex.sandboxId!);
+      await this.waitStopped(ex);
       if (ex.deadlineTimer) clearTimeout(ex.deadlineTimer);
       ex.finishedAt = new Date();
       ex.finishedMono = performance.now();
@@ -680,9 +823,18 @@ export class SandboxManager {
       const race = <T>(p: Promise<T>) => Promise.race([p, new Promise<never>((_, reject) => (signal.aborted ? reject(signal.reason) : signal.addEventListener("abort", () => reject(signal.reason), { once: true })))]);
       const info = await race(this.call("inspect sandbox", () => this.docker.inspect(ex.sandboxId!)));
       ex.exitCode = info.State.ExitCode;
+      // It stopped by itself, but after its deadline (the stop was noticed late): it ran out of time, no outputs.
+      if (!ex.killReason && this.finishedAfterDeadline(ex, info.State.FinishedAt)) ex.killReason = "timeout";
+      // It stopped by its deadline (a kill would have stopped it at the deadline or later): that is its outcome, even if
+      // a deadline callback already marked it `timeout`; any callback still pending is ignored (finishedInTime).
+      if (this.finishedByDeadline(ex, info.State.FinishedAt)) {
+        ex.finishedInTime = true;
+        if (ex.killReason === "timeout") ex.killReason = null;
+      }
       if (!ex.killReason && info.State.OOMKilled) ex.killReason = "oom";
       await mkdir(resultDir, { recursive: true, mode: 0o700 });
       const logs = await demux(bounded(await race(this.docker.logs(ex.sandboxId!, { signal })), signal), this.limits.logMaxBytes, "tail");
+      captured = logs;
       await writeFile(join(resultDir, "stdout.log"), logs.stdout, { mode: 0o600 });
       await writeFile(join(resultDir, "stderr.log"), logs.stderr, { mode: 0o600 });
       const result: Result = { accepted: [], rejected: [], stdoutBytes: logs.stdout.length, stderrBytes: logs.stderr.length, outputsCollected: false };
@@ -715,25 +867,32 @@ export class SandboxManager {
       ex.finishedAt ??= new Date();
       ex.finishedMono ??= performance.now();
       ex.state = "killed";
-      const cancelled = ex.killReason === "cancelled";
-      if (!cancelled) {
+      const message = e instanceof Error ? e.message : String(e);
+      // Killed by the platform (timeout, oom, cancel): that stays its outcome even if reading its logs failed or ran
+      // past the collection deadline (ticket 28); it keeps the logs read so far. Anything else is the manager's failure.
+      const killed = ex.killReason === "timeout" || ex.killReason === "oom" || ex.killReason === "cancelled";
+      if (!killed) {
         ex.killReason = "internal_error";
-        ex.error = e instanceof Error ? e.message : String(e);
+        ex.error = message;
         this.log("execution failed in the manager", { execution_id: ex.id, error: ex.error });
+      } else if (ex.killReason !== "cancelled") {
+        ex.error = `its logs couldn't be read completely: ${message}`;
+        this.log("collection after a kill failed; the kill's outcome stands", { execution_id: ex.id, kill_reason: ex.killReason, error: message });
       }
-      // Collection didn't finish: whatever it wrote goes. A cancelled execution keeps (empty) logs, so its result
-      // still answers; any other failure has no result. The charge stays until the bytes are actually gone.
+      // Collection didn't finish: whatever it wrote goes. A killed execution keeps the logs read so far (or empty ones),
+      // so its result still answers; any other failure has no result. The charge stays until the bytes are actually gone.
       try {
         await rm(resultDir, { recursive: true, force: true });
-        if (cancelled) {
+        if (killed) {
+          const out = captured ?? { stdout: Buffer.alloc(0), stderr: Buffer.alloc(0) };
           await mkdir(resultDir, { recursive: true, mode: 0o700 });
-          await writeFile(join(resultDir, "stdout.log"), "", { mode: 0o600 });
-          await writeFile(join(resultDir, "stderr.log"), "", { mode: 0o600 });
-          ex.result = { accepted: [], rejected: [], stdoutBytes: 0, stderrBytes: 0, outputsCollected: false };
+          await writeFile(join(resultDir, "stdout.log"), out.stdout, { mode: 0o600 });
+          await writeFile(join(resultDir, "stderr.log"), out.stderr, { mode: 0o600 });
+          ex.result = { accepted: [], rejected: [], stdoutBytes: out.stdout.length, stderrBytes: out.stderr.length, outputsCollected: false };
         } else {
           ex.result = null;
         }
-        ex.resultBytes = 0;
+        ex.resultBytes = ex.result ? ex.result.stdoutBytes + ex.result.stderrBytes : 0;
       } catch (rmError) {
         ex.result = null;
         this.log("could not remove a partial result; it stays charged until DELETE", { execution_id: ex.id, error: String(rmError) });
@@ -742,6 +901,35 @@ export class SandboxManager {
       if (collectTimer) clearTimeout(collectTimer);
       ex.collectAbort = null;
       await this.release(ex);
+    }
+  }
+
+  /**
+   * Until the sandbox has stopped: the engine's `wait` long poll, or its state read every `waitPollMs`, whichever
+   * tells first. A long poll that fails or never answers (ticket 28) therefore can't hold the execution; a state that
+   * can't be read is read again next time.
+   */
+  private async waitStopped(ex: Execution): Promise<void> {
+    const id = ex.sandboxId!;
+    const stop = new AbortController();
+    const polled = (async () => {
+      while (!stop.signal.aborted) {
+        await new Promise<void>((r) => {
+          const t = setTimeout(r, this.waitPollMs);
+          const done = () => { clearTimeout(t); r(); };
+          ex.wakeWait = done;
+          stop.signal.addEventListener("abort", done, { once: true });
+        });
+        if (stop.signal.aborted) return;
+        const running = await this.call("running", () => this.docker.running(id)).catch(() => true);
+        if (running !== true) return;
+      }
+    })();
+    try {
+      await Promise.race([this.docker.wait(id, stop.signal).then(() => undefined, () => polled), polled]);
+    } finally {
+      stop.abort();
+      delete ex.wakeWait;
     }
   }
 
@@ -761,23 +949,7 @@ export class SandboxManager {
   private release(ex: Execution): Promise<boolean> {
     if (ex.cleaned) return Promise.resolve(true);
     if (ex.releasing) return ex.releasing;
-    const n = this.names(ex.id);
-    const filter = this.executionFilter(ex.id);
-    ex.releasing = retry(
-      async () => {
-        const containers = new Set([ex.sandboxId, ex.keeperId].filter((x): x is string => x !== null));
-        for (const c of await this.call("list execution containers", () => this.docker.listContainers(filter))) containers.add(c.Id);
-        for (const id of containers) await this.call("remove container", () => this.docker.remove(id));
-        for (const v of await this.call("list execution volumes", () => this.docker.listVolumes(filter))) await this.call("remove volume", () => this.docker.removeVolume(v.Name));
-        await rm(join(n.dir, "input"), { recursive: true, force: true });
-        if ((await this.call("list execution containers", () => this.docker.listContainers(filter))).length > 0) return false;
-        for (const id of containers) if ((await this.call("running", () => this.docker.running(id))) !== null) return false;
-        if ((await this.call("list execution volumes", () => this.docker.listVolumes(filter))).length > 0) return false;
-        return !(await exists(join(n.dir, "input")));
-      },
-      this.backoff,
-      (e, attempt) => this.log("cleanup attempt failed", { execution_id: ex.id, attempt, error: String(e) }),
-    )
+    ex.releasing = this.removeLabelled(ex)
       .then((ok) => {
         if (ok) {
           ex.cleaned = true;
@@ -795,6 +967,30 @@ export class SandboxManager {
     return ex.releasing;
   }
 
+  /**
+   * Removes the execution's containers (the IDs it got back, and anything labelled with it), its volumes and its staged
+   * inputs, retrying until the engine confirms each is gone. False when that couldn't be confirmed.
+   */
+  private removeLabelled(ex: Execution): Promise<boolean> {
+    const n = this.names(ex.id);
+    const filter = this.executionFilter(ex.id);
+    return retry(
+      async () => {
+        const containers = new Set([ex.sandboxId, ex.keeperId].filter((x): x is string => x !== null));
+        for (const c of await this.call("list execution containers", () => this.docker.listContainers(filter))) containers.add(c.Id);
+        for (const id of containers) await this.call("remove container", () => this.docker.remove(id));
+        for (const v of await this.call("list execution volumes", () => this.docker.listVolumes(filter))) await this.call("remove volume", () => this.docker.removeVolume(v.Name));
+        await rm(join(n.dir, "input"), { recursive: true, force: true });
+        if ((await this.call("list execution containers", () => this.docker.listContainers(filter))).length > 0) return false;
+        for (const id of containers) if ((await this.call("running", () => this.docker.running(id))) !== null) return false;
+        if ((await this.call("list execution volumes", () => this.docker.listVolumes(filter))).length > 0) return false;
+        return !(await exists(join(n.dir, "input")));
+      },
+      this.backoff,
+      (e, attempt) => this.log("cleanup attempt failed", { execution_id: ex.id, attempt, error: String(e) }),
+    );
+  }
+
   get(id: string): Execution {
     const ex = this.executions.get(id);
     if (!ex) throw new ManagerError(404, "not_found", "no such execution");
@@ -809,18 +1005,30 @@ export class SandboxManager {
 
   /**
    * `DELETE /v1/executions/{id}`: kills the sandbox if it still runs, waits until its containers and volume are
-   * confirmed gone, wipes its staging directory, and only then forgets it (and only if the ID still names this same
-   * execution). Answers 503 (retryable) instead of success while anything remains.
+   * confirmed gone, removes anything labelled with the execution that appeared since (a create whose engine call timed
+   * out before the resource existed; ticket 28), wipes its staging directory, and only then forgets it (and only if the
+   * ID still names this same execution). Answers 503 (retryable) instead of success while anything remains. A DELETE
+   * arriving while another is in progress joins it.
    */
-  async destroy(id: string, waitMs = 30_000): Promise<void> {
+  destroy(id: string, waitMs = 30_000): Promise<void> {
     const ex = this.get(id);
+    if (ex.deleting) return ex.deleting;
+    ex.deleting = this.destroyOnce(ex, waitMs).finally(() => {
+      ex.deleting = null;
+    });
+    return ex.deleting;
+  }
+
+  private async destroyOnce(ex: Execution, waitMs: number): Promise<void> {
+    const id = ex.id;
     this.requestKill(ex, "cancelled");
     if (ex.state === "running" && ex.killReason) this.ensureKilled(ex);
     if (isTerminal(ex.state) && !ex.cleaned) void this.release(ex);
     await Promise.race([ex.done, sleep(waitMs)]);
     if (!ex.cleaned) throw new ManagerError(503, "cleanup_pending", "the sandbox's containers or volume aren't confirmed removed yet; retry the DELETE", true);
-    const dir = this.names(id).dir;
     if (this.executions.get(id) !== ex) return;
+    if (!(await this.removeLabelled(ex))) throw new ManagerError(503, "cleanup_pending", "a resource labelled with this execution isn't confirmed removed yet; retry the DELETE", true);
+    const dir = this.names(id).dir;
     await rm(dir, { recursive: true, force: true });
     if (await exists(dir)) throw new ManagerError(503, "cleanup_pending", "the staging directory isn't removed yet; retry the DELETE", true);
     ex.resultBytes = 0;

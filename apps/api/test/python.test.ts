@@ -446,6 +446,7 @@ describe("review round 1 (ticket 27)", () => {
     });
     await waitFor(async () => second, 2000);
     await s.pool.query("UPDATE jobs SET cancel_requested_at = now() WHERE id = ANY($1::uuid[])", [jobs.map((j) => j.job_id)]);
+    await Promise.all([a.drain(), b.drain()]); // hand their sent jobs over, so a later pass cancels them (ticket 28: sent jobs stay leased)
   });
 
   it("publishes the queued event from the tool path, and republishes a terminal execution whose events were lost", async () => {
@@ -610,8 +611,10 @@ describe("review round 2 (ticket 27)", () => {
   it("a publish that returns no stream entry isn't marked published (worker and the API's queued-cancel path)", async () => {
     const { w, exec } = await queued();
     const nothing = { publish: async () => null } as unknown as WorkbenchEvents;
-    await pythonWorker(s, new FakeManager(() => ({ files: { "a.csv": "x\n" } })), { events: nothing, republishAfterMs: 3_600_000 }).runCycle();
-    await runToEndWith(pythonWorker(s, new FakeManager(() => ({ files: { "a.csv": "x\n" } })), { events: nothing, republishAfterMs: 3_600_000 }), exec.job_id).catch(() => undefined);
+    // One worker throughout: since ticket 28 a sent job stays with the job-worker that sent it.
+    const worker = pythonWorker(s, new FakeManager(() => ({ files: { "a.csv": "x\n" } })), { events: nothing, republishAfterMs: 3_600_000 });
+    await worker.runCycle();
+    await runToEndWith(worker, exec.job_id);
     await publishExecution({ pool: s.pool, events: nothing }, { job_id: exec.job_id, execution_id: exec.id, workbench_id: w.id, status: "succeeded", failure_code: null });
     expect((await s.pool.query("SELECT events_published_at FROM sandbox_executions WHERE id=$1", [exec.id])).rows[0].events_published_at).toBeNull();
     const { exec: other } = await queued("print(1)", [], w);
@@ -719,6 +722,7 @@ describe("platform cap in the job-worker (ticket 27, orchestrator review)", () =
     const statuses = (await s.pool.query("SELECT status FROM jobs WHERE id = ANY($1::uuid[]) ORDER BY status", [jobs.map((j) => j.job_id)])).rows.map((r) => r.status);
     expect(statuses).toEqual(["queued", "running"]);
     await s.pool.query("UPDATE jobs SET cancel_requested_at = now() WHERE id = ANY($1::uuid[])", [jobs.map((j) => j.job_id)]);
+    await worker.drain(); // hand its sent job over (ticket 28: sent jobs stay leased)
   });
 
   it("the semaphore admits at most its size", async () => {

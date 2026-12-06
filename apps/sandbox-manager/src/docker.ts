@@ -108,9 +108,9 @@ export class Docker {
     return this.drain("POST", `/containers/${id}/start`);
   }
 
-  /** Blocks until the container stops (a long poll: no engine timeout). */
-  wait(id: string) {
-    return this.json<{ StatusCode: number }>("POST", `/containers/${id}/wait`, { query: { condition: "not-running" }, timeoutMs: null });
+  /** Blocks until the container stops (a long poll: no engine timeout; `signal` abandons it). */
+  wait(id: string, signal?: AbortSignal) {
+    return this.json<{ StatusCode: number }>("POST", `/containers/${id}/wait`, { query: { condition: "not-running" }, timeoutMs: null, ...(signal ? { signal } : {}) });
   }
 
   inspect(id: string) {

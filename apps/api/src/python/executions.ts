@@ -356,7 +356,9 @@ export async function finishPythonJob(tx: Db, jobId: string, status: "succeeded"
     `UPDATE sandbox_executions SET status = $2, failure_code = $3, exit_code = $4, stdout_bytes = $5, stderr_bytes = $6, stdout_tail = $7, stderr_tail = $8,
        log_file_version_id = $9, output_folder_id = $10, rejected_outputs = $11::jsonb,
        image_digest = COALESCE($12, image_digest), python_version = COALESCE($13, python_version), package_manifest_sha256 = COALESCE($14, package_manifest_sha256),
-       limits = limits || COALESCE($15::jsonb, '{}'::jsonb), started_at = COALESCE(started_at, $16::timestamptz), ended_at = now()
+       limits = limits || COALESCE($15::jsonb, '{}'::jsonb), started_at = COALESCE(started_at, $16::timestamptz), ended_at = now(),
+       -- Sent to the Sandbox Manager: its DELETE is owed until the manager confirms it (ticket 28; retryRemoteCleanup).
+       cleanup_pending_at = CASE WHEN (SELECT submitted_attempt FROM jobs WHERE id = $1) IS NOT NULL THEN now() ELSE cleanup_pending_at END
      WHERE job_id = $1`,
     [jobId, status, status === "succeeded" ? null : code, f.exitCode ?? null, f.stdoutBytes ?? null, f.stderrBytes ?? null, storable(f.stdoutTail), storable(f.stderrTail),
       f.logVersionId ?? null, f.outputFolderId ?? null, JSON.stringify(f.rejectedOutputs ?? []),

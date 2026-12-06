@@ -59,6 +59,12 @@ describe.skipIf(SKIP_REASON !== null)(suiteTitle("Compose topology (RA-01 C1–C
     expect(tuning.filter((name) => !(name in env))).toEqual([]);
   });
 
+  it("forwards the job-worker's Python lease and pass interval, and lets the manager derive its collection timeout (ticket 28)", () => {
+    const services = composeConfig().services;
+    expect(services["job-worker"]!.environment).toMatchObject({ PYTHON_JOB_LEASE_SECONDS: "30", PYTHON_POLL_INTERVAL_MS: "500" });
+    expect(services["sandbox-manager"]!.environment?.SANDBOX_COLLECTION_TIMEOUT_S).toBe("");
+  });
+
   it("forwards every shared run_python setting with the same value to api, agent-worker, job-worker and sandbox-manager (ticket 27)", () => {
     const shared = ["PYTHON_EXECUTION_ENABLED", "PYTHON_DEFAULT_JOB_TIMEOUT_S", "PYTHON_MAX_JOB_TIMEOUT_S", "PYTHON_QUEUE_WAIT_BUDGET_S", "PYTHON_COLLECTION_MARGIN_S", "PYTHON_CANCEL_GRACE_S", "PYTHON_MAX_CONCURRENT_PER_WORKBENCH", "PYTHON_MAX_CONCURRENT_EXECUTIONS"];
     const services = composeConfig().services;
