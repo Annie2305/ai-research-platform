@@ -8,6 +8,8 @@ import { ApiRequestError } from "@/lib/api";
 interface Props {
   open: boolean;
   onOpenChange: (open: boolean) => void;
+  /** Where focus goes when the dialog closes (preventDefault to override Radix's return to the previously focused element). */
+  onCloseAutoFocus?: (e: Event) => void;
   kind: "file" | "folder";
   name: string;
   /** Resolves on success; a thrown error is shown inline. */
@@ -15,7 +17,7 @@ interface Props {
 }
 
 /** Confirmation for a soft delete (PR-5.5). Destructive actions never run without one. */
-export function DeleteDialog({ open, onOpenChange, kind, name, onConfirm }: Props) {
+export function DeleteDialog({ open, onOpenChange, kind, name, onConfirm, onCloseAutoFocus }: Props) {
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
@@ -40,7 +42,7 @@ export function DeleteDialog({ open, onOpenChange, kind, name, onConfirm }: Prop
         onOpenChange(o);
       }}
     >
-      <DialogContent>
+      <DialogContent onCloseAutoFocus={onCloseAutoFocus}>
         <DialogHeader>
           <DialogTitle>Delete {kind}?</DialogTitle>
           <DialogDescription className="break-words">

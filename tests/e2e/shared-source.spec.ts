@@ -3,8 +3,8 @@ import { DEV_SEED } from "../../packages/shared-types/src/dev-seed";
 import { clearPreferencesEachTest, openWorkbench, unique } from "./helpers";
 
 /**
- * Ticket 49: a shared item's source (owner workbench, granter, date) on right-click and from the keyboard, never in the
- * tree. Backend-agnostic (mock and real suites): the outsider shares its own uniquely named items from CoWoS-AP3,
+ * Ticket 49: a shared item's source (owner workbench, granter, date) on right-click, long-press and from the keyboard,
+ * never in the tree (HC-10: the item menu is its only entry point). Backend-agnostic (mock and real suites): the outsider shares its own uniquely named items from CoWoS-AP3,
  * which the researcher can't open, into CoWoS-AP6 through the grants API, and revokes them at the end.
  */
 
@@ -169,11 +169,18 @@ test("right-click and Shift+F10 show where a shared item comes from; items in a 
     await expect(menu(page).getByRole("menuitem")).toHaveCount(3); // the file's menu (source, Open, Version history)
     await soloLi.dispatchEvent("pointerup", { pointerType: "touch", isPrimary: true, bubbles: true });
     await page.keyboard.press("Escape");
-    // The toolbar's Actions menu offers it too, for a shared folder as well.
-    await sharedItem(page, dir).locator("> div").click();
-    await page.getByRole("button", { name: `Actions for ${dir}` }).click();
-    await expect(menu(page).getByTestId("shared-source")).toContainText(`Shared from ${W.ap3.name}`);
+    // The long-pressed item gets focus back when its menu closes (focus was elsewhere before the press).
+    await expect(soloLi).toBeFocused();
+    // A shared folder from the keyboard too (HC-10 removed the toolbar's Actions, which used to offer it): Shift+F10
+    // opens its menu with its source, and closing the menu returns focus to the folder.
+    const folderLi = sharedItem(page, dir);
+    await folderLi.focus();
+    await page.keyboard.press("Shift+F10");
+    await expect(menu(page).getByTestId("shared-source")).toHaveText(`Shared from ${W.ap3.name}${by}`);
+    await expect(menu(page).getByRole("menuitem")).toHaveCount(1);
     await page.keyboard.press("Escape");
+    await expect(menu(page)).toHaveCount(0);
+    await expect(folderLi).toBeFocused();
 
     // Revocation: the next menu asks again and no longer names the source; a reload drops the item, as before.
     await revoke(page, folderGrant.id);

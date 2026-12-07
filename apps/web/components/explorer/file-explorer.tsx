@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState, type DragEvent, type KeyboardEvent, type ReactNode } from "react";
+import { useCallback, useEffect, useId, useRef, useState, type DragEvent, type KeyboardEvent, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import type { File as ApiFile, Folder, FolderListing } from "@arp/shared-types";
 import {
@@ -10,7 +10,6 @@ import {
   CircleCheck,
   Clock,
   Copy,
-  Ellipsis,
   FileText,
   Folder as FolderIcon,
   FolderInput,
@@ -28,14 +27,6 @@ import {
 import { Group, Panel, Separator, useDefaultLayout } from "react-resizable-panels";
 import { Button } from "@/components/ui/button";
 import { ContextMenu, ContextMenuContent, ContextMenuItem, ContextMenuSeparator, ContextMenuShortcut, ContextMenuTrigger } from "@/components/ui/context-menu";
-import {
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuItem,
-  DropdownMenuSeparator,
-  DropdownMenuShortcut,
-  DropdownMenuTrigger,
-} from "@/components/ui/dropdown-menu";
 import { ApiRequestError, api } from "@/lib/api";
 import { safeStorage } from "@/lib/browser-storage";
 import { openContextMenuFromKeyboard } from "@/lib/context-menu-key";
@@ -49,8 +40,9 @@ import { NameDialog } from "./name-dialog";
 
 /**
  * File Explorer (PR-5.1 to PR-5.6, PR-5.9): the current workbench's logical folder tree, loaded one folder at a time,
- * and a read-only "Shared with this workbench" section. A scoped name/path search with type filters (HC-07) covers the
- * tree with its results while active; the tree stays mounted, so clearing the search returns to it unchanged.
+ * and a read-only "Shared with this workbench" section. A scoped name/path search (HC-07) covers the tree with its
+ * results while active; the tree stays mounted, so clearing the search returns to it unchanged. Item actions live in
+ * the item's menu (right-click, Shift+F10 / context-menu key, touch long-press; HC-10 removed the toolbar's Actions).
  * Owners and editors upload, create, rename, move (drag and drop or the Move action), copy and delete.
  * Viewers and shared items are read-only. Every write is re-checked by the API.
  */
@@ -68,6 +60,10 @@ interface Props {
   /** Bumped by the parent when files changed elsewhere (saves in the viewer, agent output). Hook point for PR-5.7. */
   refreshSignal?: number;
 }
+
+/** The own tree's accessible name (it is focusable, so focus can rest on it when it has no items). */
+const OWN_TREE = "Workbench files";
+const treeFocusClass = "outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/50";
 
 /** Listing key for the root folder, whose ID the listing route doesn't need. */
 const ROOT = "";
@@ -96,7 +92,8 @@ interface Entry {
   file?: ApiFile;
 }
 
-type DialogState = { kind: "new-folder" } | { kind: "rename" | "copy" | "delete"; entry: Entry } | null;
+/** New folder names the folder it creates in (the toolbar: the current target; a menu: the item's folder, or the root). */
+type DialogState = { kind: "new-folder"; place: Place } | { kind: "rename" | "copy" | "delete"; entry: Entry } | null;
 type Notice = { kind: "status" | "error"; text: string } | null;
 
 /** One set of files chosen or dropped together (HC-05). `pass` is the keys sent in the current or last pass. */
@@ -139,6 +136,9 @@ export function FileExplorer({ workbenchId, workbenchName, canWrite, onOpenFile,
   const loadedKeys = useRef<Set<string>>(new Set());
   /** Entries rendered in this pass, by ID, so a right-click can find the item it landed on. */
   const entryIndex = useRef(new Map<string, Entry>());
+  const explorerRoot = useRef<HTMLDivElement>(null);
+  /** Describes both trees: the item menu is the only place for item actions (HC-10), so say how to open it. */
+  const menuHintId = useId();
   const split = useDefaultLayout({ id: layoutStorageKey, panelIds: ["own", "shared"], storage: safeStorage });
   /** Bumped when a loaded folder is re-fetched (after a write here, or a change signalled from elsewhere). */
   const [filesRevision, setFilesRevision] = useState(0);
@@ -147,12 +147,15 @@ export function FileExplorer({ workbenchId, workbenchName, canWrite, onOpenFile,
   const [sharedFailed, setSharedFailed] = useState(false);
   /** A write succeeded: an open search asks again, whether or not the tree's follow-up listing works. */
   const filesChanged = () => setFilesRevision((n) => n + 1);
+  /** Read after a frame by `focusItem`, so it sees whether results cover the tree now. */
+  const searchCovering = useRef(false);
   const search = useFileSearch({
     workbenchId,
     revision: filesRevision,
     onOpenFile,
     sharedEmpty: !!shared && !sharedFailed && (shared.folders?.length ?? 0) + (shared.files?.length ?? 0) === 0,
   });
+  searchCovering.current = search.covering;
   const searchScopeName = workbenchName ?? "this workbench";
 
   /** Re-fetches one folder of this workbench. */
@@ -400,12 +403,16 @@ export function FileExplorer({ workbenchId, workbenchName, canWrite, onOpenFile,
     if (!destId) return setNotice({ kind: "error", text: "Couldn't find the top-level folder. Reload the page and try again." });
     setBusy(true);
     setNotice(null);
+    // Move here (the Move panel), not a drag: focus follows the item to its new place once the listings show it.
+    const viaPanel = movingRef.current?.id === entry.id;
+    let moved = false;
     try {
       if (entry.kind === "file") await api.moveFile(entry.id, destId);
       else await api.moveFolder(entry.id, destId);
+      moved = true;
       filesChanged();
       setSelected({ ...entry, path: joinPath(dest.path, entry.name), parent: dest });
-      setMoving(null);
+      if (viaPanel) endMove(false);
       setNotice({ kind: "status", text: `Moved ${entry.name} to ${dest.path}.` });
       expand(dest.key);
       if (dest.key !== ROOT) loadedKeys.current.add(dest.key);
@@ -419,6 +426,8 @@ export function FileExplorer({ workbenchId, workbenchName, canWrite, onOpenFile,
       setBusy(false);
       await refreshLoaded();
     }
+    // The destination's own row if the item isn't shown there (or wasn't listed), never the page.
+    if (moved && viaPanel) focusItem([entry.id, dest.key], OWN_TREE);
   }
 
   /** Names in `place` other than `except`, for uniqueness checks in dialogs. */
@@ -437,11 +446,11 @@ export function FileExplorer({ workbenchId, workbenchName, canWrite, onOpenFile,
     if (e.key === "F2") {
       e.preventDefault();
       setSelected(entry);
-      setDialog({ kind: "rename", entry });
+      openDialog({ kind: "rename", entry }, e.currentTarget);
     } else if (e.key === "Delete" || (e.key === "Backspace" && e.metaKey)) {
       e.preventDefault();
       setSelected(entry);
-      setDialog({ kind: "delete", entry });
+      openDialog({ kind: "delete", entry }, e.currentTarget);
     }
   };
 
@@ -450,6 +459,15 @@ export function FileExplorer({ workbenchId, workbenchName, canWrite, onOpenFile,
     if (e.defaultPrevented) return;
     const items = [...e.currentTarget.querySelectorAll<HTMLElement>('[role="treeitem"]:not([aria-disabled="true"])')];
     const current = document.activeElement as HTMLElement | null;
+    // Focus on the tree itself (after the last item was deleted, say): Down/Home go to the first item, Up/End the last.
+    if (current === e.currentTarget) {
+      const next = e.key === "ArrowDown" || e.key === "Home" ? items[0] : e.key === "ArrowUp" || e.key === "End" ? items.at(-1) : undefined;
+      if (next) {
+        e.preventDefault();
+        next.focus();
+      }
+      return;
+    }
     const i = current ? items.indexOf(current) : -1;
     if (i < 0) return;
     let next: HTMLElement | null | undefined;
@@ -586,28 +604,35 @@ export function FileExplorer({ workbenchId, workbenchName, canWrite, onOpenFile,
 
   // Move mode: the Move action closes its menu, so focus goes to the instructions, and Escape works from anywhere.
   const movePanel = useRef<HTMLDivElement>(null);
+  /** Leaving move mode (Cancel, Escape or a finished move): focus goes back to the item that was being moved. */
+  const movingRef = useRef(moving);
+  movingRef.current = moving;
+  const endMove = (focus = true) => {
+    const entry = movingRef.current;
+    setMoving(null);
+    if (entry && focus) focusItem([entry.id, entry.parent.key], OWN_TREE);
+  };
   const isMoving = moving !== null;
   useEffect(() => {
     if (!isMoving) return;
     movePanel.current?.focus();
-    const onKey = (e: globalThis.KeyboardEvent) => e.key === "Escape" && setMoving(null);
+    const onKey = (e: globalThis.KeyboardEvent) => e.key === "Escape" && endMove();
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [isMoving]);
 
-  /**
-   * Actions for an item (or, with no item, for the folder under the pointer), shared by the toolbar's Actions menu
-   * and the right-click menu so both always offer the same thing.
-   */
-  const actionItems = (entry: Entry | null, kit: MenuKit): ReactNode => {
-    const { Item, Separator: Sep, Shortcut } = kit;
+  /** Actions for an item, or, with no item (empty tree space), the top-level Upload file and New folder. */
+  const actionItems = (entry: Entry | null): ReactNode => {
+    const Item = ContextMenuItem;
+    const Sep = ContextMenuSeparator;
+    const Shortcut = ContextMenuShortcut;
     if (!entry) {
       return canWrite ? (
         <>
-          <Item disabled={locked} onSelect={() => fileInput.current?.click()}>
+          <Item disabled={locked} onSelect={() => chooseUpload(ROOT_PLACE)}>
             <Upload aria-hidden /> Upload file…
           </Item>
-          <Item onSelect={() => setDialog({ kind: "new-folder" })}>
+          <Item onSelect={() => openDialog({ kind: "new-folder", place: ROOT_PLACE }, menuOrigin.current)}>
             <FolderPlus aria-hidden /> New folder…
           </Item>
         </>
@@ -631,34 +656,34 @@ export function FileExplorer({ workbenchId, workbenchName, canWrite, onOpenFile,
     if (editableEntry) {
       if (entry.kind === "folder") {
         items.push(
-          <Item key="upload" disabled={locked} onSelect={() => fileInput.current?.click()}>
+          <Item key="upload" disabled={locked} onSelect={() => chooseUpload({ key: entry.id, path: entry.path })}>
             <Upload aria-hidden /> Upload file here…
           </Item>,
-          <Item key="new" onSelect={() => setDialog({ kind: "new-folder" })}>
+          <Item key="new" onSelect={() => openDialog({ kind: "new-folder", place: { key: entry.id, path: entry.path } }, menuOrigin.current)}>
             <FolderPlus aria-hidden /> New folder here…
           </Item>,
         );
       }
       if (items.length) items.push(<Sep key="sep1" />);
       items.push(
-        <Item key="rename" onSelect={() => setDialog({ kind: "rename", entry })}>
+        <Item key="rename" onSelect={() => openDialog({ kind: "rename", entry }, menuOrigin.current)}>
           <Pencil aria-hidden /> Rename…
           <Shortcut>F2</Shortcut>
         </Item>,
-        <Item key="move" onSelect={() => (setMoving(entry), setNotice(null))}>
+        <Item key="move" onSelect={() => ((focusAfterMenu.current = () => movePanel.current?.focus()), setMoving(entry), setNotice(null))}>
           <FolderInput aria-hidden /> Move…
         </Item>,
       );
       if (entry.kind === "file") {
         items.push(
-          <Item key="copy" onSelect={() => setDialog({ kind: "copy", entry })}>
+          <Item key="copy" onSelect={() => openDialog({ kind: "copy", entry }, menuOrigin.current)}>
             <Copy aria-hidden /> Make a copy…
           </Item>,
         );
       }
       items.push(
         <Sep key="sep2" />,
-        <Item key="delete" variant="destructive" onSelect={() => setDialog({ kind: "delete", entry })}>
+        <Item key="delete" variant="destructive" onSelect={() => openDialog({ kind: "delete", entry }, menuOrigin.current)}>
           <Trash2 aria-hidden /> Delete…
           <Shortcut>Del</Shortcut>
         </Item>,
@@ -667,7 +692,7 @@ export function FileExplorer({ workbenchId, workbenchName, canWrite, onOpenFile,
     // A shared item names its source first (ticket 49): the grants covering it now, asked for when the menu opens.
     if (entry.shared) {
       // Keyed per open and item: a reopen (even while the closing menu is still mounted) asks again from scratch.
-      return [<SharedSourceItems key={`source-${entry.id}-${menuOpens}`} workbenchId={workbenchId} itemId={entry.id} Item={Item} />, items.length ? <Sep key="sep-source" /> : null, ...items];
+      return [<SharedSourceItems key={`source-${entry.id}-${menuOpens}`} workbenchId={workbenchId} itemId={entry.id} />, items.length ? <Sep key="sep-source" /> : null, ...items];
     }
     if (items.length === 0) items.push(<Item key="none" disabled>No actions for this folder</Item>);
     return items;
@@ -678,15 +703,22 @@ export function FileExplorer({ workbenchId, workbenchName, canWrite, onOpenFile,
    * contextmenu event) selects the item under it as the menu opens.
    */
   const [menuEntry, setMenuEntry] = useState<Entry | null>(null);
-  /** Counts menu opens (context menu and Actions), so per-open lookups never reuse an earlier open's answer. */
+  /** Counts menu opens, so per-open lookups never reuse an earlier open's answer. */
   const [menuOpens, setMenuOpens] = useState(0);
-  const pointedEntry = useRef<Entry | null>(null);
+  const pointed = useRef<{ entry: Entry | null; row: HTMLElement | null }>({ entry: null, row: null });
+  /** The tree item the open menu belongs to: closing the menu without a command puts focus back on it. */
+  const menuOrigin = useRef<HTMLElement | null>(null);
+  /** Set by a command whose next step isn't a dialog (Move: its instructions), run once the menu has closed. */
+  const focusAfterMenu = useRef<(() => void) | null>(null);
   const contextMenuOpen = useRef(false);
-  const entryAt = (target: EventTarget | null) => {
-    const li = (target as HTMLElement | null)?.closest<HTMLElement>("[data-entry-id]");
-    return li ? (entryIndex.current.get(li.dataset.entryId!) ?? null) : null;
+  const pointAt = (target: EventTarget | null) => {
+    const row = (target as HTMLElement | null)?.closest<HTMLElement>("[data-entry-id]") ?? null;
+    pointed.current = { row, entry: row ? (entryIndex.current.get(row.dataset.entryId!) ?? null) : null };
   };
-  const targetMenu = (entry: Entry | null) => {
+  const targetMenu = () => {
+    const { entry, row } = pointed.current;
+    menuOrigin.current = entry ? row : null;
+    focusAfterMenu.current = null;
     setMenuEntry(entry);
     setMenuOpens((n) => n + 1);
     if (entry) setSelected(entry);
@@ -694,23 +726,97 @@ export function FileExplorer({ workbenchId, workbenchName, canWrite, onOpenFile,
   // A contextmenu event while the menu is already open (which Radix doesn't report as a new open) retargets it;
   // otherwise the open below targets it, once per open.
   const onContextMenuCapture = (e: React.MouseEvent) => {
-    pointedEntry.current = entryAt(e.target);
-    if (contextMenuOpen.current) targetMenu(pointedEntry.current);
+    pointAt(e.target);
+    if (contextMenuOpen.current) targetMenu();
   };
   const onPointerDownCapture = (e: React.PointerEvent) => {
-    if (e.pointerType !== "mouse") pointedEntry.current = entryAt(e.target);
+    if (e.pointerType !== "mouse") pointAt(e.target);
   };
   // A long-press opens with no contextmenu event: target the item its pointer went down on.
   const onContextMenuOpenChange = (open: boolean) => {
     contextMenuOpen.current = open;
-    if (open) targetMenu(pointedEntry.current);
+    if (open) targetMenu();
+  };
+  /**
+   * Radix returns focus to whatever had it before the menu opened, which after a touch long-press (or a right-click on
+   * a row that wasn't focused) isn't the item. Put it on the menu's item instead, unless the chosen command takes focus
+   * (Move's instructions) or already has it (a dialog); with no item (empty space) Radix's default stands.
+   */
+  const onMenuCloseAutoFocus = (e: Event) => {
+    const after = focusAfterMenu.current;
+    focusAfterMenu.current = null;
+    if (after) {
+      e.preventDefault();
+      after();
+      return;
+    }
+    const origin = menuOrigin.current;
+    if (!origin?.isConnected) return;
+    // The command hid the Explorer (Open or Version history in the compact layout): the shell moves focus to the
+    // viewer once the menu is gone (AppShell, on revealViewer), so don't put it on an item nobody can see.
+    if (!origin.checkVisibility()) return e.preventDefault();
+    const now = document.activeElement;
+    const commandMovedFocus = now && now !== document.body && !now.closest("[data-slot=context-menu-content]");
+    e.preventDefault();
+    if (!commandMovedFocus) origin.focus({ preventScroll: true });
   };
 
+  /** Where the file chooser's files go: set by whichever control opened it (the toolbar, or a menu's folder or root). */
+  const uploadPlace = useRef<Place>(ROOT_PLACE);
+  const chooseUpload = (place: Place) => {
+    uploadPlace.current = place;
+    fileInput.current?.click();
+  };
+
+  /**
+   * Where focus goes when an item dialog closes (Cancel, Escape or done): the item it was opened for, or, if that item
+   * is gone (deleted), the next item, the previous one or its parent folder, else the tree itself (focusable, so an
+   * emptied tree still holds focus). A dialog opened from a toolbar button returns to that button.
+   */
+  const dialogReturn = useRef<{ ids: string[]; tree: string | null; button?: HTMLElement } | null>(null);
+  const newFolderPlace = dialog?.kind === "new-folder" ? dialog.place : target;
+  const openDialog = (next: NonNullable<DialogState>, origin: HTMLElement | null, from: "item" | "button" = "item") => {
+    if (from === "button") dialogReturn.current = { ids: [], tree: null, button: origin ?? undefined };
+    else if (!origin) dialogReturn.current = { ids: [], tree: OWN_TREE };
+    else {
+      const tree = origin.closest<HTMLElement>('[role="tree"]');
+      const items = tree ? [...tree.querySelectorAll<HTMLElement>("[data-entry-id]")] : [];
+      const i = items.indexOf(origin);
+      const parent = origin.parentElement?.closest<HTMLElement>("[data-entry-id]");
+      dialogReturn.current = {
+        ids: [origin, items[i + 1], items[i - 1], parent].flatMap((el) => (el?.dataset.entryId ? [el.dataset.entryId] : [])),
+        tree: tree?.getAttribute("aria-label") ?? null,
+      };
+    }
+    setDialog(next);
+  };
+  const restoreDialogFocus = (e: Event) => {
+    const back = dialogReturn.current;
+    dialogReturn.current = null;
+    if (!back) return;
+    e.preventDefault();
+    if (back.button) {
+      const button = back.button;
+      requestAnimationFrame(() => button.focus());
+    } else focusItem(back.ids, back.tree ?? OWN_TREE);
+  };
+  /**
+   * Focuses the first of `ids` still shown, else the tree's tabbable item, else the tree itself. A frame later, so a
+   * listing refreshed as a dialog or the Move panel closed has rendered.
+   */
+  const focusItem = (ids: string[], treeLabel: string) =>
+    requestAnimationFrame(() => {
+      const root = explorerRoot.current;
+      if (!root) return;
+      // Search results cover the tree (its rows are there but invisible): the search field is what's on screen.
+      if (searchCovering.current) return search.input.current?.focus();
+      const byId = (id: string) => root.querySelector<HTMLElement>(`[data-entry-id="${CSS.escape(id)}"]`);
+      const tree = root.querySelector<HTMLElement>(`[role="tree"][aria-label="${CSS.escape(treeLabel)}"]`);
+      const el = ids.map(byId).find((x) => x?.checkVisibility()) ?? tree?.querySelector<HTMLElement>('[role="treeitem"][tabindex="0"]') ?? tree;
+      el?.focus();
+    });
+
   const hasShared = (shared?.folders?.length ?? 0) + (shared?.files?.length ?? 0) > 0;
-  const canEditSelected = writable(selected);
-  const showHistory = selected?.kind === "file";
-  /** A shared item's actions name its source, so even a shared folder has a menu (ticket 49). */
-  const selectedShared = !!selected?.shared;
   entryIndex.current = new Map();
 
   const ownTree = (
@@ -725,7 +831,7 @@ export function FileExplorer({ workbenchId, workbenchName, canWrite, onOpenFile,
         </p>
       ) : (
         // Bottom padding keeps empty space to drop on, which moves items to the top level.
-        <ul role="tree" aria-label="Workbench files" className="pb-6" onKeyDown={onTreeKeyDown}>
+        <ul role="tree" aria-label={OWN_TREE} aria-describedby={menuHintId} tabIndex={-1} className={cn("pb-6", treeFocusClass)} onKeyDown={onTreeKeyDown}>
           {renderListing(listings[ROOT], ROOT_PLACE, 1, {
             shared: false,
             emptyText: canWrite ? "No files yet. Upload a file or drop one here." : "This workbench has no files yet.",
@@ -738,61 +844,41 @@ export function FileExplorer({ workbenchId, workbenchName, canWrite, onOpenFile,
   );
 
   return (
-    <div className="flex h-full flex-col text-sm">
+    <div ref={explorerRoot} className="flex h-full flex-col text-sm">
       <div className="flex flex-col gap-1 border-b px-2 py-1.5">
         <FileSearchControls search={search} workbenchName={searchScopeName} />
-        <div className="flex flex-wrap items-center gap-1">
-          {canWrite && (
-            <>
-              {/* aria-disabled, not disabled, so focus stays on the button while its files upload. */}
-              <Button
-                ref={uploadButton}
-                variant="ghost"
-                size="sm"
-                aria-disabled={locked || undefined}
-                className="aria-disabled:opacity-50"
-                onClick={() => !locked && fileInput.current?.click()}
-              >
-                {uploads?.running ? <LoaderCircle aria-hidden className="animate-spin motion-reduce:animate-none" /> : <Upload aria-hidden />}
-                {uploads?.running ? "Uploading…" : "Upload file"}
-              </Button>
-              <Button variant="ghost" size="sm" disabled={locked} onClick={() => setDialog({ kind: "new-folder" })}>
-                <FolderPlus aria-hidden />
-                New folder
-              </Button>
-            </>
-          )}
-          <DropdownMenu onOpenChange={(open) => open && setMenuOpens((n) => n + 1)}>
-            <DropdownMenuTrigger asChild>
-              <Button
-                variant="ghost"
-                size="sm"
-                disabled={locked || !!moving || (!!selected && !canEditSelected && !showHistory && !selectedShared)}
-                aria-disabled={!selected || undefined}
-                aria-label={selected ? `Actions for ${selected.name}` : "Actions: select a file or folder first"}
-                title={selected ? undefined : "Select a file or folder first"}
-                className={cn(!selected && "opacity-50")}
-              >
-                <Ellipsis aria-hidden />
-                Actions
-              </Button>
-            </DropdownMenuTrigger>
-            {selected && (
-              <DropdownMenuContent align="start" className="w-52">
-                {actionItems(selected, { Item: DropdownMenuItem, Separator: DropdownMenuSeparator, Shortcut: DropdownMenuShortcut })}
-              </DropdownMenuContent>
-            )}
-          </DropdownMenu>
-          <input
-            ref={fileInput}
-            type="file"
-            multiple
-            hidden
-            tabIndex={-1}
-            aria-hidden
-            onChange={(e) => e.target.files?.length && void uploadFiles(Array.from(e.target.files), target)}
-          />
-        </div>
+        {canWrite && (
+          <div className="flex flex-wrap items-center gap-1">
+            {/* aria-disabled, not disabled, so focus stays on the button while its files upload. */}
+            <Button
+              ref={uploadButton}
+              variant="ghost"
+              size="sm"
+              aria-disabled={locked || undefined}
+              className="aria-disabled:opacity-50"
+              onClick={() => !locked && chooseUpload(target)}
+            >
+              {uploads?.running ? <LoaderCircle aria-hidden className="animate-spin motion-reduce:animate-none" /> : <Upload aria-hidden />}
+              {uploads?.running ? "Uploading…" : "Upload file"}
+            </Button>
+            <Button variant="ghost" size="sm" disabled={locked} onClick={(e) => openDialog({ kind: "new-folder", place: target }, e.currentTarget, "button")}>
+              <FolderPlus aria-hidden />
+              New folder
+            </Button>
+          </div>
+        )}
+        <p id={menuHintId} className="sr-only">
+          For an item&apos;s actions, press Shift+F10 or the context-menu key, right-click it, or touch and hold it.
+        </p>
+        <input
+          ref={fileInput}
+          type="file"
+          multiple
+          hidden
+          tabIndex={-1}
+          aria-hidden
+          onChange={(e) => e.target.files?.length && void uploadFiles(Array.from(e.target.files), uploadPlace.current)}
+        />
         <div className="flex min-h-6 min-w-0 items-center gap-1 px-1 text-xs text-muted-foreground">
           <span className="truncate" data-testid="explorer-target" title={selected?.shared ? selected.path : target.path}>
             {selected?.shared ? `Shared: ${selected.name} (read-only)` : canWrite ? `Into: ${target.path}` : selected ? `Selected: ${selected.path}` : "Select a file or folder"}
@@ -820,7 +906,7 @@ export function FileExplorer({ workbenchId, workbenchName, canWrite, onOpenFile,
             <Button size="xs" disabled={busy || !!moveHereProblem} onClick={() => void moveEntry(moving, target)}>
               Move here
             </Button>
-            <Button size="xs" variant="ghost" onClick={() => setMoving(null)}>
+            <Button size="xs" variant="ghost" onClick={() => endMove()}>
               Cancel
             </Button>
             <span className={cn("min-w-0 truncate", moveHereProblem ? "text-destructive" : "text-muted-foreground")} title={moveHereProblem ?? target.path}>
@@ -874,7 +960,7 @@ export function FileExplorer({ workbenchId, workbenchName, canWrite, onOpenFile,
               Shared with this workbench
               <span className="font-normal">Read-only</span>
             </h3>
-            <ul role="tree" aria-label="Shared with this workbench" onKeyDown={onTreeKeyDown}>
+            <ul role="tree" aria-label="Shared with this workbench" aria-describedby={menuHintId} tabIndex={-1} className={treeFocusClass} onKeyDown={onTreeKeyDown}>
               {renderListing(shared ?? undefined, ROOT_PLACE, 1, {
                 shared: true,
                 emptyText: "",
@@ -896,8 +982,14 @@ export function FileExplorer({ workbenchId, workbenchName, canWrite, onOpenFile,
             )}
           </div>
         </ContextMenuTrigger>
-        <ContextMenuContent className="w-56">
-          {actionItems(menuEntry, { Item: ContextMenuItem, Separator: ContextMenuSeparator, Shortcut: ContextMenuShortcut })}
+        {/* Radix flips the menu to the pointer's other side but doesn't shift it sideways, so on a narrow screen it is
+            capped to the room on that side (8 px from the edge); the shortcut column then sits closer. */}
+        <ContextMenuContent
+          className="w-56 max-w-(--radix-context-menu-content-available-width)"
+          collisionPadding={8}
+          onCloseAutoFocus={onMenuCloseAutoFocus}
+        >
+          {actionItems(menuEntry)}
         </ContextMenuContent>
       </ContextMenu>
       <FileSearchResults search={search} workbenchName={searchScopeName} liveRoot={liveRoot} />
@@ -909,12 +1001,13 @@ export function FileExplorer({ workbenchId, workbenchName, canWrite, onOpenFile,
           onOpenChange={(o) => !o && setDialog(null)}
           noun="folder"
           title="New folder"
-          description={`Create a folder in ${target.path}.`}
+          description={`Create a folder in ${newFolderPlace.path}.`}
           submitLabel="Create folder"
-          parentPath={target.path}
-          siblingNames={namesIn(target)}
+          parentPath={newFolderPlace.path}
+          siblingNames={namesIn(newFolderPlace)}
+          onCloseAutoFocus={restoreDialogFocus}
           onSubmit={async (name) => {
-            const t = target;
+            const t = newFolderPlace;
             await api.createFolder(workbenchId, t.key === ROOT ? undefined : t.key, name);
             filesChanged();
             setNotice({ kind: "status", text: `Created folder ${joinPath(t.path, name)}.` });
@@ -927,6 +1020,7 @@ export function FileExplorer({ workbenchId, workbenchName, canWrite, onOpenFile,
         <NameDialog
           open
           onOpenChange={(o) => !o && setDialog(null)}
+          onCloseAutoFocus={restoreDialogFocus}
           noun={dialog.entry.kind}
           title={`Rename ${dialog.entry.kind}`}
           description={`Renaming keeps the ${dialog.entry.kind === "file" ? "file's versions and history" : "folder's contents"}.`}
@@ -950,6 +1044,7 @@ export function FileExplorer({ workbenchId, workbenchName, canWrite, onOpenFile,
         <NameDialog
           open
           onOpenChange={(o) => !o && setDialog(null)}
+          onCloseAutoFocus={restoreDialogFocus}
           noun="file"
           title="Make a copy"
           description={`The copy is a new file in ${dialog.entry.parent.path} with the latest version's contents.`}
@@ -970,6 +1065,7 @@ export function FileExplorer({ workbenchId, workbenchName, canWrite, onOpenFile,
         <DeleteDialog
           open
           onOpenChange={(o) => !o && setDialog(null)}
+          onCloseAutoFocus={restoreDialogFocus}
           kind={dialog.entry.kind}
           name={dialog.entry.name}
           onConfirm={async () => {
@@ -1074,7 +1170,7 @@ function UploadIcon({ status }: { status: UploadItem["status"] }) {
  * Informational items: selecting one keeps the menu open, but they're focusable so the keyboard and screen readers
  * reach them.
  */
-function SharedSourceItems({ workbenchId, itemId, Item }: { workbenchId: string; itemId: string; Item: MenuKit["Item"] }) {
+function SharedSourceItems({ workbenchId, itemId }: { workbenchId: string; itemId: string }) {
   const [state, setState] = useState<{ grants: GrantWithSource[] } | { error: string } | null>(null);
   useEffect(() => {
     let live = true;
@@ -1097,7 +1193,7 @@ function SharedSourceItems({ workbenchId, itemId, Item }: { workbenchId: string;
         ? [{ from: "No longer shared with this workbench" }]
         : state.grants.map((g) => ({ from: sharedFromText(g), by: sharedByText(g) }));
   return lines.map((line, i) => (
-    <Item key={`line-${i}`} onSelect={keepOpen} data-testid="shared-source" className="items-start">
+    <ContextMenuItem key={`line-${i}`} onSelect={keepOpen} data-testid="shared-source" className="items-start">
       <Share2 aria-hidden className="mt-0.5" />
       <span className="flex min-w-0 flex-col">
         <span className="break-words">{line.from}</span>
@@ -1105,14 +1201,8 @@ function SharedSourceItems({ workbenchId, itemId, Item }: { workbenchId: string;
             would move a resting mouse pointer onto another item and take the highlight (and focus) with it. */}
         {line.by ? <span className="text-xs break-words text-muted-foreground">{line.by}</span> : <span aria-hidden className="text-xs">{"\u00a0"}</span>}
       </span>
-    </Item>
+    </ContextMenuItem>
   ));
-}
-
-interface MenuKit {
-  Item: typeof DropdownMenuItem | typeof ContextMenuItem;
-  Separator: typeof DropdownMenuSeparator | typeof ContextMenuSeparator;
-  Shortcut: typeof DropdownMenuShortcut | typeof ContextMenuShortcut;
 }
 
 type DragProps = Partial<{

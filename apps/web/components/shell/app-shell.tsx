@@ -107,7 +107,8 @@ export function AppShell({ userId, topBar, actions = [], explorer, threads, view
 
   // Opening a file shows the viewer. In the compact layout that hides the pane the open came from; if focus was in it
   // (or is nowhere), it moves to the opened file's tab in the viewer, or its Fullscreen button. Focus on a control that
-  // is still visible (a header button, say) stays where it is.
+  // is still visible (a header button, say) stays where it is. An open chosen from a menu (the Explorer's item menu)
+  // waits until that menu has closed, since focus is still in it during its exit animation.
   const focusViewerAfterReveal = useRef(false);
   useEffect(() => {
     if (!revealViewer) return;
@@ -118,13 +119,23 @@ export function AppShell({ userId, topBar, actions = [], explorer, threads, view
   useEffect(() => {
     if (pane !== "viewer" || !focusViewerAfterReveal.current) return;
     focusViewerAfterReveal.current = false;
-    const frame = requestAnimationFrame(() => {
+    const deadline = performance.now() + 1000;
+    let frame = 0;
+    const attempt = () => {
       const viewer = viewerRef.current;
       const focused = document.activeElement as HTMLElement | null;
+      // A menu that is closing (data-state="closed" during its exit animation); an open one, such as the viewer's
+      // version picker that Version history opens, is where focus belongs.
+      const closing = focused?.closest('[role="menu"][data-state="closed"]');
+      if (closing && !viewer?.contains(closing) && performance.now() < deadline) {
+        frame = requestAnimationFrame(attempt);
+        return;
+      }
       const lost = !focused || focused === document.body || !focused.checkVisibility();
       if (!viewer || viewer.contains(focused) || !lost) return;
       (viewer.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]') ?? fullscreenButtonRef.current)?.focus();
-    });
+    };
+    frame = requestAnimationFrame(attempt);
     return () => cancelAnimationFrame(frame);
   }, [pane, revealViewer]);
 

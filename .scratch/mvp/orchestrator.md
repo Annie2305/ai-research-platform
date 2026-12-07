@@ -33,7 +33,8 @@ Work strictly in this order, one ticket at a time. Before starting one, check th
 | 19 | `36-script-tools.md` | **Done** (2026-12-07). Three review rounds plus a micro-fix. |
 | 20 | `29-mvp-exit.md` | **Done** (2026-12-07): MVP exit met locally; pending Product Owner confirmations and a green `Sandbox security` CI run. |
 | 21 | HC-09 | **Done** (2026-12-07). Three review rounds plus two small follow-ups. |
-| 22 | HC-10, HC-11 | In progress (2026-12-07). |
+| 22 | HC-10 | **Done** (2026-12-07). Three review rounds plus a small follow-up. |
+| 23 | HC-11 | In progress (2026-12-07). |
 | — | HC-06 | **Left as is** (Product Owner, 2026-11-19): recovery and purge policy undecided (F-07). |
 
 MVP tickets are in `.scratch/mvp/issues/` (`**Status:**` line); HC tickets in `.scratch/ui-healthcheck/issues/` (`Status:` line, plus the table in `.scratch/ui-healthcheck/tickets.md`). When the queue changes, update this table.

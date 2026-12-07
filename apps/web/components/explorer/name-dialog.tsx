@@ -24,6 +24,8 @@ const duplicateMessage = (name: string, parentPath: string) => `An item named â€
 interface Props {
   open: boolean;
   onOpenChange: (open: boolean) => void;
+  /** Where focus goes when the dialog closes (preventDefault to override Radix's return to the previously focused element). */
+  onCloseAutoFocus?: (e: Event) => void;
   noun: Noun;
   title: string;
   description: string;
@@ -40,7 +42,7 @@ interface Props {
 }
 
 /** Name entry for new folders, renames and copies. */
-export function NameDialog({ open, onOpenChange, noun, title, description, submitLabel, initialName = "", parentPath, siblingNames, closeIfUnchanged = false, onSubmit }: Props) {
+export function NameDialog({ open, onOpenChange, noun, title, description, submitLabel, initialName = "", parentPath, siblingNames, closeIfUnchanged = false, onSubmit, onCloseAutoFocus }: Props) {
   const [name, setName] = useState(initialName);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -75,7 +77,7 @@ export function NameDialog({ open, onOpenChange, noun, title, description, submi
         onOpenChange(o);
       }}
     >
-      <DialogContent>
+      <DialogContent onCloseAutoFocus={onCloseAutoFocus}>
         <form onSubmit={handleSubmit} className="grid gap-4">
           <DialogHeader>
             <DialogTitle>{title}</DialogTitle>

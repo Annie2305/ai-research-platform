@@ -36,10 +36,10 @@ export async function openWorkbench(page: Page, name: string) {
 
 export const workbenchIdOf = (page: Page) => new URL(page.url()).pathname.split("/").pop()!;
 
-/** Opens the Actions menu for the selected item and picks an action. */
+/** Opens the selected tree item's menu (right-click on its own row, not a child's) and picks an action. */
 export async function runAction(page: Page, action: string) {
-  await page.getByRole("button", { name: /^Actions for / }).click();
-  await page.getByRole("menuitem", { name: action }).click();
+  await page.locator('[role="treeitem"][aria-selected="true"]').locator("> div").click({ button: "right" });
+  await page.getByRole("menu").getByRole("menuitem", { name: action }).click();
 }
 
 /** Uploads `contents` to `path` in the current workbench through the API (same route the UI uses). */

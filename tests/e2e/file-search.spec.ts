@@ -1,9 +1,9 @@
 import { expect, test, type Page, type Route } from "@playwright/test";
 import { DEV_SEED } from "../../packages/shared-types/src/dev-seed";
-import { apiUpload, clearPreferencesEachTest, item, openWorkbench, runAction, tree, unique, workbenchIdOf } from "./helpers";
+import { apiUpload, clearPreferencesEachTest, item, openWorkbench, tree, unique, workbenchIdOf } from "./helpers";
 
 /**
- * HC-07: scoped name/path search and type filters in the Explorer. Backend-agnostic (runs in the mock and real suites):
+ * HC-07: scoped name/path search in the Explorer (HC-10 removed its file-type filter). Backend-agnostic (runs in the mock and real suites):
  * each test uploads its own files under a unique name. Shared resources exist only in the mock until grants (ticket 25),
  * so the shared-result checks run where the workbench has something shared.
  */
@@ -12,7 +12,6 @@ clearPreferencesEachTest();
 
 const explorer = (page: Page) => page.getByRole("region", { name: "File Explorer", exact: true });
 const searchbox = (page: Page) => explorer(page).getByRole("combobox", { name: "Search by name or path", exact: true });
-const typeFilter = (page: Page) => explorer(page).getByRole("combobox", { name: "File type", exact: true });
 const results = (page: Page) => explorer(page).getByRole("listbox", { name: "Search results", exact: true });
 const options = (page: Page) => results(page).getByRole("option");
 /** The result whose path line is exactly `path` (so /a/r.txt never matches /a/r.txt.bak). */
@@ -44,7 +43,7 @@ async function seed(page: Page, paths: string[]) {
   await expect(tree(page)).toBeVisible();
 }
 
-test("finds files in closed, never-opened folders, filters by path and type, opens results by keyboard and returns to the same tree", async ({ page }) => {
+test("finds files in closed, never-opened folders, filters by path, opens results by keyboard and returns to the same tree", async ({ page }) => {
   const tag = unique("hc07");
   const inner = `/${tag}/deep/inner/${tag}-notes.txt`;
   const other = `/${tag}/other/${tag}-notes.txt`;
@@ -71,15 +70,11 @@ test("finds files in closed, never-opened folders, filters by path and type, ope
   await expect(option(page, other)).toContainText(`${tag}-notes.txt`);
   await expect(option(page, table)).toBeVisible();
 
-  // Path filter: part of a path narrows to that folder; a type filter narrows by extension.
+  // Path filter: part of a path narrows to that folder; part of a name narrows to the same-named files.
   await searchbox(page).fill(`${tag}/deep`);
   await expect(summary(page)).toHaveText(`2 matches in CoWoS-AP6 for “${tag}/deep”.`);
-  await typeFilter(page).selectOption({ label: "Data (CSV, TSV, JSON, XLSX)" });
-  await expect(summary(page)).toHaveText(`1 match in CoWoS-AP6 for “${tag}/deep” (Data (CSV, TSV, JSON, XLSX)).`);
-  await expect(options(page)).toHaveText([new RegExp(`${tag}-table\\.csv`)]);
-  await typeFilter(page).selectOption({ label: "Text and Markdown" });
   await searchbox(page).fill(`${tag}-notes`);
-  await expect(summary(page)).toHaveText(`2 matches in CoWoS-AP6 for “${tag}-notes” (Text and Markdown).`);
+  await expect(summary(page)).toHaveText(`2 matches in CoWoS-AP6 for “${tag}-notes”.`);
 
   // Keyboard: focus stays in the field; arrows move the active result (aria-activedescendant); Enter opens it.
   await searchbox(page).focus();
@@ -93,11 +88,10 @@ test("finds files in closed, never-opened folders, filters by path and type, ope
   await expect(page.getByTestId("text-preview")).toHaveText(`contents of ${other}`);
   await expect(searchbox(page)).toBeFocused();
 
-  // Escape clears the search and filters: the tree is back as it was, with focus still in the field.
+  // Escape clears the search: the tree is back as it was, with focus still in the field.
   await page.keyboard.press("Escape");
   await expect(searchbox(page)).toHaveValue("");
   await expect(searchbox(page)).toHaveAttribute("aria-expanded", "false");
-  await expect(typeFilter(page)).toHaveValue("all");
   await expect(results(page)).toHaveCount(0);
   await expect(tree(page)).toBeVisible();
   await expect(item(page, "keep")).toBeVisible();
@@ -105,20 +99,17 @@ test("finds files in closed, never-opened folders, filters by path and type, ope
   await expect(searchbox(page)).toBeFocused();
 });
 
-test("a type filter alone searches the whole workbench by extension; Clear and Reset filters return focus to the field", async ({ page }) => {
-  const tag = unique("hc07type");
-  const script = `/${tag}/src/${tag}.py`;
-  await seed(page, [script, `/${tag}/x.py.d/${tag}-readme.txt`]);
+test("there is no type filter; Clear search and Reset search (scope) return focus to the field", async ({ page }) => {
+  const tag = unique("hc07reset");
+  await seed(page, [`/${tag}/src/${tag}.py`, `/${tag}/${tag}-readme.txt`]);
+  // HC-10: no file-type control (types still decide preview and download behaviour).
+  await expect(explorer(page).getByRole("combobox", { name: "File type" })).toHaveCount(0);
+  await expect(explorer(page).getByText("Type:", { exact: true })).toHaveCount(0);
 
-  await typeFilter(page).selectOption({ label: "Code and notebooks" });
-  await expect(option(page, script)).toBeVisible();
-  // Only names with a code extension; a folder named like one doesn't count.
-  await expect(options(page).filter({ hasText: `${tag}-readme.txt` })).toHaveCount(0);
-  for (const text of await options(page).allTextContents()) expect(text).toMatch(/\.(py|ipynb|r|m|js|ts|sh|c|cpp|h|ya?ml|toml)\b/i);
-
-  await button(page, "Reset filters").click();
-  await expect(typeFilter(page)).toHaveValue("all");
-  await expect(button(page, "Reset filters")).toHaveCount(0);
+  await radio(page, "Shared with it").check();
+  await button(page, "Reset search").click();
+  await expect(radio(page, "This workbench")).toBeChecked();
+  await expect(button(page, "Reset search")).toHaveCount(0);
   await expect(searchbox(page)).toBeFocused();
   await expect(tree(page)).toBeVisible();
 
@@ -236,7 +227,6 @@ test("works at 390 px in both themes; opening shows the Results pane and the sta
   await expect(hit).toBeInViewport();
   await expect(summary(page)).toBeInViewport();
   await expect(radio(page, "Shared with it")).toBeInViewport();
-  await expect(typeFilter(page)).toBeInViewport();
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
 
   const legible = () =>
@@ -361,32 +351,31 @@ test("a failed shared listing doesn't claim nothing is shared: the shared scope 
   page.on("request", (r) => isSearch(new URL(r.url())) && asked.push(new URL(r.url()).searchParams.get("include_shared") ?? ""));
   await openWorkbench(page, "Shared Methods");
   await radio(page, "Shared with it").check();
-  await expect(summary(page)).toHaveText("Type part of a name or path, or choose a type, to search resources shared with Shared Methods.");
+  await expect(summary(page)).toHaveText("Type part of a name or path to search resources shared with Shared Methods.");
   await searchbox(page).fill(unique("hc07nolist"));
   await expect(summary(page)).toHaveText(/^No matches shared with Shared Methods for /);
   expect(asked).toContain("true");
 });
 
-test("a successful delete takes the file out of open search results even when the tree's follow-up listing fails", async ({ page }) => {
-  const tag = unique("hc07del");
-  const file = `/${tag}/${tag}-doomed.txt`;
-  await seed(page, [file]);
+test("a successful upload puts the file into open search results even when the tree's follow-up listing fails", async ({ page }) => {
+  // HC-10: item commands live in the tree's menu, which a search covers, so the write made with a search open is an
+  // upload (always in the toolbar); the delete case is the same invalidation.
+  const tag = unique("hc07up");
+  await seed(page, [`/${tag}/${tag}-old.txt`]);
   await item(page, tag).click();
-  await item(page, `${tag}-doomed.txt`).click();
-  await searchbox(page).fill(`${tag}-doomed`);
-  await expect(option(page, file)).toBeVisible();
+  await expect(page.getByTestId("explorer-target")).toHaveText(`Into: /${tag}`);
+  await searchbox(page).fill(`${tag}-new`);
+  await expect(summary(page)).toHaveText(`No matches in CoWoS-AP6 for “${tag}-new”. Check the spelling or try part of a name or path.`);
 
   // From here every folder listing fails; the search route still works.
-  await page.route((url) => url.pathname.endsWith("/files") && url.searchParams.has("folder_id"), (route) =>
+  await page.route((url) => url.pathname.endsWith("/files"), (route) =>
     route.request().method() === "GET" ? route.fulfill({ status: 500, json: { code: "internal", message: "Synthetic listing failure", request_id: "e2e" } }) : route.fallback(),
   );
-  await page.route((url) => url.pathname.endsWith("/files") && !url.searchParams.has("folder_id"), (route) =>
-    route.request().method() === "GET" ? route.fulfill({ status: 500, json: { code: "internal", message: "Synthetic listing failure", request_id: "e2e" } }) : route.fallback(),
-  );
-  await runAction(page, "Delete…");
-  await page.getByRole("dialog", { name: "Delete file?", exact: true }).getByRole("button", { name: "Delete file", exact: true }).click();
-  await expect(summary(page)).toHaveText(`No matches in CoWoS-AP6 for “${tag}-doomed”. Check the spelling or try part of a name or path.`);
-  await expect(options(page)).toHaveCount(0);
+  const chooser = page.waitForEvent("filechooser");
+  await button(page, "Upload file").click();
+  await (await chooser).setFiles({ name: `${tag}-new.txt`, mimeType: "text/plain", buffer: Buffer.from("new") });
+  await expect(summary(page)).toHaveText(`1 match in CoWoS-AP6 for “${tag}-new”.`);
+  await expect(option(page, `/${tag}/${tag}-new.txt`)).toBeVisible();
 });
 
 test("at 390 px a pointer open leaves focus on a control that stays visible", async ({ page }) => {
