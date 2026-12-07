@@ -559,7 +559,7 @@ export function ChatPanel({ workbenchId, workbenchName, onFilesChanged, sessionI
     return (
       <div className="grid h-full place-content-center justify-items-center gap-2 p-6 text-center text-sm text-muted-foreground">
         <MessageSquare className="size-5" aria-hidden />
-        <p className="font-medium text-foreground">No chat open</p>
+        <p className="font-semibold text-foreground">No chat open</p>
         {canWrite ? (
           <>
             <p className="max-w-72 text-pretty">Ask the agent about this workbench&apos;s files. Earlier chats are listed under Threads.</p>
@@ -604,7 +604,7 @@ export function ChatPanel({ workbenchId, workbenchName, onFilesChanged, sessionI
   return (
     <div className="flex h-full flex-col">
       <div className="flex shrink-0 items-center gap-3 border-b px-3 py-1.5">
-        <p className="min-w-0 flex-1 truncate text-sm font-medium" title={session?.title}>
+        <p className="min-w-0 flex-1 truncate text-sm font-semibold" title={session?.title}>
           {session?.title ?? "Loading…"}
         </p>
         {usage?.context_window ? (
@@ -700,7 +700,7 @@ export function ChatPanel({ workbenchId, workbenchName, onFilesChanged, sessionI
             )}
           >
             {dropping && (
-              <p className="pointer-events-none absolute inset-0 z-10 grid place-content-center rounded-2xl bg-background/95 p-3 text-center text-sm font-medium" aria-hidden>
+              <p className="pointer-events-none absolute inset-0 z-10 grid place-content-center rounded-2xl bg-background/95 p-3 text-center text-sm font-semibold" aria-hidden>
                 Drop files to upload them to {UPLOADS_FOLDER} and reference them
               </p>
             )}
@@ -986,7 +986,7 @@ function Transcript({ entries }: { entries: TranscriptEntry[] }) {
 function Entry({ who, children, note, testId }: { who: string; children: ReactNode; note?: string; testId: string }) {
   return (
     <li data-testid={testId} className={cn("chat-message flex min-w-0 flex-col gap-1", who === "You" ? "chat-message-user" : "chat-message-agent")}>
-      <p className="chat-speaker text-xs font-medium text-muted-foreground">
+      <p className="chat-speaker text-xs font-semibold text-muted-foreground">
         {who}
         {note && <span className="ml-2 font-normal">({note})</span>}
       </p>
@@ -1034,7 +1034,7 @@ function LiveRunView({ live }: { live: LiveRun }) {
   const stateText = liveStateText(live);
   return (
     <div className="chat-message chat-message-agent mt-5 flex min-w-0 flex-col gap-1" data-testid="live-run">
-      <p className="chat-speaker text-xs font-medium text-muted-foreground">
+      <p className="chat-speaker text-xs font-semibold text-muted-foreground">
         Agent <span className="font-normal">(replying)</span>
       </p>
       <div className="chat-message-body flex min-w-0 flex-col gap-2 text-sm leading-relaxed">

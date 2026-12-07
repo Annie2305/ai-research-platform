@@ -91,7 +91,7 @@ export default function WorkbenchPage() {
   if (state.kind === "not-found") {
     return (
       <Centered>
-        <h1 className="text-base font-medium text-foreground">Workbench not found</h1>
+        <h1 className="text-base font-semibold text-foreground">Workbench not found</h1>
         <p>It doesn't exist, or you don't have access to it.</p>
         <Link href="/" className="underline underline-offset-4">Go to your workbenches</Link>
       </Centered>

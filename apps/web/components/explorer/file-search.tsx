@@ -315,7 +315,7 @@ export function FileSearchResults({ search, workbenchName, liveRoot }: { search:
           >
             <FileText aria-hidden className="mt-0.5 size-3.5 shrink-0 text-muted-foreground" />
             <span className="min-w-0 flex-1">
-              <span className="block font-medium break-words">{f.name}</span>
+              <span className="block font-semibold break-words">{f.name}</span>
               <span className="block break-all text-muted-foreground">{f.path}</span>
               {f.shared && <span className="mt-0.5 inline-block rounded border px-1 text-[0.65rem] text-muted-foreground">Shared, read-only</span>}
             </span>

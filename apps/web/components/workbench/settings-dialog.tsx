@@ -86,7 +86,7 @@ export function SettingsDialog({ workbenchId, owner, open, onOpenChange, onClose
         {data && input && <form id="workbench-settings" className="space-y-6" onSubmit={e => { e.preventDefault(); void save(); }}>
           <fieldset disabled={!owner || busy || conflict} className="space-y-6">
             <div className="space-y-2">
-              <label htmlFor="settings-model" className="block text-sm font-medium">Model</label>
+              <label htmlFor="settings-model" className="block text-sm font-semibold">Model</label>
               <p id="settings-model-hint" className="text-xs text-muted-foreground">The model used for new responses in this workbench.</p>
               <select id="settings-model" aria-describedby="settings-model-hint" aria-invalid={hasProblems("model") || undefined} className={control} value={input.model.catalog_entry_id} onChange={e => { setSaved(false); setInput({ ...input, model: { catalog_entry_id: e.target.value } }); }}>
                 {!data.models.some(m => m.status === "approved" && m.id === input.model.catalog_entry_id) && <option value={input.model.catalog_entry_id} disabled>Choose an available model</option>}
@@ -95,25 +95,25 @@ export function SettingsDialog({ workbenchId, owner, open, onOpenChange, onClose
               {fieldErrors("model")}
             </div>
             <div className="space-y-2">
-              <label htmlFor="settings-instructions" className="block text-sm font-medium">Instructions</label>
+              <label htmlFor="settings-instructions" className="block text-sm font-semibold">Instructions</label>
               <p id="settings-instructions-hint" className="text-xs text-muted-foreground">Set preferred units, terminology or reporting style for this workbench.</p>
               <textarea id="settings-instructions" aria-describedby="settings-instructions-hint" aria-invalid={hasProblems("parameters.workbench_prompt") || undefined} className={`${control} min-h-32 resize-y`} rows={4} placeholder="For example: use SI units, state assumptions and include sources." value={input.parameters.workbench_prompt ?? ""} onChange={e => { setSaved(false); setInput({ ...input, parameters: { ...input.parameters, workbench_prompt: e.target.value } }); }} />
               {fieldErrors("parameters.workbench_prompt")}
             </div>
             <details open={advancedOpen} onToggle={e => setAdvancedOpen(e.currentTarget.open)} className="group border-t pt-4">
-              <summary className="flex cursor-pointer list-none items-center justify-between gap-3 rounded-lg text-sm font-medium outline-none focus-visible:ring-2 focus-visible:ring-ring [&::-webkit-details-marker]:hidden">
+              <summary className="flex cursor-pointer list-none items-center justify-between gap-3 rounded-lg text-sm font-semibold outline-none focus-visible:ring-2 focus-visible:ring-ring [&::-webkit-details-marker]:hidden">
                 Advanced response settings<ChevronDown className="size-4 shrink-0 text-muted-foreground group-open:rotate-180" aria-hidden />
               </summary>
               <div className="mt-4 space-y-4">
                 <p className="text-xs text-muted-foreground">Optional controls. Use the model defaults for everyday work.</p>
                 <div className="space-y-2">
-                  <label htmlFor="settings-response-limit" className="block text-sm font-medium">Response limit (tokens)</label>
+                  <label htmlFor="settings-response-limit" className="block text-sm font-semibold">Response limit (tokens)</label>
                   <p id="settings-response-limit-hint" className="text-xs text-muted-foreground">Caps how much the model can generate in one response. Tokens are pieces of text, not words. Leave blank to use the model default.</p>
                   <input id="settings-response-limit" aria-describedby="settings-response-limit-hint" aria-invalid={hasProblems("parameters.max_output_tokens") || undefined} type="number" min={1} step={1} className={control} placeholder="Model default" value={input.parameters.max_output_tokens ?? ""} onChange={e => { setSaved(false); setInput({ ...input, parameters: { ...input.parameters, max_output_tokens: e.target.value ? Number(e.target.value) : undefined } }); }} />
                   {fieldErrors("parameters.max_output_tokens")}
                 </div>
                 <div className="space-y-2">
-                  <label htmlFor="settings-reasoning" className="block text-sm font-medium">Reasoning effort</label>
+                  <label htmlFor="settings-reasoning" className="block text-sm font-semibold">Reasoning effort</label>
                   <p id="settings-reasoning-hint" className="text-xs text-muted-foreground">Higher effort can take more time. Available levels depend on the model.</p>
                   <select id="settings-reasoning" aria-describedby="settings-reasoning-hint" aria-invalid={hasProblems("parameters.thinking_level") || undefined} className={control} value={input.parameters.thinking_level ?? ""} onChange={e => { setSaved(false); setInput({ ...input, parameters: { ...input.parameters, thinking_level: (e.target.value || undefined) as Input["parameters"]["thinking_level"] } }); }}>
                     <option value="">Model default</option>
@@ -125,12 +125,12 @@ export function SettingsDialog({ workbenchId, owner, open, onOpenChange, onClose
             </details>
           </fieldset>
           <details className="group border-t pt-4">
-            <summary className="flex cursor-pointer list-none items-center justify-between gap-3 rounded-lg text-sm font-medium outline-none focus-visible:ring-2 focus-visible:ring-ring [&::-webkit-details-marker]:hidden">
+            <summary className="flex cursor-pointer list-none items-center justify-between gap-3 rounded-lg text-sm font-semibold outline-none focus-visible:ring-2 focus-visible:ring-ring [&::-webkit-details-marker]:hidden">
               Saved changes<ChevronDown className="size-4 shrink-0 text-muted-foreground group-open:rotate-180" aria-hidden />
             </summary>
             <section aria-label="Saved changes" className="mt-4 space-y-3 text-xs text-muted-foreground">
               <p>Each save creates a numbered revision of the workbench setup. This includes changes in Settings and Library. Past runs keep the setup they used, so results can be traced back to it.</p>
-              {data.history.length ? <ol className="divide-y divide-border">{data.history.map(v => <li key={v.id} className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1 py-2"><span>Revision {v.version}</span>{v.created_at && <time dateTime={v.created_at}>{formatDateTime(v.created_at)}</time>}</li>)}</ol> : <p>No saved changes yet.</p>}
+              {data.history.length ? <ol className="divide-y divide-border tabular-nums">{data.history.map(v => <li key={v.id} className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1 py-2"><span>Revision {v.version}</span>{v.created_at && <time dateTime={v.created_at}>{formatDateTime(v.created_at)}</time>}</li>)}</ol> : <p>No saved changes yet.</p>}
             </section>
           </details>
         </form>}

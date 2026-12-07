@@ -73,7 +73,7 @@ export function ChatThreads({ workbenchId, canWrite, activeSessionId, onSelect, 
       ) : sessions.length === 0 ? (
         <div className="flex flex-col items-start gap-1 px-3 py-2 text-xs text-muted-foreground">
           <MessagesSquare className="mb-1 size-4" aria-hidden />
-          <p className="font-medium text-foreground">No chat threads yet</p>
+          <p className="font-semibold text-foreground">No chat threads yet</p>
           <p className="text-pretty">
             {canWrite ? "Start a chat to ask the agent about this workbench's files." : "Viewers can read this workbench's files but can't chat with the agent here."}
           </p>

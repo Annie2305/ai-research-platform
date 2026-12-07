@@ -327,7 +327,8 @@ export function AppShell({ userId, topBar, actions = [], explorer, threads, view
                 onClick={() => selectPane(p.id)}
                 className={cn(
                   "flex-1 border-b-2 px-3 py-2 text-sm outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset",
-                  pane === p.id ? "border-primary font-medium text-foreground" : "border-transparent text-muted-foreground hover:text-foreground",
+                  // HC-11: the active pane is a surface and underline, not a heavier weight.
+                  pane === p.id ? "border-primary bg-secondary text-secondary-foreground" : "border-transparent text-muted-foreground hover:bg-muted hover:text-foreground",
                 )}
               >
                 {p.label}
@@ -432,7 +433,7 @@ export function AppShell({ userId, topBar, actions = [], explorer, threads, view
 function PanelHeader({ title, children }: { title: string; children?: ReactNode }) {
   return (
     <div className="flex h-9 shrink-0 items-center justify-between border-b bg-muted/50 px-3">
-      <h2 className="text-xs font-medium uppercase tracking-wide text-muted-foreground">{title}</h2>
+      <h2 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">{title}</h2>
       <div className="flex items-center gap-1">{children}</div>
     </div>
   );

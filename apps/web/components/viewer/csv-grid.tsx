@@ -49,7 +49,7 @@ export function CsvGrid({ name, rows, editable, onChange }: Props) {
                 <span className="sr-only">Row</span>#
               </th>
               {Array.from({ length: columns }, (_, c) => (
-                <th key={c} scope="col" className="border-b border-r px-2 py-1.5 font-medium whitespace-nowrap">
+                <th key={c} scope="col" className="border-b border-r px-2 py-1.5 font-semibold whitespace-nowrap">
                   {header[c] ?? ""}
                 </th>
               ))}

@@ -66,7 +66,7 @@ export function AttachmentChips({
           >
             <ChipIcon status={c.status} />
             <span className="min-w-0 break-words">
-              <span className="font-medium text-foreground">{c.name}</span>
+              <span className="font-semibold text-foreground">{c.name}</span>
               <span className="text-muted-foreground"> in {folderOf(c.path)}</span>
               {/* The state follows on the same line; a failure reason gets its own lines so it can wrap in full. */}
               {c.status === "failed" ? (
@@ -198,13 +198,13 @@ export function CollisionDialog({
             )}
             <ul className="flex flex-col gap-1 text-xs text-muted-foreground">
               <li>
-                <span className="font-medium text-foreground">Upload as a new version</span>: {existing.path} gets version {existing.version + 1}; if it changes first, you&apos;ll be asked again.
+                <span className="font-semibold text-foreground">Upload as a new version</span>: {existing.path} gets version {existing.version + 1}; if it changes first, you&apos;ll be asked again.
               </li>
               <li>
-                <span className="font-medium text-foreground">Keep both</span>: your file is saved in {UPLOADS_FOLDER} under the next free name, such as {numberedName(chip.name, 2)}.
+                <span className="font-semibold text-foreground">Keep both</span>: your file is saved in {UPLOADS_FOLDER} under the next free name, such as {numberedName(chip.name, 2)}.
               </li>
               <li>
-                <span className="font-medium text-foreground">Cancel upload</span>: nothing is uploaded and the file is removed from this message.
+                <span className="font-semibold text-foreground">Cancel upload</span>: nothing is uploaded and the file is removed from this message.
               </li>
             </ul>
             <DialogFooter>
@@ -275,7 +275,7 @@ export function MentionList({
           >
             <FileText aria-hidden className="size-3.5 shrink-0 text-muted-foreground" />
             {/* A long name truncates at most to half the row, so the path (and its folder) stays visible. */}
-            <span className="max-w-[55%] min-w-0 shrink-0 truncate font-medium">{f.name}</span>
+            <span className="max-w-[55%] min-w-0 shrink-0 truncate font-semibold">{f.name}</span>
             <span className="min-w-0 flex-1 truncate text-muted-foreground">{f.path}</span>
           </li>
         ))}
@@ -304,7 +304,7 @@ export function SentAttachments({ attachments }: { attachments: readonly SentAtt
         <li key={a.version_id} data-testid="sent-attachment" data-version-id={a.version_id} className="flex min-w-0 items-center gap-1.5 rounded-md border bg-muted/40 px-2 py-0.5 text-xs">
           <Paperclip aria-hidden className="size-3 shrink-0 text-muted-foreground" />
           <span className="min-w-0 break-words">
-            <span className="font-medium">{a.name}</span>
+            <span className="font-semibold">{a.name}</span>
             <span className="text-muted-foreground">
               {" "}
               v{a.version} · {a.path}

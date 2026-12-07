@@ -140,7 +140,7 @@ export function LibraryDialog({ workbenchId, role, onSaved, open, onOpenChange, 
           {!models.some(m => m.status === "approved" && m.id === draft.model.catalog_entry_id) && <option value={draft.model.catalog_entry_id}>Choose an approved model</option>}
           {models.filter(m => m.status === "approved").map(m => <option key={m.id} value={m.id}>{m.provider_id} / {m.model_id}</option>)}
         </select></label>}
-        {!!config?.snapshot?.bundles?.length && <section aria-label="Saved bundle provenance" className="rounded-lg border p-3"><h3 className="font-semibold">Saved bundle provenance</h3>{config.snapshot.bundles.map(ref => {
+        {!!config?.snapshot?.bundles?.length && <section aria-label="Saved bundle provenance" className="rounded-lg border p-3"><h3 className="text-base font-semibold">Saved bundle provenance</h3>{config.snapshot.bundles.map(ref => {
           const item = items.find(i => i.item_id === ref.bundle_id && i.version === ref.version);
           const update = updates.find(u => u.bundle_id === ref.bundle_id);
           return <p key={ref.bundle_id}>{item?.name ?? ref.bundle_id} · {ref.version}{ref.customised && " · customised"}{update?.update_available && ` · update available (${update.latest_version})`}</p>;
@@ -152,21 +152,21 @@ export function LibraryDialog({ workbenchId, role, onSaved, open, onOpenChange, 
           setItems(previous => [...previous.filter(i => !(i.item_id === item.item_id && i.version === item.version)), item]); openAuthor(null); setNotice(`Published ${item.name} · ${item.version}. Configuration unchanged.`);
         }} />}
         {review && <section aria-label="Review bundle changes" className="space-y-3 rounded-lg border p-4">
-          <h3 className="font-semibold">Review {review.name}</h3><p>Review these changes before adding them to the unsaved draft.</p>
+          <h3 className="text-base font-semibold">Review {review.name}</h3><p>Review these changes before adding them to the unsaved draft.</p>
           <DraftChanges before={review.before} after={review.after} items={items} />
           <div className="flex gap-2"><Button disabled={busy} onClick={() => { setDraft(review.after); setReview(null); setDirty(true); setNotice("Bundle added to draft. Review enabled items, then save the configuration."); }}>Use bundle draft</Button><Button variant="outline" onClick={() => setReview(null)}>Cancel bundle changes</Button></div>
         </section>}
         {sections.map(section => <section key={section.kind} id={`library-${section.kind}`} aria-label={section.name} className="scroll-mt-2 space-y-2">
-          <h3 className="font-semibold">{section.name}</h3>
+          <h3 className="text-base font-semibold">{section.name}</h3>
           {!items.some(i => i.kind === section.kind) && <p className="text-muted-foreground">No {section.name.toLowerCase()} available.</p>}
           {items.filter(i => i.kind === section.kind && `${i.name} ${i.description} ${i.version} ${i.scope}`.toLowerCase().includes(query.toLowerCase().trim())).map(item => {
             const key = `${item.item_id}:${item.version}`;
             const editable = itemInput(item);
             const enabled = itemEnabled(draft, item);
             return <article key={key} aria-label={`${item.name} ${item.version}`} className="space-y-2 rounded-lg border p-3">
-              <h4 className="font-medium">{item.name} · {item.version}</h4>
+              <h4 className="text-sm font-semibold">{item.name} · {item.version}</h4>
               <p className="text-xs text-muted-foreground">{item.scope === "platform" ? "Platform" : "Workbench"} · {item.status} · {enabled ? "Enabled" : "Disabled"}{item.kind === "prompt" && ` · ${item.prompt_kind}`}{item.kind === "tool" && item.tool_kind === "script" && " · script"}</p>
-              <p>{item.description}</p>
+              <p className="text-muted-foreground">{item.description}</p>
               {item.forked_from && <p className="text-xs">Forked from {item.forked_from.item_id} · {item.forked_from.version}</p>}
               <div className="flex flex-wrap items-center gap-2">
                 {item.kind === "bundle" ? owner && <Button variant="outline" disabled={busy || conflict || !!review || item.status !== "approved"} onClick={() => void apply(item)}>Review bundle</Button>
@@ -181,7 +181,7 @@ export function LibraryDialog({ workbenchId, role, onSaved, open, onOpenChange, 
             </article>;
           })}
         </section>)}
-        <section aria-label="Configuration review" className="space-y-2 border-t pt-3"><h3 className="font-semibold">Configuration review</h3>
+        <section aria-label="Configuration review" className="space-y-2 border-t pt-3"><h3 className="text-base font-semibold">Configuration review</h3>
           <DraftChanges before={config?.snapshot ? snapshotInput(config.snapshot) : { ...draft, tools: [], skills: [], prompts: [], bundles: [] }} after={draft} items={items} />
         </section>
       </>}

@@ -79,7 +79,8 @@ export function LibraryAuthor({ workbenchId, initial, itemId, onSaved, onClose }
     finally { setBusy(false); }
   }
   const field = (name: string, value: string, change: (value: string) => void, multiline = false) => <label className="block space-y-1">{name}{multiline
-    ? <textarea aria-label={name} className={libraryControl} rows={4} value={value} onChange={e => change(e.target.value)} />
+    // JSON is code: monospace, no spellcheck (HC-11).
+    ? <textarea aria-label={name} className={name.endsWith("(JSON)") ? `${libraryControl} font-mono` : libraryControl} spellCheck={name.endsWith("(JSON)") ? false : undefined} rows={4} value={value} onChange={e => change(e.target.value)} />
     : <input aria-label={name} className={libraryControl} required value={value} onChange={e => change(e.target.value)} />}</label>;
   const kind = authorKind(input);
   return <form aria-label="Author Library item" className="space-y-3 rounded-lg border p-4" onSubmit={e => { e.preventDefault(); void save(); }}>

@@ -900,7 +900,7 @@ export function FileExplorer({ workbenchId, workbenchName, canWrite, onOpenFile,
           className="flex flex-col gap-1.5 border-b bg-muted/60 px-3 py-2 text-xs outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/50"
         >
           <p className="min-w-0 break-words">
-            Moving <span className="font-medium">{moving.name}</span>. Select a destination folder, then choose Move here.
+            Moving <span className="font-semibold">{moving.name}</span>. Select a destination folder, then choose Move here.
           </p>
           <div className="flex items-center gap-1">
             <Button size="xs" disabled={busy || !!moveHereProblem} onClick={() => void moveEntry(moving, target)}>
@@ -956,7 +956,7 @@ export function FileExplorer({ workbenchId, workbenchName, canWrite, onOpenFile,
                 <Panel id="shared" defaultSize="30%" minSize="10%">
                   <div className="h-full overflow-auto">
           <section aria-labelledby="shared-heading" className="pt-1.5 pb-2">
-            <h3 id="shared-heading" className="flex items-center justify-between px-3 pb-1 text-xs font-medium text-muted-foreground">
+            <h3 id="shared-heading" className="flex items-center justify-between px-3 pb-1 text-xs font-semibold text-muted-foreground">
               Shared with this workbench
               <span className="font-normal">Read-only</span>
             </h3>
@@ -1135,7 +1135,7 @@ function UploadPanel({
             <li key={i.key} className="flex min-w-0 items-start gap-1.5">
               <UploadIcon status={i.status} />
               <span className="min-w-0 break-words">
-                <span className="font-medium text-foreground">{i.name}</span>
+                <span className="font-semibold text-foreground">{i.name}</span>
                 <span className={i.status === "failed" ? "text-destructive" : "text-muted-foreground"}>: {uploadItemText(i)}</span>
               </span>
             </li>
@@ -1215,7 +1215,8 @@ type DragProps = Partial<{
 }>;
 
 const rowClass = (selected: boolean, dimmed: boolean) =>
-  cn("flex cursor-pointer items-center gap-1 rounded-md py-1 pr-2 hover:bg-muted", selected && "bg-muted font-medium", dimmed && "opacity-50");
+  // HC-11: selection is a surface (accent), not a weight, and differs from hover (muted) in both themes.
+  cn("flex cursor-pointer items-center gap-1 rounded-md py-1 pr-2", selected ? "bg-accent text-accent-foreground" : "hover:bg-muted", dimmed && "opacity-50");
 
 /** Tree rows: the ARIA tree pattern puts focus and keys on the treeitem; the inner row only adds pointer handling. */
 const itemClass = "outline-none focus-visible:[&>div]:ring-2 focus-visible:[&>div]:ring-ring/50";

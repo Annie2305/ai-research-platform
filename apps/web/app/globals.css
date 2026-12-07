@@ -83,8 +83,19 @@
 }
 
 @theme inline {
-  --font-sans: Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", "Noto Sans Mono", "Noto Sans CJK TC", "Noto Sans TC", "PingFang TC", "Microsoft JhengHei", "WenQuanYi Micro Hei", system-ui, monospace;
-  --font-mono: Menlo, ui-monospace, "SFMono-Regular", Consolas, "DejaVu Sans Mono", "Liberation Mono", "Noto Sans Mono", monospace;
+  /* HC-11: one UI stack and one monospace stack, both local (AP-06: nothing is downloaded or bundled).
+     UI: the OS interface font by name (SF Pro on macOS, Segoe UI on Windows; on Linux the first of Noto Sans,
+     Roboto, Ubuntu, Cantarell, Liberation Sans), then Traditional Chinese families per OS, then emoji. Not
+     `system-ui`: on Linux it is whatever fontconfig defaults to (often a CJK font's Latin glyphs), and on
+     Chinese-locale Windows it becomes Microsoft JhengHei UI for Latin text too. -apple-system is Safari's and
+     Firefox's name for SF; BlinkMacSystemFont is Chrome's on macOS only (Chromium on Linux ignores it).
+     Mono: code, editors and tool names. Families whose Han glyphs are exactly two Latin cells come first where
+     installed (Sarasa Mono TC, Noto Sans Mono CJK TC, WenQuanYi Zen Hei Mono); otherwise the OS code font, with
+     Han from a proportional TC font (named for every OS, so Han never falls to the generic monospace, which is
+     often a Japanese font on Linux); columns mixing Latin and Chinese are not guaranteed to line up.
+     lib/font-stacks.ts holds the same strings for script use (Mermaid); typography.test.ts keeps them equal. */
+  --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans", Roboto, Ubuntu, Cantarell, "Liberation Sans", "Helvetica Neue", Arial, "PingFang TC", "Microsoft JhengHei", "Noto Sans CJK TC", "Noto Sans TC", "Source Han Sans TC", "WenQuanYi Micro Hei", "WenQuanYi Zen Hei", "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji", sans-serif;
+  --font-mono: "Sarasa Mono TC", "Noto Sans Mono CJK TC", "WenQuanYi Zen Hei Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, "Cascadia Mono", "DejaVu Sans Mono", "Liberation Mono", "Noto Sans Mono", "PingFang TC", "Microsoft JhengHei", "Noto Sans CJK TC", "Noto Sans TC", "Source Han Sans TC", "WenQuanYi Zen Hei", monospace;
   --font-heading: var(--font-sans);
   --color-sidebar-ring: var(--sidebar-ring);
   --color-sidebar-border: var(--sidebar-border);
@@ -169,6 +180,10 @@
   }
   html {
     @apply font-sans;
+  }
+  /* HC-11: two weights only, 400 and 600. Browser defaults would make these 700. */
+  b, strong, th {
+    font-weight: 600;
   }
 }
 /* Research workspace tokens: indigo actions, mint accents, quiet surfaces. */
