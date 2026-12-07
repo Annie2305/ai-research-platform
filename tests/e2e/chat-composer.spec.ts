@@ -405,6 +405,28 @@ test("an 80-character unbroken file name fits the picker and the duplicate alert
   expect(await layoutProblems(page), "alert").toEqual([]);
 });
 
+test("typing @name right after choosing a reference goes where the caret is (no late caret move)", async ({ page }) => {
+  await newChat(page, DESKTOP);
+  const [first, second] = [unique("first"), unique("second")];
+  for (const name of [first, second]) await apiUpload(page, `/${name}.txt`, name);
+  await composer(page).fill("Compare ");
+  await composer(page).press("End");
+  await composer(page).pressSequentially(`@${first}`);
+  await expect(options(page).filter({ hasText: `${first}.txt` })).toBeVisible();
+  // Choose with Enter and type "@" in the same task, before the browser draws a frame: a caret move deferred to the
+  // next frame would then land after the "@" and send the rest of the name in front of it.
+  await composer(page).evaluate((el: HTMLTextAreaElement) => {
+    el.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+    document.execCommand("insertText", false, "@");
+  });
+  await composer(page).pressSequentially(second);
+  await expect(composer(page)).toHaveValue(`Compare @${second}`);
+  await expect(options(page).filter({ hasText: `${second}.txt` })).toBeVisible();
+  await composer(page).press("Enter");
+  await expect(chips(page)).toHaveCount(2);
+  await expect(composer(page)).toHaveValue("Compare ");
+});
+
 test("a failed @ search is announced as a failure, not as no matches", async ({ page }) => {
   await newChat(page, DESKTOP);
   await page.route("**/api/v1/workbenches/*/search*", (route) => route.fulfill({ status: 503, json: { code: "service_unavailable", message: "Unavailable", request_id: "e2e" } }));

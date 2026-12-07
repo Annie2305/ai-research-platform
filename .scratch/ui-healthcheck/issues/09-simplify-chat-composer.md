@@ -32,3 +32,5 @@ Evidence (testing agent, 2026-12-07): typecheck and lint pass; web unit 63/63; w
 Decisions (orchestrator): keep the Reference button (worker addition); short panes tested at 720×450.
 
 Known limits: at 720×400 with Threads open the status line gets no room (a product decision — e.g. collapse Threads automatically on short panes — if wanted); Chromium only (Firefox lacks the CSS that grows the message with its text, so it stays two rows and scrolls); the short-landscape chip's upload progress bar is small and faint.
+
+2026-12-07 — Follow-up (orchestrator): a full mock run caught an intermittent caret jump — after choosing an `@` reference, the caret was restored a frame later, so keys typed before that frame landed in front of the `@`. `pickMention` now renders the text and places the caret in the same step. New test types `@name` before the next frame; it fails on the old code and passes `chat-composer.spec.ts --repeat-each=10` (180/180).

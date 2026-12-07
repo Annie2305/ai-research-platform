@@ -367,11 +367,11 @@ export function ChatPanel({ workbenchId, workbenchName, onFilesChanged, sessionI
       return;
     }
     const end = mention.start + 1 + mention.query.length;
-    changeDraft(draft.slice(0, mention.start) + draft.slice(end));
-    requestAnimationFrame(() => {
-      el?.focus();
-      el?.setSelectionRange(mention.start, mention.start);
-    });
+    // Rendered and the caret placed now, not in a later frame: a deferred caret move would land after keys typed in
+    // between and send them to the wrong place (HC-09 follow-up).
+    flushSync(() => changeDraft(draft.slice(0, mention.start) + draft.slice(end)));
+    el?.focus();
+    el?.setSelectionRange(mention.start, mention.start);
   };
 
   /**
