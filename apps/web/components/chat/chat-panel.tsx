@@ -1,8 +1,9 @@
 "use client";
 
-import { useCallback, useEffect, useId, useMemo, useRef, useState, type DragEvent, type FormEvent, type KeyboardEvent, type ReactNode } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type DragEvent, type FormEvent, type KeyboardEvent, type ReactNode } from "react";
+import { flushSync } from "react-dom";
 import type { File as ApiFile, RunEvent, Session, TranscriptEntry } from "@arp/shared-types";
-import { CircleAlert, CircleCheck, CircleSlash, LoaderCircle, MessageSquare, Paperclip, Plus, Send, Square, Wrench } from "lucide-react";
+import { AtSign, CircleAlert, CircleCheck, CircleSlash, LoaderCircle, MessageSquare, Paperclip, Plus, Send, Square, Wrench } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { MarkdownView } from "@/components/viewer/markdown-view";
 import { ApiRequestError, api } from "@/lib/api";
@@ -40,6 +41,9 @@ import { useWorkbenchEvents } from "@/lib/workbench-events";
  * File references (MVP 43): `@` searches the workbench's files; dropping desktop files on the composer, or **Attach files…**,
  * uploads them to /uploads (`lib/chat-attachments.ts`). References are chips beside the text, never part of it, and Send
  * waits until every one is pinned to a committed version, then sends them as `file_refs`.
+ *
+ * The composer is one surface (HC-09): chips, then the message, then a quiet row with the attachment controls at the lower
+ * left and Send at the lower right; status and errors sit above it (`docs/conventions.md` › Chat composer).
  */
 interface Props {
   workbenchId: string;
@@ -138,6 +142,24 @@ export function ChatPanel({ workbenchId, workbenchName, onFilesChanged, sessionI
   }, [composerForm]);
   const fileInput = useRef<HTMLInputElement>(null);
   const listId = useId();
+  const statusArea = useRef<HTMLDivElement>(null);
+  const chipList = useRef<HTMLUListElement>(null);
+  const actionRow = useRef<HTMLDivElement>(null);
+  /** Referenced files below the chip list's visible part (shown as "+N", which scrolls to them). */
+  const [hiddenChips, setHiddenChips] = useState(0);
+  const fit = useCallback(() => {
+    const parts = { form: composerForm, status: statusArea.current, chips: chipList.current, row: actionRow.current, message: composer.current };
+    if (parts.form && parts.status && parts.row && parts.message) setHiddenChips(fitComposer({ ...parts, form: parts.form, status: parts.status, row: parts.row, message: parts.message }));
+  }, [composerForm]);
+  // Re-fit after every render (status text, chips, the @ list) and whenever the pane or a part changes size.
+  useLayoutEffect(fit);
+  useEffect(() => {
+    const root = composerForm?.parentElement;
+    if (!root) return;
+    const resized = new ResizeObserver(() => fit());
+    for (const el of [root, statusArea.current, chipList.current, actionRow.current]) if (el) resized.observe(el);
+    return () => resized.disconnect();
+  }, [composerForm, fit, attachments.chips.length > 0]);
   /** The `@` reference being typed, its search results, and the highlighted option. */
   const [mention, setMention] = useState<{ start: number; query: string } | null>(null);
   /** Results belong to the query they answered: while a newer query is pending they're stale and can't be picked. */
@@ -146,6 +168,13 @@ export function ChatPanel({ workbenchId, workbenchName, onFilesChanged, sessionI
   const [active, setActive] = useState(0);
   /** An `@` closed with Escape stays closed until the caret leaves it. */
   const dismissedMention = useRef<number | null>(null);
+  /**
+   * The `@token` last closed with Escape: from its `@` to the caret when it closed, with the text it was closed in. Any
+   * edit or caret move forgets it, so it never describes a draft it wasn't measured on.
+   */
+  const dismissedToken = useRef<{ start: number; end: number; value: string } | null>(null);
+  /** Where the caret was when the message last lost focus (keyboard use of "Reference a workbench file" moves focus first). */
+  const lastSelection = useRef<[number, number] | null>(null);
   const searchSeq = useRef(0);
   const bottom = useRef<HTMLDivElement>(null);
   const scroller = useRef<HTMLDivElement>(null);
@@ -282,6 +311,8 @@ export function ChatPanel({ workbenchId, workbenchName, onFilesChanged, sessionI
     setAttachNotice(null);
     setDeferred(new Set());
     dismissedMention.current = null;
+    dismissedToken.current = null;
+    lastSelection.current = null;
     searchSeq.current++;
   }, [workbenchId, sessionId]);
 
@@ -316,6 +347,8 @@ export function ChatPanel({ workbenchId, workbenchName, onFilesChanged, sessionI
 
   /** Re-reads the `@` reference at the caret after typing or moving the caret. */
   const trackMention = (el: HTMLTextAreaElement) => {
+    const closed = dismissedToken.current;
+    if (closed && (el.value !== closed.value || el.selectionStart !== closed.end || el.selectionEnd !== closed.end)) dismissedToken.current = null;
     const found = el.selectionStart === el.selectionEnd ? mentionAt(el.value, el.selectionStart) : null;
     if (!found || found.start !== dismissedMention.current) dismissedMention.current = null;
     setMention(found && found.start !== dismissedMention.current ? found : null);
@@ -339,6 +372,40 @@ export function ChatPanel({ workbenchId, workbenchName, onFilesChanged, sessionI
       el?.focus();
       el?.setSelectionRange(mention.start, mention.start);
     });
+  };
+
+  /**
+   * The "Reference a workbench file" button. Inside an unfinished `@token` it reopens the list for that token; otherwise
+   * it types `@` at the caret (replacing a selection, after a space if needed) and opens the list.
+   */
+  const startMention = () => {
+    const el = composer.current;
+    if (!el) return;
+    const clamp = (n: number) => Math.min(Math.max(n, 0), draft.length);
+    const [from, to] = (document.activeElement === el ? [el.selectionStart, el.selectionEnd] : (lastSelection.current ?? [draft.length, draft.length])).map(clamp) as [number, number];
+    dismissedMention.current = null;
+    const open = from === to ? mentionAt(draft, from) : null;
+    if (open) {
+      // The token closed with Escape, unchanged since and with the caret still at its end: exactly its `@` to the caret,
+      // never the text that followed it. Otherwise the token is the whole `@word` around the caret. Either way the caret
+      // goes to the token's end, so the query is the token and choosing a file replaces exactly that span.
+      const closed = dismissedToken.current;
+      dismissedToken.current = null;
+      const saved = !!closed && closed.value === draft && closed.start === open.start && closed.end === from;
+      const end = saved ? from : from + (/^\S*/.exec(draft.slice(from))?.[0].length ?? 0);
+      el.focus();
+      el.setSelectionRange(end, end);
+      trackMention(el);
+      return;
+    }
+    const before = draft.slice(0, from);
+    const typed = (before && !/\s$/.test(before) ? " " : "") + "@";
+    const caret = from + typed.length;
+    // Rendered now, so the caret is placed before the next key arrives (a later frame would let typing land at the end).
+    flushSync(() => changeDraft(before + typed + draft.slice(to)));
+    el.focus();
+    el.setSelectionRange(caret, caret);
+    trackMention(el);
   };
 
   const attachFiles = (files: readonly globalThis.File[]) => {
@@ -462,6 +529,7 @@ export function ChatPanel({ workbenchId, workbenchName, onFilesChanged, sessionI
       if (e.key === "Escape") {
         e.preventDefault();
         dismissedMention.current = mention.start;
+        dismissedToken.current = { start: mention.start, end: mention.start + 1 + mention.query.length, value: draft };
         setMention(null);
         return;
       }
@@ -515,6 +583,10 @@ export function ChatPanel({ workbenchId, workbenchName, onFilesChanged, sessionI
 
   const usage = session?.context;
   const waitingFor = pendingReason(attachments);
+  const lookupFailures = attachments.chips
+    .filter((c) => c.source === "mention" && c.status === "failed")
+    .map((c) => c.error)
+    .join(" ");
   const collisions = attachments.chips.filter((c) => c.status === "collision");
   // Only over a visible composer: with another pane showing (compact layout, Chat hidden) the chip waits behind "Choose…"
   // and the attachment status announces it; the dialog opens once Chat is showing again.
@@ -553,14 +625,17 @@ export function ChatPanel({ workbenchId, workbenchName, onFilesChanged, sessionI
           const el = e.currentTarget;
           pinned.current = el.scrollHeight - el.scrollTop - el.clientHeight < 48;
         }}
-        className="min-h-0 flex-1 overflow-auto px-4 py-5"
+        className="min-h-0 flex-1 overflow-auto px-4"
         aria-label="Conversation"
         role="log"
       >
-        {entries.length === 0 && !live && <p className="text-sm text-muted-foreground">No messages yet. Ask the agent something about this workbench.</p>}
-        <Transcript entries={entries} />
-        {live && <LiveRunView live={live} />}
-        <div ref={bottom} />
+        {/* Padding inside, so a very short pane can give the composer all but the form's 80% cap (HC-09). */}
+        <div className="py-5">
+          {entries.length === 0 && !live && <p className="text-sm text-muted-foreground">No messages yet. Ask the agent something about this workbench.</p>}
+          <Transcript entries={entries} />
+          {live && <LiveRunView live={live} />}
+          <div ref={bottom} />
+        </div>
       </div>
       {/* Connection and cancel state, announced separately from the streaming text. */}
       <p role="status" className="sr-only">
@@ -572,7 +647,7 @@ export function ChatPanel({ workbenchId, workbenchName, onFilesChanged, sessionI
           ref={setComposerForm}
           onSubmit={submit}
           aria-label="Message composer"
-          className={cn("relative shrink-0 border-t border-border/60 bg-card/50 p-3", dropping && "ring-2 ring-inset ring-primary/60")}
+          className="relative flex max-h-[80%] min-h-0 shrink flex-col px-3 pt-1 pb-3"
           onDragEnter={(e) => { if (carriesFiles(e)) { e.preventDefault(); setDropping(true); } }}
           onDragOver={(e) => { if (carriesFiles(e)) { e.preventDefault(); e.dataTransfer.dropEffect = "copy"; } }}
           onDragLeave={(e) => { if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setDropping(false); }}
@@ -583,45 +658,63 @@ export function ChatPanel({ workbenchId, workbenchName, onFilesChanged, sessionI
             attachFiles(Array.from(e.dataTransfer.files));
           }}
         >
-          {dropping && (
-            <p className="pointer-events-none absolute inset-0 z-10 grid place-content-center bg-card/90 text-sm font-medium" aria-hidden>
-              Drop files to upload them to {UPLOADS_FOLDER} and reference them
-            </p>
-          )}
-          <PromptPicker key={workbenchId} workbenchId={workbenchId} onInsert={text => changeDraft(draft ? `${draft}\n${text}` : text)} />
-          <AttachmentChips
-            chips={attachments.chips}
-            onRemove={chipAction(removeChip)}
-            onRetry={chipAction(retryChip)}
-            onDecide={(c) => setDeferred((d) => { const next = new Set(d); next.delete(c.key); return next; })}
-          />
-          <AttachmentStatus attachments={attachments} />
-          {attachNotice && (
-            <p role="alert" className="mb-1.5 flex items-start gap-1.5 text-xs text-destructive">
-              <CircleAlert className="mt-px size-3.5 shrink-0" aria-hidden />
-              {attachNotice}
-            </p>
-          )}
+          {/* Status above the input: upload progress, refusals, cancel and send errors, what Send waits for. In a short
+              pane `fitComposer` caps this area and the chip list at whole lines and whole chips (they scroll past that);
+              the message keeps its minimum height and the action row never moves out of the surface. The upload line itself
+              is announced by "Attachment upload status" (portalled), so it sits outside the live regions here. */}
+          <div ref={statusArea} className="shrink-0 overflow-y-auto" data-testid="composer-status">
+            <AttachmentStatus attachments={attachments} />
+            {/* Errors: one persistent assertive region, so each new message is announced. */}
+            <div role="alert" aria-label="Message errors">
+              {[attachNotice, sendError].filter(Boolean).map((text) => (
+                <p key={text} className="mb-1.5 flex items-start gap-1.5 text-xs text-destructive">
+                  <CircleAlert className="mt-px size-3.5 shrink-0" aria-hidden />
+                  {/* Paths can be long and unbroken: let them wrap anywhere. */}
+                  <span className="min-w-0 wrap-anywhere">{text}</span>
+                </p>
+              ))}
+            </div>
+            {/* Everything else that changes here: polite. */}
+            <div role="status" aria-label="Message status">
+              <p className={cn("text-xs text-muted-foreground", cancelNotice ? "mb-1.5" : "sr-only")}>{cancelNotice ?? ""}</p>
+              <p id="chat-send-state" className={cn("text-xs", waitingFor ? "mb-1.5 text-muted-foreground" : "sr-only")}>
+                {waitingFor ?? ""}
+              </p>
+              {/* A failed lookup shows on its chip; this names it for screen readers (uploads are announced elsewhere). */}
+              <p className="sr-only">{lookupFailures}</p>
+            </div>
+          </div>
           {mentionOpen && (
-            <MentionList id={listId} query={mention.query} results={results} state={pendingSearch ? "loading" : searchState} active={active} onPick={pickMention} onHover={setActive} />
+            <div className="shrink-0">
+              <MentionList id={listId} query={mention.query} results={results} state={pendingSearch ? "loading" : searchState} active={active} onPick={pickMention} onHover={setActive} />
+            </div>
           )}
-          <p role="status" className={cn("text-xs text-muted-foreground", cancelNotice ? "mb-1.5" : "sr-only")}>
-            {cancelNotice ?? ""}
-          </p>
-          {sendError && (
-            <p role="alert" className="mb-1.5 flex items-start gap-1.5 text-xs text-destructive">
-              <CircleAlert className="mt-px size-3.5 shrink-0" aria-hidden />
-              {sendError}
-            </p>
-          )}
-          <div className="flex items-end gap-2">
+          {/* One surface (HC-09): references, the message, then a quiet row with attachment controls left and Send right. */}
+          <div
+            data-testid="composer-surface"
+            className={cn(
+              // Only the message shrinks inside it (to min-h-10, 16 on desktop); chips and the action row keep their height.
+              "@container relative flex min-h-0 shrink flex-col rounded-2xl border border-input bg-background shadow-xs transition-[border-color,box-shadow] dark:bg-input/30",
+              "has-[textarea:focus-visible]:border-ring has-[textarea:focus-visible]:ring-3 has-[textarea:focus-visible]:ring-ring/50",
+              dropping && "border-primary ring-3 ring-primary/40",
+            )}
+          >
+            {dropping && (
+              <p className="pointer-events-none absolute inset-0 z-10 grid place-content-center rounded-2xl bg-background/95 p-3 text-center text-sm font-medium" aria-hidden>
+                Drop files to upload them to {UPLOADS_FOLDER} and reference them
+              </p>
+            )}
+            <AttachmentChips
+              chips={attachments.chips}
+              listRef={chipList}
+              onScroll={fit}
+              onRemove={chipAction(removeChip)}
+              onRetry={chipAction(retryChip)}
+              onDecide={(c) => setDeferred((d) => { const next = new Set(d); next.delete(c.key); return next; })}
+            />
             <label htmlFor="chat-composer" className="sr-only">
               Message
             </label>
-            <Button type="button" variant="ghost" size="icon-sm" aria-label="Attach files…" title={`Upload files to ${UPLOADS_FOLDER} and reference them`} onClick={() => fileInput.current?.click()}>
-              <Paperclip aria-hidden />
-            </Button>
-            <input ref={fileInput} type="file" multiple hidden tabIndex={-1} aria-hidden onChange={(e) => e.target.files?.length && attachFiles(Array.from(e.target.files))} />
             <textarea
               ref={composer}
               id="chat-composer"
@@ -629,7 +722,11 @@ export function ChatPanel({ workbenchId, workbenchName, onFilesChanged, sessionI
               value={draft}
               onChange={(e) => { changeDraft(e.target.value); trackMention(e.target); }}
               onSelect={(e) => trackMention(e.currentTarget)}
-              onBlur={() => setMention(null)}
+              onBlur={(e) => {
+                setMention(null);
+                // Keyboard use of "Reference a workbench file" moves focus first: it inserts where the caret was.
+                lastSelection.current = [e.currentTarget.selectionStart, e.currentTarget.selectionEnd];
+              }}
               onKeyDown={onComposerKeyDown}
               aria-autocomplete="list"
               aria-controls={mentionOpen && results.length ? listId : undefined}
@@ -638,24 +735,77 @@ export function ChatPanel({ workbenchId, workbenchName, onFilesChanged, sessionI
               rows={2}
               autoComplete="off"
               placeholder="Ask about this workbench…"
-              className="max-h-40 min-h-10 min-w-0 flex-1 resize-y rounded-2xl border border-border/70 bg-background px-3.5 py-2.5 text-sm leading-relaxed outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+              className="field-sizing-content max-h-48 min-h-10 w-full shrink-[4] min-[900px]:min-h-16 min-w-0 resize-none overflow-y-auto bg-transparent px-3.5 pt-3 pb-1 text-sm leading-relaxed outline-none placeholder:text-muted-foreground"
             />
-            {live ? (
-              <Button ref={cancelButton} type="button" variant="outline" size="sm" onClick={() => void cancel()} disabled={live.state === "cancelling" || askStop !== null}>
-                <Square aria-hidden />
-                {live.state === "cancelling" ? "Cancelling…" : "Cancel"}
-              </Button>
-            ) : null}
-            <Button type="submit" size="sm" disabled={!draft.trim() || sending || !!waitingFor} aria-describedby="chat-send-state">
-              <Send aria-hidden /> Send
-            </Button>
+            <p id="chat-composer-hint" className="sr-only">
+              Enter sends; Shift+Enter adds a line. Type @ to reference a file, or drop files here.
+            </p>
+            {/* Left group and Send group; if the surface is ever too narrow the Send group wraps to its own line, never off it. */}
+            <div ref={actionRow} data-testid="composer-actions" className="flex shrink-0 flex-wrap items-center justify-between gap-1 px-2 pb-2">
+              <div className="flex items-center gap-1">
+                <Button type="button" variant="ghost" size="icon-sm" aria-label="Attach files…" title={`Upload files to ${UPLOADS_FOLDER} and reference them`} onClick={() => fileInput.current?.click()}>
+                  <Paperclip aria-hidden />
+                </Button>
+                <input ref={fileInput} type="file" multiple hidden tabIndex={-1} aria-hidden onChange={(e) => e.target.files?.length && attachFiles(Array.from(e.target.files))} />
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon-sm"
+                  aria-label="Reference a workbench file"
+                  title="Reference a workbench file (or type @)"
+                  // Keep focus (and the caret) in the message when clicked.
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={startMention}
+                >
+                  <AtSign aria-hidden />
+                </Button>
+                <PromptPicker key={workbenchId} workbenchId={workbenchId} onInsert={text => changeDraft(draft ? `${draft}\n${text}` : text)} />
+                {hiddenChips > 0 && (
+                  // The chip list shows whole chips only; this says more are below and scrolls to the next one.
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="xs"
+                    className="text-muted-foreground tabular-nums"
+                    aria-label={`Show ${hiddenChips} more referenced ${hiddenChips === 1 ? "file" : "files"}`}
+                    title="More referenced files: scroll the list"
+                    onClick={() => {
+                      const list = chipList.current;
+                      if (!list) return;
+                      const bottom = list.getBoundingClientRect().bottom;
+                      const next = Array.from(list.children).find((li) => li.getBoundingClientRect().bottom > bottom + 0.5);
+                      if (next) list.scrollTop += next.getBoundingClientRect().top - list.getBoundingClientRect().top;
+                    }}
+                  >
+                    +{hiddenChips}
+                  </Button>
+                )}
+              </div>
+              <div className="ml-auto flex items-center gap-1">
+                {live ? (
+                  // A fixed name and width: "Cancelling…" shows in the reply and is announced; here the icon spins.
+                  // The label hides on a narrow surface (the name stays "Cancel").
+                  <Button
+                    ref={cancelButton}
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    aria-label="Cancel"
+                    title="Cancel the reply"
+                    onClick={() => void cancel()}
+                    disabled={live.state === "cancelling" || askStop !== null}
+                  >
+                    {live.state === "cancelling" ? <LoaderCircle aria-hidden className="animate-spin motion-reduce:animate-none" /> : <Square aria-hidden />}
+                    <span className="hidden @min-[18rem]:inline">Cancel</span>
+                  </Button>
+                ) : null}
+                {/* Disabled stays readable (the default 50% opacity is too faint on the dark surface). */}
+                <Button type="submit" size="sm" className="disabled:opacity-75" disabled={!draft.trim() || sending || !!waitingFor} aria-describedby="chat-send-state">
+                  <Send aria-hidden /> Send
+                </Button>
+              </div>
+            </div>
           </div>
-          <p id="chat-composer-hint" className="mt-1 text-[0.7rem] text-muted-foreground">
-            Enter sends; Shift+Enter adds a line. Type @ to reference a file, or drop files here.
-          </p>
-          <p id="chat-send-state" className={cn("text-[0.7rem]", waitingFor ? "text-muted-foreground" : "sr-only")}>
-            {waitingFor ?? ""}
-          </p>
           <StopSimulationsDialog
             active={askStop?.active ?? null}
             onChoose={(stop) => void chooseStop(stop)}
@@ -675,6 +825,77 @@ export function ChatPanel({ workbenchId, workbenchName, onFilesChanged, sessionI
       ) : null}
     </div>
   );
+}
+
+/**
+ * Fits the composer into at most 80% of the Chat panel (its `max-h`) without clipping anything mid-line (HC-09). The
+ * action row and the message's minimum height always fit; the status area keeps whole text lines and the chip list whole
+ * chips, scrolling past that. The status area keeps all its lines while the chips can give way; the chip list takes at
+ * most 40% of the panel. Returns how many chips are below the visible part of the list.
+ */
+function fitComposer({ form, status, chips, row, message }: { form: HTMLFormElement; status: HTMLElement; chips: HTMLElement | null; row: HTMLElement; message: HTMLElement }): number {
+  const root = form.parentElement;
+  if (!root || root.clientHeight === 0) return 0;
+  const px = (v: string) => parseFloat(v) || 0;
+  const formStyle = getComputedStyle(form);
+  const surface = row.parentElement!;
+  const surfaceStyle = getComputedStyle(surface);
+  // Everything in the form besides the status area, the chips and the message's text beyond its minimum.
+  const others = Array.from(form.children).filter((el) => el !== status && el !== surface && el instanceof HTMLElement && getComputedStyle(el).position !== "fixed");
+  const fixed =
+    px(formStyle.paddingTop) + px(formStyle.paddingBottom) + px(surfaceStyle.borderTopWidth) + px(surfaceStyle.borderBottomWidth) +
+    row.offsetHeight + px(getComputedStyle(message).minHeight) + others.reduce((sum, el) => sum + (el as HTMLElement).offsetHeight, 0) +
+    (chips?.parentElement ? px(getComputedStyle(chips.parentElement).paddingTop) : 0);
+  const budget = Math.max(0, root.clientHeight * 0.8 - fixed);
+
+  /** Bottoms of whole units (text lines in the status area, chips in the list), measured from the area's top edge. */
+  const units = (area: HTMLElement, kind: "lines" | "chips") => {
+    const top = area.getBoundingClientRect().top - area.scrollTop;
+    const boxes: { top: number; bottom: number }[] = [];
+    if (kind === "chips") for (const li of Array.from(area.children)) { const r = li.getBoundingClientRect(); boxes.push({ top: r.top - top, bottom: r.bottom - top }); }
+    else {
+      const range = document.createRange();
+      for (const p of Array.from(area.querySelectorAll("p"))) {
+        if (p.getBoundingClientRect().width <= 1) continue; // sr-only
+        range.selectNodeContents(p);
+        for (const r of Array.from(range.getClientRects())) if (r.height > 0) boxes.push({ top: r.top - top, bottom: r.bottom - top });
+      }
+    }
+    return boxes;
+  };
+  /** Heights that end at a unit boundary and cut no unit, smallest first. */
+  const cuts = (area: HTMLElement, kind: "lines" | "chips") => {
+    const boxes = units(area, kind);
+    return boxes
+      .map((b) => b.bottom)
+      .filter((h) => !boxes.some((o) => o.top < h - 0.5 && o.bottom > h + 0.5))
+      .sort((a, b) => a - b)
+      .map((h) => Math.ceil(h));
+  };
+  /** The tallest whole-unit height ≤ `avail` (0 when none fits). */
+  const fitTo = (area: HTMLElement, kind: "lines" | "chips", avail: number) => cuts(area, kind).filter((h) => h <= avail + 0.5).at(-1) ?? 0;
+
+  status.style.maxHeight = "";
+  if (chips) chips.style.maxHeight = "";
+  const statusFull = status.scrollHeight;
+  const chipsFull = chips?.scrollHeight ?? 0;
+  const chipsLimit = Math.min(root.clientHeight * 0.4, Math.max(0, budget - statusFull));
+  let chipsCap = chips && chipsFull > chipsLimit + 0.5 ? fitTo(chips, "chips", chipsLimit) : null;
+  let statusCap: number | null = null;
+  if (chips && chipsCap === 0) {
+    // Not even one chip fits beside the full status: show one chip and fewer status lines instead.
+    const firstChip = cuts(chips, "chips")[0] ?? 0;
+    if (budget - firstChip > 0) {
+      chipsCap = firstChip;
+      statusCap = fitTo(status, "lines", budget - chipsCap);
+    }
+  }
+  if (statusCap === null && statusFull > budget + 0.5) statusCap = fitTo(status, "lines", budget);
+  status.style.maxHeight = statusCap === null ? "" : `${statusCap}px`;
+  if (!chips) return 0;
+  chips.style.maxHeight = chipsCap === null ? "" : `${chipsCap}px`;
+  const visibleBottom = chips.getBoundingClientRect().bottom;
+  return Array.from(chips.children).filter((li) => li.getBoundingClientRect().bottom > visibleBottom + 0.5).length;
 }
 
 function admissionMessage(err: unknown, session: Session | null): string {

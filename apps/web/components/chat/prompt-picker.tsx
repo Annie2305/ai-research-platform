@@ -1,6 +1,7 @@
 "use client";
 
-import { useState } from "react";
+import { useRef, useState } from "react";
+import { TextQuote } from "lucide-react";
 import { api, ApiRequestError } from "@/lib/api";
 import { libraryError, type Schemas } from "@/lib/library";
 import { Button } from "@/components/ui/button";
@@ -15,6 +16,8 @@ export function PromptPicker({ workbenchId, onInsert }: { workbenchId: string; o
   const [values, setValues] = useState<Record<string, string>>({});
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  /** The opener: the dialog has no DialogTrigger, so focus is put back on it when the dialog closes (HC-02). */
+  const opener = useRef<HTMLButtonElement>(null);
   async function load() {
     setBusy(true); setError(""); setPrompts([]); setSelected(""); setValues({});
     try {
@@ -27,8 +30,8 @@ export function PromptPicker({ workbenchId, onInsert }: { workbenchId: string; o
   }
   const prompt = prompts.find(p => `${p.item_id}:${p.version}` === selected);
   return <Dialog open={open} onOpenChange={value => { setOpen(value); if (value) void load(); }}>
-    <Button type="button" variant="ghost" size="sm" onClick={() => { setOpen(true); void load(); }}>Insert prompt</Button>
-    <DialogContent className="max-h-[80vh] overflow-y-auto sm:max-w-lg">
+    <Button ref={opener} type="button" variant="ghost" size="icon-sm" aria-label="Insert prompt" title="Insert a message prompt" onClick={() => { setOpen(true); void load(); }}><TextQuote aria-hidden /></Button>
+    <DialogContent className="max-h-[80vh] overflow-y-auto sm:max-w-lg" onCloseAutoFocus={e => { e.preventDefault(); opener.current?.focus(); }}>
       <DialogHeader><DialogTitle>Insert message prompt</DialogTitle><DialogDescription>Choose a message prompt enabled in the saved configuration and fill its variables.</DialogDescription></DialogHeader>
       {busy && <p role="status">Loading prompts…</p>}
       {error && <><p role="alert">{error}</p><Button type="button" onClick={() => void load()}>Reload prompts</Button></>}
