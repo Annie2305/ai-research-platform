@@ -1,12 +1,29 @@
 /**
  * RA-01 C1–C3 and security-boundaries §3 on the Compose topology (AC-12 topology, AC-13 socket presence and manager
- * environment): read from `docker compose config`, so it checks what Compose will actually run.
+ * environment): read from `docker compose config`, so it checks what Compose will actually run. The same properties on
+ * the running stack (plus reachability between services and the start-up refusals) are checked by
+ * `apps/api/scripts/compose-topology-check.sh` (ticket 29).
  */
 import { describe, expect, it } from "vitest";
 import { KNOWN_DEV_VERIFIERS, LIMIT_VARIABLES, unexpectedVariables } from "../src/config.ts";
 import { composeConfig, SKIP_REASON, suiteTitle } from "./harness.ts";
 
-const RUNTIME_SOCKET = /(docker|containerd|podman|crio|cri-dockerd)\.sock$|^\/var\/run$|^\/run$|^\/var\/lib\/docker/;
+/** security-boundaries §3, per Compose service (one-shots: the bucket and migrations reach only `app`). */
+const SERVICE_NETWORKS: Record<string, string[]> = {
+  web: ["edge"],
+  api: ["app", "edge"],
+  "agent-worker": ["app"],
+  "job-worker": ["app", "sandbox-control", "sim"],
+  "sandbox-manager": ["sandbox-control"],
+  "mock-simulator": ["sim"],
+  postgres: ["app"],
+  redis: ["app"],
+  s3: ["app"],
+  "s3-init": ["app"],
+  migrate: ["app"],
+};
+
+const RUNTIME_SOCKET =/(docker|containerd|podman|crio|cri-dockerd)\.sock$|^\/var\/run$|^\/run$|^\/var\/lib\/docker/;
 
 describe.skipIf(SKIP_REASON !== null)(suiteTitle("Compose topology (RA-01 C1–C3)"), () => {
   it("only sandbox-manager mounts a container runtime socket (C2), and it is a dedicated service (C1)", () => {
@@ -73,6 +90,94 @@ describe.skipIf(SKIP_REASON !== null)(suiteTitle("Compose topology (RA-01 C1–C
       const env = services[name]!.environment ?? {};
       expect(Object.fromEntries(shared.map((k) => [k, env[k]])), name).toEqual(expected);
     }
+  });
+
+  it("every service is on exactly the networks security-boundaries §3 lists; app, sim and sandbox-control are internal (AC-12, ticket 29)", () => {
+    const c = composeConfig();
+    const networks = Object.fromEntries(
+      Object.entries(c.services)
+        .filter(([, s]) => s.network_mode === undefined)
+        .map(([name, s]) => [name, Object.keys(s.networks ?? {}).sort()]),
+    );
+    expect(networks).toEqual(SERVICE_NETWORKS);
+    expect(c.services["sandbox-image"]!.network_mode).toBe("none");
+    for (const name of ["app", "sim", "sandbox-control"]) expect(c.networks[name]?.internal, name).toBe(true);
+    expect(c.networks.edge?.internal ?? false).toBe(false);
+  });
+
+  it("sim joins only the job-worker and the Mock Simulator, which publishes no port and holds only the verifier (ADR-024, ticket 29)", () => {
+    const c = composeConfig();
+    const members = Object.entries(c.services)
+      .filter(([, s]) => Object.keys(s.networks ?? {}).includes("sim"))
+      .map(([name]) => name)
+      .sort();
+    expect(members).toEqual(["job-worker", "mock-simulator"]);
+    const mock = c.services["mock-simulator"]!;
+    expect(mock.ports ?? []).toEqual([]);
+    expect(mock.environment).toHaveProperty("SIMULATOR_TOKEN_SHA256");
+    expect(mock.environment).not.toHaveProperty("SIMULATOR_TOKEN");
+    expect(c.services["job-worker"]!.environment).toHaveProperty("SIMULATOR_TOKEN");
+  });
+
+  it("only services on edge publish ports (api and web), and every published port binds 127.0.0.1 (ticket 29)", () => {
+    const services = composeConfig().services;
+    const publishers = Object.entries(services).filter(([, s]) => (s.ports ?? []).length > 0);
+    expect(publishers.map(([name]) => name).sort()).toEqual(["api", "web"]);
+    for (const [name, s] of publishers) {
+      expect(Object.keys(s.networks ?? {}), name).toContain("edge");
+      for (const p of s.ports!) expect(p.host_ip, `${name}:${p.target}`).toBe("127.0.0.1");
+    }
+  });
+
+  it("every long-running service with an endpoint has a health check; the workers have none by design and one-shots never restart (deployment.md, ticket 29)", () => {
+    const services = composeConfig().services;
+    const oneShots = Object.entries(services).filter(([, s]) => s.restart === "no").map(([name]) => name).sort();
+    expect(oneShots).toEqual(["migrate", "s3-init", "sandbox-image"]);
+    const checked = Object.entries(services).filter(([, s]) => s.healthcheck?.test && !s.healthcheck.disable).map(([name]) => name).sort();
+    expect(checked).toEqual(["api", "mock-simulator", "postgres", "redis", "s3", "sandbox-manager", "web"]);
+    // agent-worker and job-worker have no HTTP endpoint: process liveness and their start-up log line (deployment.md).
+    const unchecked = Object.keys(services).filter((name) => !oneShots.includes(name) && !checked.includes(name)).sort();
+    expect(unchecked).toEqual(["agent-worker", "job-worker"]);
+  });
+
+  it("each service gets exactly the environment variables its role needs: credentials per security-boundaries §3 (ticket 29)", () => {
+    const services = composeConfig().services;
+    const STORAGE = ["STORAGE_BACKEND", "S3_BUCKET", "S3_ENDPOINT", "S3_REGION", "S3_FORCE_PATH_STYLE", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"];
+    const PYTHON = ["PYTHON_EXECUTION_ENABLED", "PYTHON_DEFAULT_JOB_TIMEOUT_S", "PYTHON_MAX_JOB_TIMEOUT_S", "PYTHON_QUEUE_WAIT_BUDGET_S", "PYTHON_COLLECTION_MARGIN_S", "PYTHON_CANCEL_GRACE_S", "PYTHON_MAX_CONCURRENT_PER_WORKBENCH", "PYTHON_MAX_CONCURRENT_EXECUTIONS"];
+    // A new variable on any of these services must be added here on purpose; a credential on the wrong one fails.
+    const allowed: Record<string, string[]> = {
+      web: ["PLATFORM_API_URL", "MOCK_API_URL", "NEXT_PUBLIC_CONTENT_ORIGIN"],
+      api: ["DATABASE_URL", "AUTH_MODE", "DEPLOYMENT_ENV", "DEV_AUTH_DEFAULT_USER", "API_HOST", "API_PORT", "CONTENT_PORT", "CONTENT_ORIGIN", "APP_ORIGIN", "REDIS_URL", ...STORAGE, ...PYTHON],
+      "agent-worker": ["DATABASE_URL", "REDIS_URL", "DEPLOYMENT_ENV", "AGENT_PROVIDER_ATTRIBUTION", ...STORAGE, ...PYTHON],
+      "job-worker": ["DATABASE_URL", "DEPLOYMENT_ENV", "STORAGE_PACK_INTERVAL_MS", "SIMULATOR_URL", "SIMULATOR_TOKEN", "REDIS_URL", "SANDBOX_MANAGER_URL", "SANDBOX_MANAGER_TOKEN", "PYTHON_JOB_LEASE_SECONDS", "PYTHON_POLL_INTERVAL_MS", ...STORAGE, ...PYTHON],
+      "mock-simulator": ["MOCK_SIMULATOR_HOST", "SIMULATOR_TOKEN_SHA256"],
+      migrate: ["DATABASE_URL", "DEPLOYMENT_ENV"],
+      postgres: ["POSTGRES_USER", "POSTGRES_PASSWORD", "POSTGRES_DB"],
+      redis: [],
+      s3: [],
+      "s3-init": [],
+      "sandbox-image": [],
+    };
+    for (const [name, s] of Object.entries(services)) {
+      const names = Object.keys(s.environment ?? {}).sort();
+      if (name === "sandbox-manager") {
+        // Its own settings and limits only (the allowlist `loadConfig` enforces, and the test above); never the token.
+        expect(names.filter((n) => !/^(SANDBOX_[A-Z0-9_]+|PYTHON_[A-Z0-9_]+|DEPLOYMENT_ENV)$/.test(n) || n === "SANDBOX_MANAGER_TOKEN"), name).toEqual([]);
+        continue;
+      }
+      expect(allowed[name], `${name} has no allowlist here`).toBeDefined();
+      expect(names, name).toEqual([...allowed[name]!].sort());
+    }
+    for (const service of ["api", "agent-worker", "job-worker"]) {
+      expect(services[service]!.volumes ?? [], service).toEqual([]);
+    }
+  });
+
+  it("the API runs dev auth only with DEPLOYMENT_ENV=local, and the agent-worker has an explicit AGENT_PROVIDER_ATTRIBUTION (AC-12, ticket 29)", () => {
+    const services = composeConfig().services;
+    // The refusals themselves: startup.test.ts and agent-runner.test.ts (processes), compose-topology-check.sh (images).
+    expect(services.api!.environment).toMatchObject({ AUTH_MODE: "dev", DEPLOYMENT_ENV: "local" });
+    expect(services["agent-worker"]!.environment?.AGENT_PROVIDER_ATTRIBUTION).toBe("none");
   });
 
   it("the manager mounts the project's staging volume and finds its name itself, so stacks on one engine stay apart", () => {

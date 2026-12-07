@@ -9,7 +9,7 @@ import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { unexpectedVariables } from "../src/config.ts";
-import { Client, composeServiceTargets, docker, dockerMaybe, ensureImages, expectGone, leftovers, SKIP_REASON, startManager, suiteTitle, TEST_LIMITS, type Manager } from "./harness.ts";
+import { Client, composeServiceTargets, docker, dockerMaybe, ensureImages, expectGone, leftovers, RESTART_TEST_TIMEOUT_MS, SKIP_REASON, startManager, suiteTitle, TEST_LIMITS, type Manager } from "./harness.ts";
 
 const fixture = (name: string) => readFileSync(join(import.meta.dirname, "fixtures", name), "utf8");
 const MiB = 1024 * 1024;
@@ -340,7 +340,7 @@ describe.skipIf(SKIP_REASON !== null)(suiteTitle("AC-13 sandbox security (config
     await m.restart();
     expect(leftovers(m)).toEqual({ containers: [], volumes: [], staging: [] });
     expect((await client.status(sub.id)).status).toBe(404);
-  });
+  }, RESTART_TEST_TIMEOUT_MS);
 
   it("a manager crash during a CPU spin: the engine restarts it and nothing of that execution keeps running", async () => {
     const sub = await client.submit(fixture("cpu_spin.py"), { timeoutS: 600 });
@@ -353,7 +353,7 @@ describe.skipIf(SKIP_REASON !== null)(suiteTitle("AC-13 sandbox security (config
     expect(leftovers(m)).toEqual({ containers: [], volumes: [], staging: [] });
     for (const id of sandbox) expect(dockerMaybe("inspect", id).status).not.toBe(0);
     expect((await client.status(sub.id)).status).toBe(404);
-  });
+  }, RESTART_TEST_TIMEOUT_MS);
 
   it("no labelled container, volume or staging directory remains after the suite", () => {
     expect(leftovers(m)).toEqual({ containers: [], volumes: [], staging: [] });

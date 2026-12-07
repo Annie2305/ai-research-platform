@@ -40,6 +40,10 @@ CSP allows its preview frames.
 Redis and an S3-compatible store (SeaweedFS), plus one-shot jobs for the bucket and for migrations and the seed.
 `ARP_WEB_PORT`, `ARP_API_PORT` and `ARP_CONTENT_PORT` change the host ports. `docker compose down -v` removes it and
 its data. Images, environment variables and Kubernetes notes: [docs/architecture/deployment.md](docs/architecture/deployment.md).
+`apps/api/scripts/compose-topology-check.sh` is the AC-12 topology check on a running stack (ticket 29): health,
+networks per security-boundaries §3, the runtime socket, 127.0.0.1 ports, which service reaches which, and the
+start-up refusals. It starts its own project (ports 18290–18292) and removes it, or checks a running one named by
+`ARP_TOPOLOGY_PROJECT` and leaves it up.
 To work on the web app against the Compose API instead, stop the `web` service, run the mock on another port and
 point `next dev` at both:
 

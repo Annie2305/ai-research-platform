@@ -188,7 +188,9 @@ retunes them.
   to stop and the collection reads (logs, `/output` archive), which share the `SANDBOX_COLLECTION_TIMEOUT_S` deadline
   from the first request on. While a sandbox runs, its state is also read again 5 s after each completed read, so a
   long poll that never answers doesn't hold it. At the deadline the state is read first (given 2 s; no answer kills): a sandbox that exited before
-  the deadline keeps its own exit code; one whose engine `FinishedAt` is after the deadline is `timeout` (no outputs).
+  the deadline keeps its own exit code; one still running is killed and is `timeout` (no outputs; a cancel sent first
+  keeps `cancelled`). A stop first seen after the deadline with no kill reaching the running sandbox is on time if the
+  engine's `FinishedAt` is at most 250 ms past the deadline, `timeout` otherwise.
 - While the sandbox's `start` call is unanswered past the deadline (or a cancel), kill attempts repeat with 100 ms,
   doubling up to 500 ms, of sleep between them (each attempt may take up to 2 s) until `start` settles; then it is
   killed once more, unconditionally, under the 30 s engine timeout. Other kills (`killUntilStopped`) are sent before

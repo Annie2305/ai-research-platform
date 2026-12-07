@@ -52,7 +52,8 @@ interface ComposeService {
   tmpfs?: string[];
   init?: boolean;
   restart?: string;
-  ports?: unknown[];
+  ports?: Array<{ host_ip?: string; target: number; published?: string }>;
+  healthcheck?: { test?: string[] | string; disable?: boolean };
   privileged?: boolean;
   network_mode?: string;
   image?: string;
@@ -180,6 +181,12 @@ export async function startManager(images: { sandbox: string; manager: string },
   }
   return manager;
 }
+
+/**
+ * A test that restarts or crashes the manager waits in `reconnect()` up to 60 s for the engine to bring it back (its
+ * port) and up to 120 s for it to be healthy: give such a test this timeout, well above both (ticket 29).
+ */
+export const RESTART_TEST_TIMEOUT_MS = 240_000;
 
 async function waitHealthy(url: string, container: string) {
   const deadline = Date.now() + 120_000;

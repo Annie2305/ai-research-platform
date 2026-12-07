@@ -45,6 +45,8 @@ class FakeEngine {
   volumes = new Map<string, { Name: string; Labels: Record<string, string> | null; Options: Record<string, string> | null }>();
   outputFiles: Array<{ name: string; data: string }> = [{ name: "output/a.txt", data: "a" }];
   sandboxAutoExit = true;
+  /** Added to the wall clock when the engine records `FinishedAt`: a negative value is a clock step back (ticket 29). */
+  clockSkewMs = 0;
   calls: Record<string, number> = {};
   hooks: {
     start?: (c: FakeContainer) => Promise<void> | undefined;
@@ -67,7 +69,7 @@ class FakeEngine {
   }
   private stop(c: FakeContainer, code: number) {
     c.running = false;
-    c.finishedAt = new Date().toISOString();
+    c.finishedAt = new Date(Date.now() + this.clockSkewMs).toISOString();
     c.exitCode = code;
     for (const w of c.waiters.splice(0)) w(code);
   }
@@ -106,7 +108,8 @@ class FakeEngine {
     const c = this.find(id)!;
     const hook = this.hooks.start?.(c);
     if (hook) await hook;
-    if (c.killed) return;
+    // Killed, or already ran and exited while `start` was unanswered (ticket 29): the late answer doesn't run it again.
+    if (c.killed || c.finishedAt) return;
     c.running = true;
     const role = c.labels[LABEL_ROLE];
     if (role === "selfcheck" || (role === "sandbox" && this.sandboxAutoExit)) setImmediate(() => this.stop(c, 0));
@@ -139,12 +142,14 @@ class FakeEngine {
     const hook = this.hooks.kill?.(n);
     if (hook) await hook;
     const c = this.find(id);
-    // Killing a container that isn't running does nothing (the engine answers 409); a `start` answering after a kill
-    // of the running container doesn't run it again.
+    // Killing a container that isn't running does nothing (the engine answers 409: false); a `start` answering after a
+    // kill of the running container doesn't run it again.
     if (c?.running) {
       c.killed = true;
       this.stop(c, 137);
+      return true;
     }
+    return false;
   }
   async running(id: string) {
     const c = this.find(id);
@@ -540,6 +545,87 @@ describe("engine misbehaviour carried from ticket 26 (ticket 28)", () => {
     const id = randomUUID();
     await manager.create(bundle(id, "while True: pass", 1));
     expect(await terminal(manager, id)).toMatchObject({ state: "killed", kill_reason: "timeout", failure_code: "timeout", outputs_ready: true });
+  });
+
+  it("a kill sent at the deadline is `timeout` with no outputs even when the wall clock stepped back before it (ticket 29)", async () => {
+    const { engine, manager } = await setup();
+    await manager.start();
+    engine.sandboxAutoExit = false;
+    // The host's wall clock steps back 500 ms during the run: the engine records the kill before the wall-clock deadline.
+    engine.clockSkewMs = -500;
+    const id = randomUUID();
+    await manager.create(bundle(id, "while True: pass", 1));
+    expect(await terminal(manager, id)).toMatchObject({ state: "killed", exit_code: 137, kill_reason: "timeout", failure_code: "timeout", outputs_ready: true });
+    expect(engine.calls.kill ?? 0).toBeGreaterThan(0);
+    const out: Record<string, string> = {};
+    for await (const { entry, body } of readTar(manager.outputs(id))) out[entry.name] = (await readAll(body, 1 << 20)).toString();
+    expect(JSON.parse(out["manifest.json"]!)).toMatchObject({ failure_code: "timeout", outputs_collected: false, outputs: [] });
+  });
+
+  it("a program the manager saw stop before its monotonic deadline is on time though the wall clock stepped forward 500 ms (ticket 29)", async () => {
+    const { engine, manager } = await setup();
+    await manager.start();
+    engine.sandboxAutoExit = false;
+    engine.clockSkewMs = 500; // FinishedAt about 300 ms past the wall-clock deadline, beyond CLOCK_TOLERANCE_MS
+    engine.hooks.start = (c) => {
+      if (c.labels[LABEL_ROLE] === "sandbox") setTimeout(() => { if (c.running) { c.running = false; c.exitCode = 0; c.finishedAt = new Date(Date.now() + engine.clockSkewMs).toISOString(); for (const w of c.waiters.splice(0)) w(0); } }, 800);
+      return undefined;
+    };
+    const id = randomUUID();
+    await manager.create(bundle(id, "print(1)", 1));
+    expect(await terminal(manager, id, 5_000)).toMatchObject({ state: "exited", exit_code: 0, kill_reason: null, failure_code: null, outputs_ready: true });
+    expect(engine.calls.kill ?? 0).toBe(0);
+    const out: Record<string, string> = {};
+    for await (const { entry, body } of readTar(manager.outputs(id))) out[entry.name] = (await readAll(body, 1 << 20)).toString();
+    expect(JSON.parse(out["manifest.json"]!)).toMatchObject({ outputs_collected: true, outputs: [expect.objectContaining({ path: "a.txt" })] });
+  });
+
+  it("a stop first seen after the deadline (wait lost) counts as on time when FinishedAt is within the tolerance of it (ticket 29)", async () => {
+    const { engine, manager } = await setup({}, { waitPollMs: 10_000 });
+    await manager.start();
+    engine.sandboxAutoExit = false;
+    engine.clockSkewMs = 200; // exits at 0.9 s, recorded about 100 ms past the wall-clock deadline
+    engine.hooks.wait = (c) => (c.labels[LABEL_ROLE] === "sandbox" ? never() : undefined);
+    engine.hooks.start = (c) => {
+      if (c.labels[LABEL_ROLE] === "sandbox") setTimeout(() => { c.running = false; c.exitCode = 0; c.finishedAt = new Date(Date.now() + engine.clockSkewMs).toISOString(); }, 900);
+      return undefined;
+    };
+    const id = randomUUID();
+    await manager.create(bundle(id, "print(1)", 1));
+    expect(await terminal(manager, id, 5_000)).toMatchObject({ state: "exited", exit_code: 0, kill_reason: null, failure_code: null, outputs_ready: true });
+    expect(engine.calls.kill ?? 0).toBe(0);
+  });
+
+  it("a program that exited by itself while `start` was unanswered past the deadline is on time: the kills reached no running process (ticket 29)", async () => {
+    const { engine, manager } = await setup({}, { engineTimeoutMs: 5_000 });
+    await manager.start();
+    engine.sandboxAutoExit = false;
+    // Deadline 1 s. The engine runs the sandbox at once, it exits by itself at 0.4 s, and `start` answers only at 1.2 s.
+    engine.hooks.start = (c) => {
+      if (c.labels[LABEL_ROLE] !== "sandbox") return undefined;
+      c.running = true;
+      setTimeout(() => { c.running = false; c.exitCode = 0; c.finishedAt = new Date().toISOString(); for (const w of c.waiters.splice(0)) w(0); }, 400);
+      return sleep(1_200).then(() => undefined);
+    };
+    const id = randomUUID();
+    await manager.create(bundle(id, "print(1)", 1));
+    expect(await terminal(manager, id, 5_000)).toMatchObject({ state: "exited", exit_code: 0, kill_reason: null, failure_code: null, outputs_ready: true });
+    expect(engine.calls.kill ?? 0).toBeGreaterThan(0); // the deadline still sent kills while `start` was pending
+    const out: Record<string, string> = {};
+    for await (const { entry, body } of readTar(manager.outputs(id))) out[entry.name] = (await readAll(body, 1 << 20)).toString();
+    expect(JSON.parse(out["manifest.json"]!)).toMatchObject({ outputs_collected: true });
+  });
+
+  it("a cancel before the deadline kill keeps `cancelled`: the deadline doesn't replace the reason (ticket 29)", async () => {
+    const { engine, manager } = await setup();
+    await manager.start();
+    engine.sandboxAutoExit = false;
+    engine.hooks.kill = () => sleep(1_500).then(() => undefined); // the cancel's kill lands after the deadline
+    const id = randomUUID();
+    await manager.create(bundle(id, "while True: pass", 1));
+    await sleep(300);
+    await manager.cancel(id);
+    expect(await terminal(manager, id, 10_000)).toMatchObject({ state: "killed", kill_reason: "cancelled", failure_code: "cancelled" });
   });
 
   it("at the deadline the state is read first: a sandbox that exited by itself (its wait lost) keeps its exit code and outputs (review #8)", async () => {

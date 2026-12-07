@@ -123,12 +123,15 @@ export class Docker {
     }>("GET", `/containers/${encodeURIComponent(id)}/json`);
   }
 
-  async kill(id: string): Promise<void> {
+  /** SIGKILLs a container; true if the engine signalled a running one (ticket 29), false if there was nothing to kill. */
+  async kill(id: string): Promise<boolean> {
     try {
       await this.drain("POST", `/containers/${id}/kill`, { query: { signal: "SIGKILL" } });
+      return true;
     } catch (e) {
       // 404: already gone; 409: not running. Both mean there is nothing left to kill.
       if (!(e instanceof DockerError && (e.status === 404 || e.status === 409))) throw e;
+      return false;
     }
   }
 

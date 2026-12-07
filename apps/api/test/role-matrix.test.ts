@@ -212,7 +212,8 @@ const catalogModel = () => {
   };
 };
 
-type Req = (method: string, path: string, opts?: { body?: unknown; headers?: Record<string, string> }) => Promise<{ status: number; json: any; headers: Headers }>;
+/** Sends a request as `as` (the caller under test); `last` is the latest response it got. */
+type Req = ((method: string, path: string, opts?: { body?: unknown; headers?: Record<string, string> }) => Promise<{ status: number; json: any; headers: Headers }>) & { as: string; last?: { status: number; json: any } };
 
 /**
  * `roles`: owner, editor, viewer — A allowed, D denied (403); "any": allowed whatever the role (not workbench-scoped);
@@ -222,6 +223,14 @@ interface Case { roles: "AAA" | "AAD" | "ADD" | "any" | "admin"; ok?: number[]; 
 type Entry = Case | { notBuilt: string };
 
 const status = async (p: Promise<{ status: number }>) => (await p).status;
+/** Opens an event stream as the caller; a refusal is read again through `req`, so its body is checked too. */
+async function sse(req: Req, path: string): Promise<number> {
+  const r = await readSse(`${s.base}${path}`, { as: req.as, timeoutMs: 800 });
+  if (r.status !== 200) await req("GET", path, { headers: { accept: "text/event-stream" } });
+  return r.status;
+}
+/** Cases that redeem the actor's own bearer token (no caller identity): a non-member can't mint one (createPreviewToken, createDownloadLink). */
+const TOKEN_REDEMPTION = new Set(["redeemDownload", "contentOriginPreview"]);
 
 const CASES: Record<string, Entry> = {
   health: { roles: "any", run: async () => (await fetch(`${s.base}/healthz`)).status },
@@ -343,7 +352,7 @@ const CASES: Record<string, Entry> = {
   getTranscript: { roles: "AAA", run: async (f, req) => status(req("GET", `/api/v1/sessions/${await f.session()}/transcript`)) },
   sendMessage: { roles: "AAD", run: async (f, req) => status(req("POST", `/api/v1/sessions/${await f.session()}/messages`, { body: { text: "hi" } })) },
   getAgentRun: { roles: "AAA", run: async (f, req) => status(req("GET", `/api/v1/agent-runs/${(await f.run()).id}`)) },
-  streamAgentRunEvents: { roles: "AAA", run: async (f, _req) => (await readSse(`${s.base}/api/v1/agent-runs/${(await f.run()).id}/events`, { as: f.as, timeoutMs: 800 })).status },
+  streamAgentRunEvents: { roles: "AAA", run: async (f, req) => sse(req, `/api/v1/agent-runs/${(await f.run()).id}/events`) },
   cancelAgentRun: { roles: "AAD", run: async (f, req) => status(req("POST", `/api/v1/agent-runs/${(await f.run()).id}/cancel`)) },
 
   listJobs: { roles: "AAA", run: (f, req) => status(req("GET", `/api/v1/workbenches/${f.wb}/jobs`)) },
@@ -360,7 +369,7 @@ const CASES: Record<string, Entry> = {
   getSimulationLineage: { roles: "AAA", run: async (f, req) => status(req("GET", `/api/v1/lineage/simulations/${(await f.simulation()).id}`)) },
   getAgentRunLineage: { roles: "AAA", run: async (f, req) => status(req("GET", `/api/v1/lineage/agent-runs/${(await f.run()).id}`)) },
   getPythonExecutionLineage: { roles: "AAA", run: async (f, req) => status(req("GET", `/api/v1/lineage/python-executions/${await f.pythonExecution()}`)) },
-  streamWorkbenchEvents: { roles: "AAA", run: async (f) => (await readSse(`${s.base}/api/v1/workbenches/${f.wb}/events`, { as: f.as, timeoutMs: 800 })).status },
+  streamWorkbenchEvents: { roles: "AAA", run: async (f, req) => sse(req, `/api/v1/workbenches/${f.wb}/events`) },
 };
 
 /** AR-13.4's audited actions among the built operations (run_python is a tool: AUDITED_TOOLS; sign-in: SSO). */
@@ -380,8 +389,8 @@ const eventsFor = async (requestId: string) =>
   (await pool.query<{ action: string; outcome: string; actor_user_id: string; actor_kind: string; workbench_id: string | null; resource_type: string | null; resource_id: string | null; details: Record<string, unknown> }>(
     "SELECT action, outcome, actor_user_id, actor_kind, workbench_id, resource_type, resource_id, details FROM audit_events WHERE request_id = $1", [requestId])).rows;
 
-function requester(f: Fixture, requestId: string): Req {
-  return async (method, path, opts = {}) => {
+function requester(f: Pick<Fixture, "as">, requestId: string): Req {
+  const send = async (method: string, path: string, opts: { body?: unknown; headers?: Record<string, string> } = {}) => {
     const headers: Record<string, string> = { "x-dev-user": f.as, "x-request-id": requestId, ...opts.headers };
     let body: string | FormData | undefined;
     if (headers["x-raw-body"] !== undefined) { body = headers["x-raw-body"]; delete headers["x-raw-body"]; }
@@ -392,8 +401,11 @@ function requester(f: Fixture, requestId: string): Req {
     const text = await res.text();
     let parsed: unknown;
     try { parsed = text ? JSON.parse(text) : undefined; } catch { parsed = text; }
+    req.last = { status: res.status, json: parsed };
     return { status: res.status, json: parsed, headers: res.headers };
   };
+  const req: Req = Object.assign(send, { as: f.as, last: undefined as Req["last"] });
+  return req;
 }
 
 describe("role matrix: every API operation (PR-1.4, AC-01)", () => {
@@ -440,6 +452,31 @@ describe("role matrix: every API operation (PR-1.4, AC-01)", () => {
         }
       });
     }
+  }
+
+  // AC-01 (ticket 29): a non-member gets not_found on every workbench-scoped operation, in the plain error envelope with
+  // nothing about the resource. The fixture makes the owner's resources as usual; only the request under test comes
+  // from a user outside the workbench. TOKEN_REDEMPTION cases are the only ones left out.
+  it("every workbench-scoped operation is in the non-member pass except the token redemptions", () => {
+    const left = Object.entries(CASES).filter(([, e]) => !("notBuilt" in e) && e.roles !== "any" && e.roles !== "admin").map(([id]) => id);
+    expect(left.filter((id) => TOKEN_REDEMPTION.has(id)).sort()).toEqual([...TOKEN_REDEMPTION].sort());
+  });
+  for (const op of OPERATIONS) {
+    const entry = CASES[op.id];
+    if (!entry || "notBuilt" in entry || entry.roles === "any" || entry.roles === "admin" || TOKEN_REDEMPTION.has(op.id)) continue;
+    it(`${op.id} as a non-member: not_found`, async () => {
+      const f = await Fixture.create("owner");
+      const requestId = unique(`mx-nm-${op.id}`);
+      const req = requester({ as: unique("mx-nonmember") }, requestId);
+      const got = await entry.run(f, req);
+      expect(got, `${op.id} as a non-member`).toBe(404);
+      const body = req.last?.json as Record<string, unknown> | undefined;
+      expect(req.last?.status, `${op.id}: the 404 came from the request under test`).toBe(404);
+      expect(Object.keys(body ?? {}).sort(), op.id).toEqual(["code", "message", "request_id"]);
+      expect(body, op.id).toMatchObject({ code: "not_found", request_id: requestId });
+      const text = JSON.stringify(body);
+      for (const secret of [f.wb, f.ownerId, f.owner]) expect(text, `${op.id} names a private value`).not.toContain(secret);
+    });
   }
 
   it("a non-member gets not_found, recorded as a denial", async () => {

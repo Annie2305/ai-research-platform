@@ -48,7 +48,7 @@ export async function retry(attempt: () => Promise<boolean>, backoff: Backoff = 
  * SIGKILLs the container until the engine reports it stopped or gone. Each attempt sends the kill first (a stopped or
  * gone container answers it harmlessly), so a slow state read never delays it (ticket 28); then it checks.
  */
-export function killUntilStopped(docker: Pick<Docker, "kill" | "running">, id: string, backoff?: Backoff, onError?: (e: unknown, n: number) => void) {
+export function killUntilStopped(docker: { kill(id: string): Promise<unknown>; running: Docker["running"] }, id: string, backoff?: Backoff, onError?: (e: unknown, n: number) => void) {
   return retry(
     async () => {
       await docker.kill(id);
