@@ -24,6 +24,6 @@
 **Pending (Product Owner / CI):**
 1. Product Owner (RA-01 risk owner): confirm the deadline-classification finding doesn't suspend the acceptance (containment held; fixed before the exit).
 2. Product Owner: confirm AC-20's handler allowlist (8 spec builtins + `mock_lookup` dev tool + dispatchers `builtin`, `preset`, `script`).
-3. A green `Sandbox security` GitHub workflow run after this push (C7); the company's Azure CI run remains a Phase 6 gate.
+3. ~~A green `Sandbox security` GitHub workflow run after this push (C7)~~ — **done:** green at `f401dae` (run 47736246457, 2026-12-07). The company's Azure CI run remains Phase 6 gate G2.
 
 Phase 6 gates are listed as G1–G11 in the implementation plan. The flaky `file-explorer.spec.ts:148` root drop remains a follow-up candidate.
