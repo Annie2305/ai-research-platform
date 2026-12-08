@@ -22,8 +22,8 @@
 **Evidence:** see `docs/implementation-plan.md` › Phase 5 exit (per-AC table AC-01–AC-20, clean-copy table, commits and dates) and `security-boundaries.md` › RA-01 review log 2026-12-07. Final confirmation (testing agent, fresh copy of the final tree): typecheck, lint, audit clean; `npm test` (SANDBOX_TESTS_REQUIRED=1) api 781 / 2 skipped, mock-api 74, sandbox-manager 96 (one restart-test timeout on the first run → per-test timeout raised, then 96/96 ×2), web 63, agent-runtime 40; real E2E python/script/library 7/7; mock previews 10/10; `compose-python-sigkill.sh` PASS; `compose-topology-check.sh` PASS. Earlier full exit run on the same day: S3 780 / 2 skipped, mock E2E 163/163, real E2E 92/92, AC-14 11/11, both SIGKILL scripts PASS. The clean-machine run used host Node/npm/Python with Docker for every service (an approximation of "only Docker"; a containerised test runner is a Phase 6 option).
 
 **Pending (Product Owner / CI):**
-1. Product Owner (RA-01 risk owner): confirm the deadline-classification finding doesn't suspend the acceptance (containment held; fixed before the exit).
-2. Product Owner: confirm AC-20's handler allowlist (8 spec builtins + `mock_lookup` dev tool + dispatchers `builtin`, `preset`, `script`).
+1. **2026-12-08 — Product Owner (RA-01 risk owner) suspended the acceptance** pending further verification of the deadline-classification fix. MVP exit stays pending until the Product Owner names the verification, it passes, and the suspension is lifted in the RA-01 review log.
+2. ~~Confirm AC-20's handler allowlist~~ — **accepted by the Product Owner on 2026-12-08** (8 spec builtins + `mock_lookup` dev tool + dispatchers `builtin`, `preset`, `script`).
 3. ~~A green `Sandbox security` GitHub workflow run after this push (C7)~~ — **done:** green at `f401dae` (run 47736246457, 2026-12-07). The company's Azure CI run remains Phase 6 gate G2.
 
 Phase 6 gates are listed as G1–G11 in the implementation plan. The flaky `file-explorer.spec.ts:148` root drop remains a follow-up candidate.
