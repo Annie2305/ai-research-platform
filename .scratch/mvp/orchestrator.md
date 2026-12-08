@@ -35,6 +35,7 @@ Work strictly in this order, one ticket at a time. Before starting one, check th
 | 21 | HC-09 | **Done** (2026-12-07). Three review rounds plus two small follow-ups. |
 | 22 | HC-10 | **Done** (2026-12-07). Three review rounds plus a small follow-up. |
 | 23 | HC-11 | **Done** (2026-12-07). Three review rounds plus small follow-ups. UI backlog HC-09–HC-11 complete. |
+| 24 | `50-ra01-deadline-verification.md` | **Next** (Product Owner, 2026-12-08): evidence to lift the RA-01 suspension — kill latency test, independent focused review, repo-wide clock-comparison audit. |
 | — | HC-06 | **Left as is** (Product Owner, 2026-11-19): recovery and purge policy undecided (F-07). |
 
 MVP tickets are in `.scratch/mvp/issues/` (`**Status:**` line); HC tickets in `.scratch/ui-healthcheck/issues/` (`Status:` line, plus the table in `.scratch/ui-healthcheck/tickets.md`). When the queue changes, update this table.
@@ -80,3 +81,13 @@ Ask in Traditional Chinese, in plain language, one question at a time with your 
 ## Restarting
 
 This brief and the handoff carry the state. If your context grows long, or a session ends, a new orchestrator starts from this file: the next ticket is the first one in the queue that isn't `Status: done`. Check `git status` for a worker's uncommitted changes and review those first.
+
+## Practice notes (2026-12-03 → 12-08, tickets 25–29, 36, 49, HC-09–11)
+
+- **After three rounds:** if Codex still finds a major issue, ask the Product Owner (option A: one more targeted round, then close regardless; option B: record as known limits). The Product Owner chose A for 28; the orchestrator then applied the same pattern to small leftovers in 36, HC-09–HC-11 as a "micro-fix" without another Codex round. Say so in the report.
+- **Testing agent:** reuse one per ticket; give it its *own* scratch copy (`wt-test<NN>`, never the worker's `wt`) and its own ports, DB and Redis. When fixes are about to land, tell it to stop and clean up, then re-run on the final code; a short confirmation run is enough after a one-line fix.
+- **Usage limits / sleep:** agents stop on the 5-hour limit or when the Mac sleeps; resume the *same* agent with SendMessage once the limit resets (check the checkout for half-written files first). Keep the Mac on AC power with the lid open.
+- **Codex unavailable** (usage limit): review the change yourself and say so (as for 27's concurrency round).
+- **Look at screenshots** for UI tickets: the testing agent's screenshots caught clipped text the geometry tests missed (HC-09).
+- **Owner files:** `.scratch/ui-healthcheck/tickets.md` has uncommitted Product Owner edits — update individual HC issue files, not that table.
+- **RA-01 is suspended** (2026-12-08): ticket 50 first. Don't open the phase PR until the Product Owner lifts it and asks for the PR.
