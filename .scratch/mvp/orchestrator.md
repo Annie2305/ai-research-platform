@@ -35,7 +35,7 @@ Work strictly in this order, one ticket at a time. Before starting one, check th
 | 21 | HC-09 | **Done** (2026-12-07). Three review rounds plus two small follow-ups. |
 | 22 | HC-10 | **Done** (2026-12-07). Three review rounds plus a small follow-up. |
 | 23 | HC-11 | **Done** (2026-12-07). Three review rounds plus small follow-ups. UI backlog HC-09–HC-11 complete. |
-| 24 | `50-ra01-deadline-verification.md` | **Next** (Product Owner, 2026-12-08): evidence to lift the RA-01 suspension — kill latency test, independent focused review, repo-wide clock-comparison audit. |
+| 24 | `50-ra01-deadline-verification.md` | **Done** (2026-12-12). Three review rounds plus a micro-fix; the independent review found the ticket 29 fix incomplete (fixed). Queue complete: the Product Owner decides on lifting RA-01, then on the phase PR. |
 | — | HC-06 | **Left as is** (Product Owner, 2026-11-19): recovery and purge policy undecided (F-07). |
 
 MVP tickets are in `.scratch/mvp/issues/` (`**Status:**` line); HC tickets in `.scratch/ui-healthcheck/issues/` (`Status:` line, plus the table in `.scratch/ui-healthcheck/tickets.md`). When the queue changes, update this table.
@@ -90,4 +90,6 @@ This brief and the handoff carry the state. If your context grows long, or a ses
 - **Codex unavailable** (usage limit): review the change yourself and say so (as for 27's concurrency round).
 - **Look at screenshots** for UI tickets: the testing agent's screenshots caught clipped text the geometry tests missed (HC-09).
 - **Owner files:** `.scratch/ui-healthcheck/tickets.md` has uncommitted Product Owner edits — update individual HC issue files, not that table.
-- **RA-01 is suspended** (2026-12-08): ticket 50 first. Don't open the phase PR until the Product Owner lifts it and asks for the PR.
+- **RA-01 is suspended** (2026-12-08); ticket 50's evidence is recorded (2026-12-12). Don't open the phase PR until the Product Owner lifts it and asks for the PR.
+- **Mac sleep:** on battery with the lid closed the Mac goes into maintenance sleep and `caffeinate` can't stop it; timing runs that overlapped a sleep (check `pmset -g log`) don't count. Codex runs also need the Mac awake (two 30 min/2 h timeouts on 2026-12-11).
+- **Fake engines hide real-client bugs:** ticket 50's fractional timeout broke every real `run_python` while all fake-manager tests passed; always have the testing agent run `python-sandbox.test.ts` on the real manager when the job-worker's manager calls change.

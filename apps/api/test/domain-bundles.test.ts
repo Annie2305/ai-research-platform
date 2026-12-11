@@ -3,7 +3,7 @@ import { cpSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, sym
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Queue } from "bullmq";
-import { afterAll, beforeAll, describe, expect, inject, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, inject, it, vi } from "vitest";
 import { agentModel } from "@arp/agent-runtime";
 import { createScriptedStreamFn, scriptedModel, type ScriptedRequest, type ScriptedResponse } from "@arp/agent-runtime/testing";
 import type { AgentRunJob } from "../src/agent/redis.ts";
@@ -271,6 +271,47 @@ describe("seeding gates and input checks (ticket 34 review)", () => {
       expect(logs.slice(before)).toEqual(["domain bundle seeding failed", "domain bundle seeding failed"]);
       expect(failing.done).toBe(false);
     } finally { rmSync(broken, { recursive: true, force: true }); }
+  });
+
+  it("the capabilities cache and the seed retry follow the monotonic clock, not wall-clock steps (ticket 50)", async () => {
+    const skewWallClock = (ms: number) => { vi.useFakeTimers({ toFake: ["Date"], shouldAdvanceTime: true }); vi.setSystemTime(Date.now() + ms); };
+    const HOUR = 3_600_000;
+    const real = client();
+    let reads = 0;
+    const counting: Simulator = Object.assign(Object.create(real) as Simulator, { capabilities: () => { reads++; return real.capabilities(); } });
+    const broken = bundleCopy((file) => { file.tools[0].version = "0.9.0"; file.tools[0].fixed_arguments = { parameters: { detail: "everything" } }; file.bundle.version = "0.9.0"; file.bundle.manifest.tools.find((t: any) => t.tool_id === QUICK).version = "0.9.0"; });
+    const logs: string[] = [];
+    try {
+      // Capabilities cached for 60 s: a wall clock stepped an hour ahead doesn't expire them.
+      const cached = new SimulationWorker({ pool: s.pool, simulator: counting, files: new Files(s.pool), capabilitiesTtlMs: 60_000 });
+      await cached.refreshCapabilities();
+      skewWallClock(HOUR);
+      await cached.refreshCapabilities();
+      vi.useRealTimers();
+      expect(reads).toBe(1);
+      // Cached for 200 ms: a wall clock stepped an hour back doesn't keep them past that.
+      const short = new SimulationWorker({ pool: s.pool, simulator: counting, files: new Files(s.pool), capabilitiesTtlMs: 200 });
+      await short.refreshCapabilities();
+      skewWallClock(-HOUR);
+      await new Promise((r) => setTimeout(r, 300));
+      await short.refreshCapabilities();
+      vi.useRealTimers();
+      expect(reads).toBe(3);
+      // A failed seed is retried after retryMs of monotonic time: not earlier when the wall clock jumps ahead.
+      const failing = new DomainBundleSeeder(s.pool, (_level, msg) => logs.push(msg), { dir: broken, retryMs: 1000 });
+      await failing.afterPass(true);
+      skewWallClock(HOUR);
+      await failing.afterPass(true);
+      expect(logs).toEqual(["domain bundle seeding failed"]);
+      // Nor later when it jumps back.
+      vi.setSystemTime(Date.now() - 2 * HOUR);
+      await new Promise((r) => setTimeout(r, 1_100));
+      await failing.afterPass(true);
+      expect(logs).toEqual(["domain bundle seeding failed", "domain bundle seeding failed"]);
+    } finally {
+      vi.useRealTimers();
+      rmSync(broken, { recursive: true, force: true });
+    }
   });
 
   it("validates every item against the Library registration route's request schema", async () => {

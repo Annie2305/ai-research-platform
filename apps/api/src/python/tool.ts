@@ -146,7 +146,8 @@ export function pythonToolError(error: unknown, invocation: { signal: AbortSigna
  * every `pollMs` in any case. "aborted" when `signal` fires first, "timeout" after `budgetMs`.
  */
 export async function waitForJob(context: Pick<PythonToolContext, "executions" | "redis" | "pollMs">, jobId: string, budgetMs: number, signal?: AbortSignal): Promise<"terminal" | "aborted" | "timeout"> {
-  const deadline = Date.now() + budgetMs;
+  // Monotonic (ticket 50): a wall-clock step must neither end the wait early nor stretch it.
+  const deadline = performance.now() + budgetMs;
   let wake: (() => void) | undefined;
   // The abort listener and the database poll come first; Redis is only an accelerator, subscribed in the background
   // with a bound, so a stalled Redis never delays or blocks the wait.
@@ -164,7 +165,7 @@ export async function waitForJob(context: Pick<PythonToolContext, "executions" |
       if (signal?.aborted) return "aborted";
       const status = await context.executions.jobStatus(jobId);
       if (status && TERMINAL.has(status)) return "terminal";
-      const left = deadline - Date.now();
+      const left = deadline - performance.now();
       if (left <= 0) return "timeout";
       await Promise.race([sleep(Math.min(context.pollMs ?? 1000, left)), new Promise<void>((r) => { wake = r; })]);
       wake = undefined;

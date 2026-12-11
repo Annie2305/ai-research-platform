@@ -133,7 +133,7 @@ export async function executeRun(deps: RunnerDeps, runId: string): Promise<RunOu
   const publisher = new RunEventPublisher(deps.redis, runId);
   const lease = setInterval(() => {
     deps.pool
-      .query("UPDATE agent_runs SET lease_until = now() + make_interval(secs => $2) WHERE id = $1 AND status = 'running'", [runId, deps.leaseSeconds])
+      .query("UPDATE agent_runs SET lease_until = clock_timestamp() + make_interval(secs => $2) WHERE id = $1 AND status = 'running'", [runId, deps.leaseSeconds])
       .catch((e: Error) => log("lease renewal failed", { run_id: runId, error: e.message }));
   }, (deps.leaseSeconds * 1000) / 3);
   const abort = new AbortController();

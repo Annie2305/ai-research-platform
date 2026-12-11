@@ -236,9 +236,10 @@ export class PythonExecutions {
     await authorize(this.pool, user, r.workbench_id, "workbench.read");
     const outcome = await inTransaction(this.pool, async tx => {
       await authorize(tx, user, r.workbench_id, "simulation.submit");
-      const job = (await tx.query<{ status: string; submitted_attempt: number | null; lease_until: Date | null }>("SELECT status, submitted_attempt, lease_until FROM jobs WHERE id = $1 FOR UPDATE", [r.job_id])).rows[0]!;
+      // The lease is the database's clock: judged by clock_timestamp() after the row lock, never this process's clock (ticket 50).
+      const job = (await tx.query<{ status: string; submitted_attempt: number | null; sending: boolean }>("SELECT status, submitted_attempt, COALESCE(lease_until > clock_timestamp(), false) AS sending FROM jobs WHERE id = $1 FOR UPDATE", [r.job_id])).rows[0]!;
       if (!["queued", "running"].includes(job.status)) throw new ApiProblem(409, "run_terminal", "The Python execution has already finished");
-      const sending = job.lease_until !== null && job.lease_until.getTime() > Date.now();
+      const sending = job.sending;
       if (job.submitted_attempt === null && !sending) {
         await finishPythonJob(tx, r.job_id, "cancelled", { failureCode: "cancelled", note: "Cancelled before it started." }, { cancel: true });
         return "cancelled" as const;

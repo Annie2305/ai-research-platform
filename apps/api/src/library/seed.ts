@@ -144,7 +144,8 @@ export class DomainBundleSeeder {
   get done(): boolean { return this.seeded; }
 
   async afterPass(capabilitiesReported: boolean): Promise<SeedResult | undefined> {
-    const now = this.options.now ?? Date.now;
+    // Monotonic (ticket 50): a wall-clock step back must not postpone the retry, nor a step forward hurry it.
+    const now = this.options.now ?? (() => performance.now());
     if (this.seeded || now() < this.nextAt) return undefined;
     if (!capabilitiesReported) {
       if (!this.waitingLogged) this.log("warn", "domain bundles not seeded yet: the simulator hasn't reported its parameter schema");

@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { BundleError, openBundle, stageBundle } from "../src/bundle.ts";
 import { ConfigError, DEFAULT_LIMITS, KNOWN_DEV_VERIFIERS, LIMIT_VARIABLES, loadConfig, loadLimits, reservationBytes, unexpectedVariables } from "../src/config.ts";
-import { killUntilStopped } from "../src/retry.ts";
+import { killUntilStopped, retry } from "../src/retry.ts";
 import { demux } from "../src/docker.ts";
 import { collectOutputs, normaliseOutputPath } from "../src/outputs.ts";
 import { authorised } from "../src/server.ts";
@@ -435,6 +435,20 @@ describe("retried kills (a failed kill never stops further attempts)", () => {
     void killUntilStopped(double, "c1", { attempts: 1, firstDelayMs: 1, maxDelayMs: 1, attemptTimeoutMs: 50 });
     await new Promise((r) => setTimeout(r, 10));
     expect(order).toEqual(["kill", "read"]);
+  });
+  it("waits the first delay, doubling, capped at the longest delay, between attempts, and none after the last (ticket 50)", async () => {
+    const at: number[] = [];
+    const ok = await retry(async () => { at.push(performance.now()); return false; }, { attempts: 5, firstDelayMs: 40, maxDelayMs: 100, attemptTimeoutMs: 1_000 });
+    const end = performance.now();
+    expect(ok).toBe(false);
+    expect(at).toHaveLength(5);
+    const gaps = at.slice(1).map((t, i) => t - at[i]!);
+    // 40, 80, then capped at 100 twice. Timers fire no earlier than asked (allow 1 ms rounding), and not much later.
+    [40, 80, 100, 100].forEach((want, i) => {
+      expect(gaps[i]!).toBeGreaterThanOrEqual(want - 1);
+      expect(gaps[i]!).toBeLessThan(want + 60);
+    });
+    expect(end - at[4]!).toBeLessThan(20); // no sleep after the last attempt
   });
 });
 

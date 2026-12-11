@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { agentModel } from "@arp/agent-runtime";
 import { createScriptedStreamFn, scriptedModel, type ScriptedRequest, type ScriptedResponse } from "@arp/agent-runtime/testing";
 import { executeRun } from "../src/agent-worker/runner.ts";
@@ -608,6 +608,20 @@ describe("review round 2 (ticket 27)", () => {
     } finally { server.close(); }
   });
 
+  it("the real client accepts a fractional timeout (ticket 50: timeouts derived from performance.now() aren't integers)", async () => {
+    const manifest = { execution_id: "x", state: "exited", exit_code: 0, kill_reason: null, failure_code: null, outputs_collected: true, outputs: [], rejected_outputs: [], stdout_bytes: 0, stderr_bytes: 0, environment: {} };
+    const archive = buildTar([{ name: "manifest.json", data: JSON.stringify(manifest) }, { name: "stdout.log", data: "o" }, { name: "stderr.log", data: "e" }]);
+    const server = createServer((_req, res) => { res.writeHead(200, { "content-type": "application/x-tar" }); res.end(archive); });
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    try {
+      const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+      // AbortSignal.timeout throws ERR_OUT_OF_RANGE on 59999.68; the client rounds every timeout up to an integer.
+      const client = new HttpSandboxClient({ baseUrl: base, token: "t", timeoutMs: 2_500.5 });
+      expect((await client.outputs("01900000-0000-7000-8000-000000000001", 1024, 59_999.68)).stdout.toString()).toBe("o");
+      expect((await client.outputs("01900000-0000-7000-8000-000000000001", 1024, 1_500.4)).stderr.toString()).toBe("e");
+    } finally { server.close(); }
+  });
+
   it("a publish that returns no stream entry isn't marked published (worker and the API's queued-cancel path)", async () => {
     const { w, exec } = await queued();
     const nothing = { publish: async () => null } as unknown as WorkbenchEvents;
@@ -730,5 +744,78 @@ describe("platform cap in the job-worker (ticket 27, orchestrator review)", () =
     let now = 0, max = 0;
     await Promise.all(Array.from({ length: 6 }, () => sem.run(async () => { now++; max = Math.max(max, now); await new Promise((r) => setTimeout(r, 20)); now--; })));
     expect(max).toBe(2);
+  });
+});
+
+describe("clocks (ticket 50): budgets and leases are judged on the database's clock", () => {
+  const HOUR = 3_600_000;
+  /** This process's wall clock moved by `ms` from the database's (which runs on the same host here). */
+  const skewWallClock = (ms: number) => {
+    vi.useFakeTimers({ toFake: ["Date"], shouldAdvanceTime: true });
+    vi.setSystemTime(Date.now() + ms);
+  };
+  afterEach(() => { vi.useRealTimers(); });
+
+  it("a job-worker whose wall clock is an hour ahead of the database still sends, polls and collects a fresh job", async () => {
+    const manager = new FakeManager(() => ({ files: AC15_FILES, polls: 3 }));
+    const w = await workbench(s);
+    const exec = await new PythonExecutions(s.pool).create(w.userId, { workbenchId: w.id, code: "x", inputs: [], outputFolder: `/${unique("ahead")}`, timeoutS: 5 });
+    skewWallClock(HOUR);
+    const worker = pythonWorker(s, manager);
+    await waitFor(async () => { await worker.runCycle(); return ["succeeded", "failed", "cancelled"].includes((await outcome(exec.job_id)).status); }, 15_000);
+    expect(await outcome(exec.job_id)).toMatchObject({ status: "succeeded", failure_code: null });
+    expect(manager.posts).toBe(1);
+  });
+
+  it("the archive read gets the full collection margin, counted on this job-worker's monotonic clock, with its wall clock an hour ahead of the manager's", async () => {
+    const config = { ...PYTHON_DEFAULTS, collectionMarginS: 30 };
+    const manager = new FakeManager(() => ({ files: AC15_FILES, polls: 2 }));
+    // The manager's clock is the real one: its finished_at is an hour behind this process's (skewed) wall clock.
+    const status = manager.status.bind(manager);
+    manager.status = async (id) => { const st = await status(id); return st.finished_at ? { ...st, finished_at: new Date(Date.now() - HOUR).toISOString() } : st; };
+    const w = await workbench(s);
+    const exec = await new PythonExecutions(s.pool).create(w.userId, { workbenchId: w.id, code: "x", inputs: [], outputFolder: `/${unique("margin")}`, timeoutS: 5 });
+    skewWallClock(HOUR);
+    const worker = pythonWorker(s, manager, { config });
+    await waitFor(async () => { await worker.runCycle(); return ["succeeded", "failed", "cancelled"].includes((await outcome(exec.job_id)).status); }, 15_000);
+    expect(await outcome(exec.job_id)).toMatchObject({ status: "succeeded", failure_code: null });
+    // Not the 5 s floor a comparison of the two hosts' wall clocks gave.
+    expect(manager.outputsTimeouts[0]).toBeGreaterThan(29_000);
+    expect(manager.outputsTimeouts[0]).toBeLessThanOrEqual(30_000);
+  });
+
+  it("a job-worker whose wall clock is an hour behind ends a job past its queue budget on the database's clock with queue_timeout, unsent", async () => {
+    const manager = new FakeManager(() => ({ files: AC15_FILES }));
+    const w = await workbench(s);
+    const exec = await new PythonExecutions(s.pool).create(w.userId, { workbenchId: w.id, code: "x", inputs: [], outputFolder: `/${unique("behind")}`, timeoutS: 5 });
+    await s.pool.query("UPDATE jobs SET created_at = now() - make_interval(secs => $2) WHERE id = $1", [exec.job_id, PYTHON_DEFAULTS.queueBudgetS + 60]);
+    skewWallClock(-HOUR);
+    await pythonWorker(s, manager).runCycle();
+    expect(await outcome(exec.job_id)).toMatchObject({ status: "cancelled", failure_code: "queue_timeout" });
+    expect(manager.posts).toBe(0);
+  });
+
+  it("cancelling a queued job a job-worker holds a live lease on (it may be sending) records the request, even with the API's wall clock an hour ahead", async () => {
+    const w = await workbench(s);
+    const exec = await new PythonExecutions(s.pool).create(w.userId, { workbenchId: w.id, code: "x", inputs: [], outputFolder: `/${unique("lease")}`, timeoutS: 5 });
+    await s.pool.query("UPDATE jobs SET lease_until = clock_timestamp() + interval '30 seconds', lease_owner = gen_random_uuid() WHERE id = $1", [exec.job_id]);
+    skewWallClock(HOUR);
+    await new PythonExecutions(s.pool).cancelJob(w.userId, exec.job_id);
+    vi.useRealTimers();
+    const job = (await s.pool.query("SELECT status, cancel_requested_at FROM jobs WHERE id = $1", [exec.job_id])).rows[0];
+    expect(job.status).toBe("queued"); // the lease holder decides; not ended behind its back
+    expect(job.cancel_requested_at).not.toBeNull();
+    await s.pool.query("UPDATE jobs SET lease_until = NULL, lease_owner = NULL WHERE id = $1", [exec.job_id]);
+    await pythonWorker(s, new FakeManager(() => ({ files: {} }))).runCycle();
+    expect(await outcome(exec.job_id)).toMatchObject({ status: "cancelled" });
+  });
+
+  it("the tool's wait is timed on the monotonic clock: a wall-clock jump of an hour doesn't end it", async () => {
+    let calls = 0;
+    const context = { executions: { jobStatus: async () => { calls++; return calls >= 3 ? "succeeded" : "running"; } } as never, redis: undefined, pollMs: 50 };
+    skewWallClock(0);
+    const waiting = waitForJob(context, "00000000-0000-7000-8000-000000000000", 5_000);
+    vi.setSystemTime(Date.now() + HOUR);
+    expect(await waiting).toBe("terminal");
   });
 });

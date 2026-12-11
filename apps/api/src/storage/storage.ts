@@ -612,13 +612,15 @@ export class Storage {
   // ── Monitoring (AR-8.7–8.9) ───────────────────────────────────────────────────────────────────────────────
 
   async metrics(): Promise<StorageMetrics> {
-    const now = this.now();
     const p = this.policy;
-    const backlog = (await this.pool.query<{ n: string; bytes: string; oldest: Date | null; over_sla: string }>(
-      `SELECT count(*) AS n, COALESCE(sum(b.size),0) AS bytes, min(b.staged_at) AS oldest,
-              count(DISTINCT b.workbench_id) FILTER (WHERE b.staged_at <= $1) AS over_sla
+    // Ages are measured on the database's clock, like `staged_at` (ticket 50); `options.now` (tests) stands in for it.
+    const backlog = (await this.pool.query<{ n: string; bytes: string; oldest_age_s: number | null; over_sla: string }>(
+      `WITH t AS (SELECT COALESCE($1::timestamptz, clock_timestamp()) AS now)
+       SELECT count(*) AS n, COALESCE(sum(b.size),0) AS bytes,
+              EXTRACT(EPOCH FROM ((SELECT now FROM t) - min(b.staged_at)))::float8 AS oldest_age_s,
+              count(DISTINCT b.workbench_id) FILTER (WHERE b.staged_at <= (SELECT now FROM t) - make_interval(secs => $2)) AS over_sla
        FROM staged_blobs b JOIN file_versions v ON v.id=b.file_version_id WHERE v.storage_state='staged'`,
-      [new Date(now.getTime() - p.retentionSlaSeconds * 1000)])).rows[0]!;
+      [this.options.now?.() ?? null, p.retentionSlaSeconds])).rows[0]!;
     // One statement, so the counters and the rows they count come from one snapshot (no false mismatch).
     const staging = (await this.pool.query<{ total: string; largest: string; reserved: string; mismatches: string }>(
       `WITH actual AS (SELECT workbench_id, sum(size) AS s FROM staged_blobs GROUP BY workbench_id),
@@ -635,7 +637,7 @@ export class Storage {
       for (const id of this.damagedStaged) if (!still.has(id)) this.damagedStaged.delete(id);
     }
     const total = Number(staging.total), largest = Number(staging.largest), reserved = Number(staging.reserved);
-    const oldestAge = backlog.oldest ? Math.max(0, Math.floor((now.getTime() - backlog.oldest.getTime()) / 1000)) : 0;
+    const oldestAge = backlog.oldest_age_s !== null ? Math.max(0, Math.floor(backlog.oldest_age_s)) : 0;
     const m: StorageMetrics = {
       staged_versions: Number(backlog.n),
       staged_bytes: Number(backlog.bytes),

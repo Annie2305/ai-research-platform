@@ -59,9 +59,9 @@ const outputInodes = (l: Limits) => l.outputMaxFiles * 4 + 64;
 /** A deadline missed by this much (the timer didn't fire, or the kill failed) is enforced by the janitor. */
 const DEADLINE_GRACE_MS = 10_000;
 /**
- * How far past the wall-clock deadline the engine's `FinishedAt` may be and still count as a stop by the deadline, when
- * no kill was sent (ticket 29). The deadline runs on a monotonic timer while `FinishedAt` is wall-clock time, and the
- * host's wall clock can step (about 100 ms at a time under Colima) or a timer fire a millisecond early.
+ * Allowance for a wall-clock step inside the engine between its `StartedAt` and `FinishedAt` (about 100 ms at a time
+ * under Colima) when the engine's run time decides an outcome, which it does only when no kill was sent (ticket 29; one
+ * clock per comparison since ticket 50): on time up to this much past what the deadline allowed after `start` answered.
  */
 const CLOCK_TOLERANCE_MS = 250;
 /**
@@ -144,8 +144,14 @@ interface Execution {
   deleting: Promise<void> | null;
   /** Reads the sandbox's state now instead of at the next poll (set while `waitStopped` runs). */
   wakeWait?: () => void;
-  /** The deadline as wall-clock milliseconds, compared with the engine's `FinishedAt` only when no deadline kill was sent. */
-  deadlineAt?: number;
+  /**
+   * A kill was sent to a sandbox that might be running: seen running at its deadline, not readable then, or with its
+   * `start` unanswered (ticket 50, M1 and review round 2 H1). Its kill reason is final whatever the kill's reply said, or
+   * whether one arrived.
+   */
+  killSentToLive?: boolean;
+  /** The deadline kill's confirmation was logged with its latency (ticket 50, item 1). */
+  deadlineKillLogged?: boolean;
   /** The `start` call is sent and unanswered. */
   startPending?: boolean;
   /** The engine's `FinishedAt` showed it stopped by itself by its deadline: a late deadline callback changes nothing. */
@@ -472,17 +478,20 @@ export class SandboxManager {
    * started), failed kills, cleanups the engine hasn't confirmed, and finished executions past SANDBOX_RESULT_TTL_S.
    */
   async reap(): Promise<void> {
-    await this.reapEngine(false);
-    await this.reapStaging(false);
+    // Each phase on its own (ticket 50, m2): a leftover the engine refuses to remove, or a staging read that fails, must
+    // never stop missed deadlines and unconfirmed kills below from being enforced.
+    await this.reapEngine(false).catch((e) => this.log("janitor: engine leftovers not reaped", { error: String(e) }));
+    await this.reapStaging(false).catch((e) => this.log("janitor: staging leftovers not reaped", { error: String(e) }));
+    // Monotonic: a wall-clock step must neither expire results early nor keep them (ticket 50).
     const now = performance.now();
-    const cutoff = Date.now() - this.config.resultTtlS * 1000;
+    const cutoff = now - this.config.resultTtlS * 1000;
     for (const ex of [...this.executions.values()]) {
       if (ex.state === "created" || (ex.state === "running" && ex.finishedMono === null)) {
         if (!ex.killReason && ex.deadlineMono !== null && ex.deadlineMono + DEADLINE_GRACE_MS < now) this.onDeadline(ex);
         else if (ex.killReason) this.ensureKilled(ex);
       } else if (isTerminal(ex.state) && !ex.cleaned) {
         void this.release(ex);
-      } else if (ex.cleaned && ex.finishedAt && ex.finishedAt.getTime() < cutoff) {
+      } else if (ex.cleaned && ex.finishedMono !== null && ex.finishedMono < cutoff) {
         await this.destroy(ex.id).catch((e) => this.log("expiry failed", { execution_id: ex.id, error: String(e) }));
       }
     }
@@ -586,7 +595,6 @@ export class SandboxManager {
       if (ex.cancelRequested) throw new ManagerError(409, "cancelled", "killed before start");
     };
     ex.deadlineMono = performance.now() + ex.timeoutS * 1000;
-    ex.deadlineAt = Date.now() + ex.timeoutS * 1000;
     ex.deadlineTimer = setTimeout(() => this.onDeadline(ex), ex.timeoutS * 1000);
     try {
       checkCancel();
@@ -670,6 +678,9 @@ export class SandboxManager {
       ex.state = "running";
       ex.startedAt = new Date();
       ex.startedMono = performance.now();
+      // The first kill asked for while `start` was pending is the reason, fixed now, before any await: a cancel or a
+      // deadline arriving while the kills below settle can't replace it (ticket 50, review round 2 H2).
+      if (ex.cancelRequested) ex.killReason ??= ex.pendingKill ?? "cancelled";
       // A kill asked for while `start` was pending (a cancel, or the deadline): the sandbox runs now, so kill it. A kill
       // already sent then may have found it not yet running, so it is sent again once that one settles.
       if (ex.cancelRequested) {
@@ -678,6 +689,8 @@ export class SandboxManager {
         // Whatever a state read said while `start` was unanswered, the sandbox runs now: kill it outright, then until
         // the engine confirms it stopped.
         const sandbox = ex.sandboxId!;
+        // Sent to a sandbox that runs now: its reason is final whatever the reply (ticket 50, M1).
+        ex.killSentToLive = true;
         if (await this.call("kill after start", () => this.docker.kill(sandbox)).catch(() => false)) ex.killHitRunning = true;
         this.requestKill(ex, ex.pendingKill ?? "cancelled");
       }
@@ -711,29 +724,40 @@ export class SandboxManager {
     void withTimeout(this.docker.inspect(id), this.deadlineInspectMs, "inspect at deadline").then(
       (info) => {
         if (ex.finishedInTime) return;
-        if (info.State.Running) return this.requestKill(ex, "timeout");
-        if (this.finishedAfterDeadline(ex, info.State.FinishedAt)) ex.killReason ??= "timeout";
+        if (info.State.Running) {
+          // Seen running at its deadline: it ran out of time, whatever the kill's reply says (ticket 50, M1).
+          ex.killSentToLive = true;
+          return this.requestKill(ex, "timeout");
+        }
+        if (this.engineVerdict(ex, info.State) === "late") ex.killReason ??= "timeout";
         ex.wakeWait?.();
       },
       () => {
-        if (!ex.finishedInTime) this.requestKill(ex, "timeout");
+        if (ex.finishedInTime) return;
+        // Not readable at its deadline: it may be running, so the kill sent now is final like any other (ticket 50,
+        // review round 2 H1; engine timestamps can't prove a stop came before a kill). Accepted fail-safe limit (H3): a
+        // program that exited by itself on time, whose `wait` was lost and whose deadline read failed, ends `timeout`.
+        ex.killSentToLive = true;
+        this.requestKill(ex, "timeout");
       },
     );
   }
 
   /**
-   * Whether the engine's `FinishedAt` (wall-clock) is by the execution's deadline, within CLOCK_TOLERANCE_MS. Used only
-   * for a stop the manager first saw after its deadline with no kill reaching the running sandbox (see `supervise`).
+   * For a stop no kill was sent towards (a lost `wait`, first seen after the deadline), whether it was on time, judged
+   * with one clock per comparison (ticket 50, M2 and review round 2 H4): the engine's run time (`FinishedAt` −
+   * `StartedAt`, both the engine's clock, from one inspect) against a span of the manager's monotonic clock, never the
+   * engine's clock against the manager's. The engine started the sandbox no later than `start` answered
+   * (`startedMono`), so a run time within deadline − `startedMono` (plus CLOCK_TOLERANCE_MS for an engine clock step)
+   * proves it stopped by the deadline; anything longer is `timeout`. Null when the engine's timestamps are missing or
+   * unreadable (nothing is decided from them).
    */
-  private finishedByDeadline(ex: Execution, finishedAt: string | undefined): boolean {
-    const t = finishedAt ? Date.parse(finishedAt) : NaN;
-    return ex.deadlineAt !== undefined && Number.isFinite(t) && t > 0 && t <= ex.deadlineAt + CLOCK_TOLERANCE_MS;
-  }
-
-  /** Whether the engine's `FinishedAt` is later than the deadline plus CLOCK_TOLERANCE_MS (then it ran out of time). */
-  private finishedAfterDeadline(ex: Execution, finishedAt: string | undefined): boolean {
-    const t = finishedAt ? Date.parse(finishedAt) : NaN;
-    return ex.deadlineAt !== undefined && Number.isFinite(t) && t > ex.deadlineAt + CLOCK_TOLERANCE_MS;
+  private engineVerdict(ex: Execution, state: { StartedAt?: string; FinishedAt?: string }): "on_time" | "late" | null {
+    const started = state.StartedAt ? Date.parse(state.StartedAt) : NaN;
+    const finished = state.FinishedAt ? Date.parse(state.FinishedAt) : NaN;
+    if (!Number.isFinite(started) || !Number.isFinite(finished) || started <= 0 || finished <= 0 || finished < started) return null;
+    if (ex.deadlineMono === null || ex.startedMono === null) return null;
+    return finished - started <= ex.deadlineMono - ex.startedMono + CLOCK_TOLERANCE_MS ? "on_time" : "late";
   }
 
   /**
@@ -744,6 +768,8 @@ export class SandboxManager {
   private killWhileStarting(ex: Execution) {
     if (ex.startKiller || !ex.sandboxId) return;
     const id = ex.sandboxId;
+    // Its `start` is unanswered, so it may run now: these kills' reason is final whatever their replies (ticket 50, M1).
+    ex.killSentToLive = true;
     ex.startKiller = (async () => {
       let gap = 100;
       while (ex.startPending) {
@@ -810,6 +836,11 @@ export class SandboxManager {
     ex.killing = killUntilStopped(engine, id, this.backoff, (e, n) => this.log("kill failed", { execution_id: ex.id, attempt: n, error: String(e) }))
       .then((ok) => {
         if (!ok) this.log("kill not confirmed; the janitor will retry", { execution_id: ex.id });
+        else if (ex.killReason === "timeout" && ex.deadlineMono !== null && !ex.deadlineKillLogged) {
+          // Kill latency on one clock (ticket 50, item 1): from the monotonic deadline to the engine confirming the stop.
+          ex.deadlineKillLogged = true;
+          this.log("deadline kill confirmed", { execution_id: ex.id, latency_ms: Math.round(performance.now() - ex.deadlineMono) });
+        }
         return ok;
       })
       .finally(() => {
@@ -838,26 +869,29 @@ export class SandboxManager {
       const race = <T>(p: Promise<T>) => Promise.race([p, new Promise<never>((_, reject) => (signal.aborted ? reject(signal.reason) : signal.addEventListener("abort", () => reject(signal.reason), { once: true })))]);
       const info = await race(this.call("inspect sandbox", () => this.docker.inspect(ex.sandboxId!)));
       ex.exitCode = info.State.ExitCode;
-      // On time or `timeout` (ticket 29). The deadline is enforced on a monotonic timer and `FinishedAt` is wall-clock
-      // time, which can step, so the evidence is weighed in this order:
-      //  1. A kill reached the sandbox while it ran: its reason stands. A deadline kill is `timeout` (no outputs,
-      //     ADR-015), unless a cancel set the reason first (`cancelled`); `killReason` is only ever set once.
+      // On time or `timeout` (tickets 29 and 50). The deadline is enforced on a monotonic timer; the engine's timestamps
+      // are another clock, compared only with each other. The evidence is weighed in this order:
+      //  1. A kill was sent to a sandbox that might be running (seen running at its deadline, unreadable then, or its
+      //     `start` unanswered; whatever the kill's reply, or none), or a kill's reply said it reached the running
+      //     sandbox: its reason stands. A deadline kill is
+      //     `timeout` (no outputs, ADR-015), unless a cancel set the reason first (`cancelled`); `killReason` is only
+      //     ever set once.
       //  2. The manager saw it stop before its monotonic deadline: it stopped by itself, on time.
-      //  3. Otherwise (first seen stopped after the deadline, e.g. a lost `wait` or a `start` answered late): the engine's
-      //     `FinishedAt`, with CLOCK_TOLERANCE_MS in the on-time direction, tells an exit by the deadline from a late one.
+      //  3. Otherwise (first seen stopped after the deadline, e.g. a lost `wait`): the engine's run time decides
+      //     (`engineVerdict`). Unreadable timestamps decide nothing: a kill reason already set stands.
       // An on-time stop keeps its exit code and outputs, and any deadline callback still pending changes nothing.
       const onTime = (): void => {
         ex.finishedInTime = true;
         if (ex.killReason === "timeout") ex.killReason = null;
       };
-      if (ex.killHitRunning) {
+      const verdict = ex.killSentToLive || ex.killHitRunning ? null : ex.deadlineMono !== null && observedMono < ex.deadlineMono ? "on_time" : this.engineVerdict(ex, info.State);
+      if (ex.killSentToLive || ex.killHitRunning) {
         // the kill's reason (already set) stands
-      } else if (ex.deadlineMono !== null && observedMono < ex.deadlineMono) {
+        ex.killReason ??= ex.pendingKill ?? "timeout";
+      } else if (verdict === "on_time") {
         onTime();
-      } else if (this.finishedAfterDeadline(ex, info.State.FinishedAt)) {
+      } else if (verdict === "late") {
         ex.killReason ??= "timeout";
-      } else if (this.finishedByDeadline(ex, info.State.FinishedAt)) {
-        onTime();
       }
       if (!ex.killReason && info.State.OOMKilled) ex.killReason = "oom";
       await mkdir(resultDir, { recursive: true, mode: 0o700 });
@@ -881,8 +915,9 @@ export class SandboxManager {
         // ENOSPC on blocks or inodes). A successful program that filled the output exactly is not a failure.
         ex.outputQuotaExceeded = collected.exceeded !== null || (ex.exitCode !== 0 && (await race(this.outputFull(ex.keeperId!))));
       }
-      // A cancel that arrived during collection wins: no outputs.
-      if (ex.killReason === "cancelled") {
+      // A kill reason set during collection wins (a cancel, or a deadline callback that settled late): no outputs
+      // (ADR-015; ticket 50, m1).
+      if (ex.killReason) {
         result.accepted = [];
         result.outputsCollected = false;
         await rm(join(resultDir, "files"), { recursive: true, force: true });
@@ -943,8 +978,9 @@ export class SandboxManager {
     const polled = (async () => {
       while (!stop.signal.aborted) {
         await new Promise<void>((r) => {
-          const t = setTimeout(r, this.waitPollMs);
-          const done = () => { clearTimeout(t); r(); };
+          // The abort listener goes when the timer fires too, so polls don't pile listeners on the signal (ticket 50, m3).
+          const done = () => { clearTimeout(t); stop.signal.removeEventListener("abort", done); r(); };
+          const t = setTimeout(done, this.waitPollMs);
           ex.wakeWait = done;
           stop.signal.addEventListener("abort", done, { once: true });
         });

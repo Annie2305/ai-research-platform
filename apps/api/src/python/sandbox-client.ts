@@ -55,7 +55,9 @@ export class HttpSandboxClient implements SandboxManagerClient {
         method,
         headers: { authorization: `Bearer ${this.o.token}`, ...(init.contentType ? { "content-type": init.contentType } : {}) },
         ...(init.body ? { body: new Uint8Array(init.body.buffer, init.body.byteOffset, init.body.byteLength) } : {}),
-        signal: AbortSignal.timeout(init.timeoutMs ?? this.o.timeoutMs ?? 30_000),
+        // A positive integer: AbortSignal.timeout throws ERR_OUT_OF_RANGE on a fraction (timeouts derived from
+        // performance.now() are fractional; ticket 50).
+        signal: AbortSignal.timeout(Math.max(1, Math.ceil(init.timeoutMs ?? this.o.timeoutMs ?? 30_000))),
       });
     } catch (e) {
       throw new SandboxError(0, "sandbox_unreachable", `The Sandbox Manager couldn't be reached: ${(e as Error).message}`, true);

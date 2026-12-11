@@ -84,6 +84,8 @@ interface JobRow {
   job_id: string; execution_id: string; workbench_id: string; status: string; submitted_attempt: number | null; cancel_requested_at: Date | null; cancel_status: string | null;
   created_at: Date; started_at: Date | null; request_id: string | null; transient_failures: number; created_by_user: string; code_text: string; args: Record<string, unknown> | null;
   limits: { timeout_s: number }; output_folder: string; worker_lost_at: Date | null; agent_run_id: string | null;
+  /** The database's clock_timestamp() when the row was read, and this process's monotonic time then (`dbNow`). */
+  db_now: Date; loaded_mono: number;
 }
 interface Lease {
   jobId: string;
@@ -429,10 +431,22 @@ export class PythonWorker {
   }
 
   private async load(jobId: string): Promise<JobRow | undefined> {
-    return (await this.o.pool.query<JobRow>(
+    const row = (await this.o.pool.query<JobRow>(
       `SELECT j.id AS job_id, x.id AS execution_id, j.workbench_id, j.status, j.submitted_attempt, j.cancel_requested_at, j.cancel_status, j.created_at, j.started_at,
-              j.request_id, j.transient_failures, j.created_by_user, x.code_text, x.args, x.limits, x.output_folder, x.worker_lost_at, j.agent_run_id
+              j.request_id, j.transient_failures, j.created_by_user, x.code_text, x.args, x.limits, x.output_folder, x.worker_lost_at, j.agent_run_id,
+              clock_timestamp() AS db_now
        FROM jobs j JOIN sandbox_executions x ON x.job_id = j.id WHERE j.id = $1`, [jobId])).rows[0];
+    if (row) row.loaded_mono = performance.now();
+    return row;
+  }
+
+  /**
+   * The database's time now, as milliseconds (ticket 50): its clock_timestamp() when the job was read plus the monotonic
+   * time since. A job's budgets count from `created_at`, the database's clock, so they are compared with the database's
+   * clock, never this process's wall clock (another host's, which can be skewed or step).
+   */
+  private dbNow(job: Pick<JobRow, "db_now" | "loaded_mono">): number {
+    return job.db_now.getTime() + (performance.now() - job.loaded_mono);
   }
 
   private async step(lease: Lease) {
@@ -453,15 +467,16 @@ export class PythonWorker {
     }
   }
 
-  private queueExpired(job: Pick<JobRow, "created_at">) {
-    return job.created_at.getTime() + this.o.config.queueBudgetS * 1000 < Date.now();
+  /** Past the queue budget at `dbNowMs` (the database's clock, like `created_at`). */
+  private queueExpired(job: Pick<JobRow, "created_at">, dbNowMs: number) {
+    return job.created_at.getTime() + this.o.config.queueBudgetS * 1000 < dbNowMs;
   }
 
   private async start(lease: Lease, job: JobRow) {
     // RA-01's switch (PYTHON_EXECUTION_ENABLED=false): nothing more is sent; a job not yet sent ends cancelled, with a log.
     if (!this.o.config.enabled) return this.commitTerminal(lease, job, null, { cancelled: true, cancelNote: "Python execution is disabled on this platform (PYTHON_EXECUTION_ENABLED=false); the code was not run." });
     if (job.cancel_requested_at) return this.finish(lease, job, "cancelled", { failureCode: "cancelled", note: "Cancelled before it started." });
-    if (this.queueExpired(job)) return this.finish(lease, job, "cancelled", { failureCode: "queue_timeout", note: QUEUE_TIMEOUT_NOTE(this.o.config.queueBudgetS) });
+    if (this.queueExpired(job, this.dbNow(job))) return this.finish(lease, job, "cancelled", { failureCode: "queue_timeout", note: QUEUE_TIMEOUT_NOTE(this.o.config.queueBudgetS) });
     // Cheap checks before staging (the gate below decides under the locks): the workbench's and the platform's slots.
     if (await this.slotsTaken(this.o.pool, job) >= this.o.config.maxConcurrentPerWorkbench || await this.platformSlotsTaken(this.o.pool, job) >= this.o.config.maxConcurrentExecutions) return this.defer(lease, job);
     return this.heavy.run(() => this.stageAndSend(lease, job));
@@ -506,9 +521,10 @@ export class PythonWorker {
       await platformSlotLock(tx);
       await workbenchSlotLock(tx, job.workbench_id);
       if (!this.o.config.enabled) return "disabled" as const;
-      const now = (await tx.query<{ cancel_requested_at: Date | null; created_at: Date }>("SELECT cancel_requested_at, created_at FROM jobs WHERE id = $1", [job.job_id])).rows[0]!;
+      // clock_timestamp(): the budget is judged on the database's clock, after the slot locks were taken (ticket 50).
+      const now = (await tx.query<{ cancel_requested_at: Date | null; created_at: Date; db_now: Date }>("SELECT cancel_requested_at, created_at, clock_timestamp() AS db_now FROM jobs WHERE id = $1", [job.job_id])).rows[0]!;
       if (now.cancel_requested_at) return "cancelled" as const;
-      if (this.queueExpired(now)) return "expired" as const;
+      if (this.queueExpired(now, now.db_now.getTime())) return "expired" as const;
       // First come, first served within the workbench (jobs are stepped concurrently): older jobs still waiting to be
       // sent take the free slots before this one.
       const older = (await tx.query<{ n: number }>(
@@ -582,16 +598,19 @@ export class PythonWorker {
       if (e instanceof SandboxError && e.status === 404) return this.lost(lease, job, "The Sandbox Manager no longer knows this execution (it restarted, its result expired, or the request was lost).");
       throw e;
     }
+    // When this process read the status, on its own monotonic clock: a terminal one starts the collection margin.
+    let readMono = performance.now();
     await this.started(lease, job, status);
     if (job.cancel_requested_at && job.cancel_status === null && !status.terminal) {
       status = await this.o.manager.cancel(job.execution_id);
+      readMono = performance.now();
       await this.fenced(lease, tx => tx.query("UPDATE jobs SET cancel_status = 'accepted' WHERE id = $1 AND cancel_status IS NULL", [job.job_id]));
       await this.publishStatus(job, job.status, { cancel_status: "accepted" });
     }
-    if (status.terminal) return this.collect(lease, job, status);
+    if (status.terminal) return this.collect(lease, job, status, readMono);
     if (job.transient_failures) await this.fenced(lease, tx => tx.query("UPDATE jobs SET transient_failures = 0 WHERE id = $1", [job.job_id]));
     // The manager enforces the wall-clock limit; one that never reports an end by the job's deadline is lost.
-    if (this.deadline(job) < Date.now()) {
+    if (this.deadline(job) < this.dbNow(job)) {
       await this.o.manager.cancel(job.execution_id).catch(() => undefined);
       return this.lost(lease, job, "The sandbox didn't finish within its timeout and collection margin.");
     }
@@ -608,7 +627,7 @@ export class PythonWorker {
       await this.o.manager.cancel(job.execution_id).catch(() => undefined);
       return this.lost(lease, job, `The Sandbox Manager was unavailable for ${failures} attempts in a row (${e.code}).`);
     }
-    if (job.submitted_attempt === null && this.queueExpired(job)) return this.finish(lease, job, "cancelled", { failureCode: "queue_timeout", note: `The Sandbox Manager was unavailable (${e.code}) for the whole queue budget.` });
+    if (job.submitted_attempt === null && this.queueExpired(job, this.dbNow(job))) return this.finish(lease, job, "cancelled", { failureCode: "queue_timeout", note: `The Sandbox Manager was unavailable (${e.code}) for the whole queue budget.` });
     const delay = Math.min((this.o.backoffBaseMs ?? 500) * 2 ** (failures - 1), this.o.backoffMaxMs ?? 10_000);
     await this.fenced(lease, tx => tx.query("UPDATE jobs SET transient_failures = $2, next_attempt_at = now() + make_interval(secs => $3) WHERE id = $1", [job.job_id, failures, delay / 1000]));
     this.log("warn", "Sandbox Manager call failed; backing off", { job_id: job.job_id, failures, delay_ms: delay, code: e.code });
@@ -649,19 +668,22 @@ export class PythonWorker {
     return job.created_at.getTime() + (this.o.config.queueBudgetS + job.limits.timeout_s + this.o.config.collectionMarginS) * 1000;
   }
 
-  private async collect(lease: Lease, job: JobRow, status: ExecutionStatus) {
-    return this.heavy.run(() => this.collectNow(lease, job, status));
+  private async collect(lease: Lease, job: JobRow, status: ExecutionStatus, readMono: number) {
+    return this.heavy.run(() => this.collectNow(lease, job, status, readMono));
   }
 
   /** Downloads the result and commits it: holds the outputs in memory, so it runs under the `heavy` bound. */
-  private async collectNow(lease: Lease, job: JobRow, status: ExecutionStatus) {
+  private async collectNow(lease: Lease, job: JobRow, status: ExecutionStatus, readMono: number) {
     let result: ExecutionResult | null = null;
-    // Bounded by this job's own remaining collection margin, counted from when its sandbox finished (and never past its
-    // deadline): unused queue or runtime budget doesn't lengthen it. At least a few seconds, so a job at its deadline
-    // still gets its log.
-    const finished = status.finished_at ? Date.parse(status.finished_at) : Date.now();
-    const collectBy = Math.min(this.deadline(job), (Number.isFinite(finished) ? finished : Date.now()) + this.o.config.collectionMarginS * 1000);
-    if (status.outputs_ready) result = await this.o.manager.outputs(job.execution_id, this.o.maxRunOutputBytes ?? MAX_PYTHON_RUN_OUTPUT_BYTES, Math.max(5_000, collectBy - Date.now()));
+    // Bounded by this job's own remaining collection margin, counted from when this job-worker read the terminal status
+    // (and never past its deadline): unused queue or runtime budget doesn't lengthen it. At least a few seconds, so a job
+    // at its deadline still gets its log.
+    // Two spans, each on one clock (ticket 50): to the job's deadline on the database's clock (`dbNow`), and to the end of
+    // the margin on this process's monotonic clock. Not from the manager's `finished_at`: that is another host's wall
+    // clock, and comparing it with this one's let a skewed clock shrink the margin to its 5 s floor.
+    const toDeadline = this.deadline(job) - this.dbNow(job);
+    const toMarginEnd = readMono + this.o.config.collectionMarginS * 1000 - performance.now();
+    if (status.outputs_ready) result = await this.o.manager.outputs(job.execution_id, this.o.maxRunOutputBytes ?? MAX_PYTHON_RUN_OUTPUT_BYTES, Math.ceil(Math.max(5_000, Math.min(toDeadline, toMarginEnd))));
     await this.commitTerminal(lease, job, { status, result });
   }
 

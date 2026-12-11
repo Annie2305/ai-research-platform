@@ -56,12 +56,15 @@ interface Row {
   id: string; job_id: string; workbench_id: string; status: NonNullable<Simulation["status"]>; progress: number | null; simulator_version: string | null;
   simulator_run_id: string | null; parameters: Record<string, unknown>; output_folder: string; label: string | null; tool_execution_id: string | null;
   initiated_by_user: string; error: JobError | null; failure_code: string | null; agent_run_id: string | null; cancel_requested_at: Date | null;
-  cancel_status: "accepted" | "rejected" | null; attempt: number; submitted_attempt: number | null; lease_until: Date | null; created_at: Date; started_at: Date | null; ended_at: Date | null;
+  cancel_status: "accepted" | "rejected" | null; attempt: number; submitted_attempt: number | null; lease_until: Date | null;
+  /** The lease is live on the database's clock (clock_timestamp(); ticket 50), read with the row. */
+  lease_live: boolean; created_at: Date; started_at: Date | null; ended_at: Date | null;
   /** `file_id`/`workbench_id`: the input version's, to decide whether the viewer may still see it (never returned). */
   inputs: { name: string; version_id: string; sha256: string; file_id: string; workbench_id: string }[];
 }
 const SELECT = `SELECT s.id, s.job_id, s.workbench_id, j.status, j.progress, s.simulator_version, s.simulator_run_id, s.parameters, s.output_folder, s.label,
     s.tool_execution_id, s.initiated_by_user, j.error, j.failure_code, j.agent_run_id, j.cancel_requested_at, j.cancel_status, j.attempt, j.submitted_attempt, j.lease_until,
+    COALESCE(j.lease_until > clock_timestamp(), false) AS lease_live,
     j.created_at, j.started_at, j.ended_at,
     COALESCE((SELECT jsonb_agg(jsonb_build_object('name', i.input_name, 'version_id', i.file_version_id, 'sha256', i.sha256, 'file_id', v.file_id, 'workbench_id', v.workbench_id) ORDER BY i.input_name)
               FROM simulation_run_inputs i JOIN file_versions v ON v.id = i.file_version_id WHERE i.simulation_run_id = s.id), '[]'::jsonb) AS inputs
@@ -223,7 +226,7 @@ export class Simulations {
       await context.guard?.(tx);
       if (scopedKey) {
         // An expired key may be used again (24 h, like the wrapper's results).
-        await tx.query("UPDATE jobs SET idempotency_key = NULL, idempotency_expires_at = NULL WHERE idempotency_key = $1 AND idempotency_expires_at <= now()", [scopedKey]);
+        await tx.query("UPDATE jobs SET idempotency_key = NULL, idempotency_expires_at = NULL WHERE idempotency_key = $1 AND idempotency_expires_at <= clock_timestamp()", [scopedKey]);
         // A first request that committed but crashed before its result was stored: answer with its simulation.
         const earlier = (await tx.query<{ id: string; workbench_id: string; request_fields: Record<string, string> | null }>(
           `SELECT s.id, s.workbench_id, j.payload->'request_fields' AS request_fields FROM jobs j JOIN simulation_runs s ON s.job_id = j.id
@@ -239,7 +242,7 @@ export class Simulations {
       }
       try {
         await tx.query(`INSERT INTO jobs(id, workbench_id, type, status, payload, max_attempts, created_by_user, agent_run_id, tool_execution_id, request_id, idempotency_key, idempotency_expires_at)
-          VALUES ($1, $2, 'simulation', 'queued', $3::jsonb, $4, $5, $6, $7, $8, $9, CASE WHEN $9::text IS NULL THEN NULL ELSE now() + make_interval(secs => $10) END)`,
+          VALUES ($1, $2, 'simulation', 'queued', $3::jsonb, $4, $5, $6, $7, $8, $9, CASE WHEN $9::text IS NULL THEN NULL ELSE clock_timestamp() + make_interval(secs => $10) END)`,
         [jobId, wb, JSON.stringify({ simulation_id: id, ...(scopedKey ? { request_fields: requestFields } : {}) }), this.options.maxAttempts ?? 3, user, context.agentRunId ?? null, context.toolExecutionId ?? null, context.requestId ?? runRequestId, scopedKey, IDEMPOTENCY_KEY_TTL_SECONDS]);
       } catch (e) {
         // Another transaction with the same key committed first (the unique constraint caught it).
@@ -355,7 +358,8 @@ export class Simulations {
       if (!r) throw notFound();
       await authorize(tx, user, r.workbench_id, "simulation.submit");
       if ((TERMINAL_JOB_STATUSES as readonly string[]).includes(r.status)) throw new ApiProblem(409, "run_terminal", "The simulation has already finished");
-      const submitting = r.lease_until !== null && r.lease_until.getTime() > Date.now();
+      // Read under the row lock (`row(..., true)`), on the database's clock (ticket 50).
+      const submitting = r.lease_live;
       // A job whose current attempt was never sent (a new job, or a retry not yet submitted) ends here. After a send
       // whose outcome is unknown the simulator may have a run, so the request is recorded and the job-worker
       // resubmits with the same key to learn it, then cancels it.
