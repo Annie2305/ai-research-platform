@@ -12,9 +12,31 @@ auth:
   mode: dev
   devDefaultUser: researcher
 
-# Reached through kubectl port-forward (web on 3000, the content origin on 8081), like the Compose stack.
-appOrigin: http://localhost:3000
-contentOrigin: http://localhost:8081
+# Both origins through ingress-nginx, which cluster.yaml maps to 127.0.0.1:18080 only (dev auth trusts any request,
+# so never on another interface). *.localhost resolves to the loopback address in browsers and curl, and the two hosts
+# are separate sites, like separate registrable domains. The origins are derived: http://arp.localhost:18080 and
+# http://arp-content.localhost:18080.
+ingress:
+  enabled: true
+  className: nginx
+  scheme: http
+  port: 18080
+  app: { host: arp.localhost }
+  content: { host: arp-content.localhost }
+
+# The dev dependencies of manifests/ as the egress targets (in a company cluster: the managed services' addresses).
+networkPolicy:
+  enabled: true
+  egress:
+    database:
+      - to: [{ podSelector: { matchLabels: { app.kubernetes.io/name: arp-postgres } } }]
+        ports: [{ port: 5432, protocol: TCP }]
+    redis:
+      - to: [{ podSelector: { matchLabels: { app.kubernetes.io/name: arp-redis } } }]
+        ports: [{ port: 6379, protocol: TCP }]
+    s3:
+      - to: [{ podSelector: { matchLabels: { app.kubernetes.io/name: arp-s3 } } }]
+        ports: [{ port: 8333, protocol: TCP }]
 
 secrets:
   existingSecret: arp-dev-secrets

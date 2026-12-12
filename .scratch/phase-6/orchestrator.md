@@ -20,7 +20,7 @@ Read first: `AGENTS.md`, `.scratch/mvp/handoff.md`, `docs/conventions.md`, `.scr
 | # | Ticket | Notes |
 |---|---|---|
 | 1 | `01-helm-chart-local-kind.md` | **Done** (2026-12-13). Three review rounds plus a micro-fix. |
-| 2 | `02-ingress-two-origins-networkpolicy.md` | Go-ahead given (Product Owner, 2026-12-13); afterwards a `/ponytail-audit` of the codebase. |
+| 2 | `02-ingress-two-origins-networkpolicy.md` | **Done** (2026-12-13). One round; Codex unavailable (usage limit), orchestrator reviewed. Then a `/ponytail-audit` of the codebase (Product Owner, 2026-12-13). |
 | 3 | `03-deployment-guide.md` | |
 | 4 | `08-kimi-k3-handoff.md` | Needs 01–03 done. |
 | — | 04–07 | `needs-info`; not for this queue. |

@@ -20,8 +20,8 @@ data:
   API_HOST: "0.0.0.0"
   API_PORT: "8080"
   CONTENT_PORT: "8081"
-  APP_ORIGIN: {{ .Values.appOrigin | quote }}
-  CONTENT_ORIGIN: {{ .Values.contentOrigin | quote }}
+  APP_ORIGIN: {{ include "arp.appOrigin" . | quote }}
+  CONTENT_ORIGIN: {{ include "arp.contentOrigin" . | quote }}
   {{- with .Values.modelEndpointAllowlist }}
   MODEL_ENDPOINT_ALLOWLIST: {{ . | quote }}
   {{- end }}
@@ -76,7 +76,7 @@ data:
   PLATFORM_API_URL: {{ $apiUrl | quote }}
   # Every /api route the real API doesn't implement goes here; the same API answers them with 404.
   MOCK_API_URL: {{ $apiUrl | quote }}
-  NEXT_PUBLIC_CONTENT_ORIGIN: {{ .Values.contentOrigin | quote }}
+  NEXT_PUBLIC_CONTENT_ORIGIN: {{ include "arp.contentOrigin" . | quote }}
   {{- range $k, $v := .Values.web.extraEnv }}
   {{ $k | quote }}: {{ $v | toString | quote }}
   {{- end }}

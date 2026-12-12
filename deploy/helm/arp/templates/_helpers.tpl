@@ -39,9 +39,44 @@ app.kubernetes.io/component: {{ index . 1 }}
 {{- printf "%s:%s" .Values.images.web.repository .Values.images.web.tag -}}
 {{- end -}}
 
-{{/* Checks JSON Schema can't express. */}}
+{{/*
+The public origin of an Ingress host: scheme://host[:port], the port only when it isn't the scheme's default.
+Usage: include "arp.ingressOrigin" (list $ .Values.ingress.app.host)
+*/}}
+{{- define "arp.ingressOrigin" -}}
+{{- $ := index . 0 -}}
+{{- $scheme := $.Values.ingress.scheme -}}
+{{- $port := "" -}}
+{{- if not (kindIs "invalid" $.Values.ingress.port) -}}{{- $port = toString $.Values.ingress.port -}}{{- end -}}
+{{- if or (and (eq $scheme "http") (eq $port "80")) (and (eq $scheme "https") (eq $port "443")) -}}{{- $port = "" -}}{{- end -}}
+{{- printf "%s://%s%s" $scheme (index . 1) (ternary (printf ":%s" $port) "" (ne $port "")) -}}
+{{- end -}}
+
+{{/* APP_ORIGIN and CONTENT_ORIGIN (and web's NEXT_PUBLIC_CONTENT_ORIGIN): from the Ingress hosts when it is on, so they
+can't drift from what browsers use; otherwise appOrigin/contentOrigin. */}}
+{{- define "arp.appOrigin" -}}
+{{- if .Values.ingress.enabled -}}{{- include "arp.ingressOrigin" (list . .Values.ingress.app.host) -}}
+{{- else -}}{{- trimSuffix "/" .Values.appOrigin -}}{{- end -}}
+{{- end -}}
+
+{{- define "arp.contentOrigin" -}}
+{{- if .Values.ingress.enabled -}}{{- include "arp.ingressOrigin" (list . .Values.ingress.content.host) -}}
+{{- else -}}{{- trimSuffix "/" .Values.contentOrigin -}}{{- end -}}
+{{- end -}}
+
+{{/* Checks JSON Schema can't express (it can't compare two values). They run at helm install/upgrade/template. */}}
 {{- define "arp.validate" -}}
-{{- if eq (trimSuffix "/" .Values.appOrigin) (trimSuffix "/" .Values.contentOrigin) -}}
+{{- if .Values.ingress.enabled -}}
+{{- $app := lower .Values.ingress.app.host -}}
+{{- $content := lower .Values.ingress.content.host -}}
+{{- if eq $app $content -}}
+{{- fail "ingress.content.host must differ from ingress.app.host: the content origin needs its own registrable domain (ADR-017, security-boundaries §5.1)" -}}
+{{- end -}}
+{{- if or (hasSuffix (printf ".%s" $app) $content) (hasSuffix (printf ".%s" $content) $app) -}}
+{{- fail "ingress.content.host and ingress.app.host must not be subdomains of each other: a subdomain shares cookies and same-site context with its parent (ADR-017, security-boundaries §5.1)" -}}
+{{- end -}}
+{{- end -}}
+{{- if eq (include "arp.appOrigin" .) (include "arp.contentOrigin" .) -}}
 {{- fail "contentOrigin must differ from appOrigin (ADR-017)" -}}
 {{- end -}}
 {{- end -}}
@@ -172,4 +207,12 @@ tolerations:
 affinity:
   {{- toYaml . | nindent 2 }}
 {{- end }}
+{{- end -}}
+
+{{/* NetworkPolicy egress rules: the concatenation of the given rule lists (empty lists add nothing). An empty result
+renders [] (no egress allowed). Usage: include "arp.egressRules" (list $np.dns $np.egress.database) */}}
+{{- define "arp.egressRules" -}}
+{{- $rules := list -}}
+{{- range . -}}{{- $rules = concat $rules (default (list) .) -}}{{- end -}}
+{{- if $rules -}}{{- toYaml $rules -}}{{- else -}}[]{{- end -}}
 {{- end -}}

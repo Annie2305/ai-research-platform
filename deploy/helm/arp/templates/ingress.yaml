@@ -1,0 +1,63 @@
+{{- if .Values.ingress.enabled }}
+{{- $fullname := include "arp.fullname" . -}}
+{{- /*
+Two Ingresses, two origins (ADR-017, security-boundaries §5.1). The app origin serves the web UI and its same-origin
+/api proxy; the content origin serves only preview bytes (/p/{token}) and its health check, never through web.
+APP_ORIGIN, CONTENT_ORIGIN and NEXT_PUBLIC_CONTENT_ORIGIN are derived from these hosts (_helpers.tpl).
+*/}}
+{{- range $o := list
+  (dict "name" "web" "values" .Values.ingress.app)
+  (dict "name" "content" "values" .Values.ingress.content) }}
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: {{ $fullname }}-{{ $o.name }}
+  labels:
+    {{- include "arp.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: {{ eq $o.name "web" | ternary "web" "api" }}
+  {{- with $o.values.annotations }}
+  annotations:
+    {{- range $k, $v := . }}
+    {{- if not (kindIs "invalid" $v) }}
+    {{ $k | quote }}: {{ $v | toString | quote }}
+    {{- end }}
+    {{- end }}
+  {{- end }}
+spec:
+  {{- with $.Values.ingress.className }}
+  ingressClassName: {{ . | quote }}
+  {{- end }}
+  {{- with $o.values.tlsSecretName }}
+  tls:
+    - hosts: [{{ $o.values.host | quote }}]
+      secretName: {{ . | quote }}
+  {{- end }}
+  rules:
+    - host: {{ $o.values.host | quote }}
+      http:
+        paths:
+          {{- if eq $o.name "web" }}
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: {{ $fullname }}-web
+                port: { name: http }
+          {{- else }}
+          # Only the preview route and the health check; every other path gets the controller's 404.
+          - path: /p/
+            pathType: Prefix
+            backend:
+              service:
+                name: {{ $fullname }}-content
+                port: { name: content }
+          - path: /healthz
+            pathType: Exact
+            backend:
+              service:
+                name: {{ $fullname }}-content
+                port: { name: content }
+          {{- end }}
+{{- end }}
+{{- end }}

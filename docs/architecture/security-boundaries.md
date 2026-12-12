@@ -88,7 +88,7 @@ Each process holds only the credentials it needs, and each network carries only 
 **Compose network rules:**
 - `sandbox-control`, `sim` and `app` are declared `internal: true`, so they have no external connectivity.
 - Only `edge` publishes host ports.
-- The Phase 6 Kubernetes NetworkPolicies must preserve these platform access boundaries. The punderfill hop follows §6.
+- The Phase 6 Kubernetes NetworkPolicies must preserve these platform access boundaries. The punderfill hop follows §6. The Helm chart's policies (`networkPolicy` values, `deploy/helm/arp/README.md` › NetworkPolicies) do: web only from the ingress controller, api 8080 only from web, api 8081 only from the ingress controller, nothing into the workers, and egress only to DNS and the configured dependencies.
 
 ## 4. CPU sandbox boundary (ADR-016)
 

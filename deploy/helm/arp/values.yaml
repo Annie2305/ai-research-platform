@@ -28,8 +28,78 @@ auth:
   devDefaultUser: ""
 
 # Public origins (ADR-017): the app origin (web) and the content origin (api port 8081) on separate registrable domains.
-appOrigin: ""  # REQUIRED, for example https://arp.<company>
-contentOrigin: ""  # REQUIRED, for example https://arp-content.<company>
+# REQUIRED only while ingress.enabled is false (a Service or proxy outside the chart). With the Ingress on, leave both
+# empty: APP_ORIGIN, CONTENT_ORIGIN and NEXT_PUBLIC_CONTENT_ORIGIN are derived from the Ingress hosts, so they can't drift.
+appOrigin: ""  # for example https://arp.<company domain>
+contentOrigin: ""  # for example https://<content domain>
+
+# The two Ingresses (ADR-017, security-boundaries §5.1): the app origin -> web:3000 and the content origin -> api:8081
+# (only /p/ and /healthz). The hosts must be on different registrable domains (the content host not a subdomain of the
+# app host): the session cookie must never reach previews. The templates refuse equal hosts and a host that is a
+# subdomain of the other; the registrable-domain check itself is a deployment review item (it needs the public suffix
+# list). The company's domains and controller are open questions (deployment.md › Open questions 3).
+ingress:
+  enabled: false
+  # spec.ingressClassName. Empty: the cluster's default IngressClass.
+  className: ""
+  # The scheme and port browsers use for both hosts; with the hosts they make the derived origins. https outside
+  # local/ci. port: empty for the scheme's default port (a non-default port is for the local kind cluster).
+  scheme: https
+  port: ""
+  app:
+    host: ""  # REQUIRED with enabled, for example arp.<company domain>
+    # An existing kubernetes.io/tls Secret for the host. Empty: no tls section (TLS ends before the controller, or the
+    # controller's default certificate).
+    tlsSecretName: ""
+    # Defaults for ingress-nginx (the company's controller is unknown). Uploads: 50 MiB files plus multipart overhead,
+    # streamed to web instead of spooled. Run event streams (text/event-stream, /api/v1/agent-runs/{id}/events): no
+    # response buffering (the API also sends X-Accel-Buffering: no and a keepalive every 15 s, under the default 60 s
+    # read timeout). For another controller, add its equivalents and set these keys to null to drop them.
+    annotations:
+      nginx.ingress.kubernetes.io/proxy-body-size: "64m"
+      nginx.ingress.kubernetes.io/proxy-request-buffering: "off"
+      nginx.ingress.kubernetes.io/proxy-buffering: "off"
+  content:
+    host: ""  # REQUIRED with enabled, on another registrable domain, for example arp-content.<other domain>
+    tlsSecretName: ""
+    annotations: {}
+
+# NetworkPolicies for this release's pods (security-boundaries §3). They need a CNI that enforces NetworkPolicy.
+# Every pod of the release: deny all ingress and egress, then allow only: web:3000 from the ingress controller; api:8080
+# from web; api:8081 from the ingress controller; nothing into the workers or migrate. Egress: DNS for every pod;
+# web -> api:8080; the rules below per dependency. Other workloads in the namespace are not selected.
+networkPolicy:
+  enabled: false
+  # The ingress controller's pods (the only source for web:3000 and api:8081). Defaults: ingress-nginx.
+  ingressController:
+    namespaceSelector:
+      matchLabels: { kubernetes.io/metadata.name: ingress-nginx }
+    podSelector:
+      matchLabels: { app.kubernetes.io/name: ingress-nginx }
+  # Egress for DNS, given to every pod. Default: the cluster DNS (kube-dns/CoreDNS) in kube-system. Change it for a
+  # node-local DNS cache.
+  dns:
+    - to:
+        - namespaceSelector:
+            matchLabels: { kubernetes.io/metadata.name: kube-system }
+          podSelector:
+            matchLabels: { k8s-app: kube-dns }
+      ports:
+        - { port: 53, protocol: UDP }
+        - { port: 53, protocol: TCP }
+  # Egress rules (lists of NetworkPolicy egress rules: `to` peers and `ports`). Their addresses are company answers
+  # (deployment.md › Open questions 4 and 7); with networkPolicy.enabled, database, redis and s3 are REQUIRED.
+  egress:
+    database: []  # PostgreSQL: api, agent-worker, job-worker, migrate
+    redis: []  # api, agent-worker, job-worker
+    s3: []  # the object store: api, agent-worker, job-worker
+    modelGateway: []  # the model gateway (LiteLLM, ticket 39): agent-worker only. Empty: no model endpoint is reachable.
+  # Placeholder for the punderfill Simulator Service (ADR-024, Phase 6 ticket 07): only the job-worker may reach it.
+  # Off until its address is known. Its own ingress policy (the job-worker as the only platform caller) belongs to
+  # punderfill's namespace.
+  punderfill:
+    enabled: false
+    egress: []  # for example [{ to: [{ namespaceSelector: ..., podSelector: ... }], ports: [{ port: 8080 }] }]
 
 # MODEL_ENDPOINT_ALLOWLIST: comma-separated origins of approved model endpoints. REQUIRED outside local/ci.
 modelEndpointAllowlist: ""
@@ -116,7 +186,7 @@ web:
   # PLATFORM_API_URL and MOCK_API_URL. Empty: the chart's api Service (http://<release>-arp-api:8080).
   platformApiUrl: ""
   # The web Service only. The api (8080) and content (8081) Services are always ClusterIP. Must stay ClusterIP with
-  # auth.mode dev (dev auth trusts any request).
+  # auth.mode dev (dev auth trusts any request); the Ingress is the way in (ingress above).
   service:
     type: ClusterIP
   resources:

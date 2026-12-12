@@ -2,7 +2,7 @@
   "$schema": "http://json-schema.org/draft-07/schema#",
   "title": "arp chart values",
   "type": "object",
-  "required": ["images", "deploymentEnv", "auth", "appOrigin", "contentOrigin", "secrets", "storage", "agentWorker"],
+  "required": ["images", "deploymentEnv", "auth", "secrets", "storage", "agentWorker"],
   "definitions": {
     "nonEmpty": { "type": "string", "minLength": 1 },
     "image": {
@@ -14,7 +14,25 @@
         "pullPolicy": { "enum": ["Always", "IfNotPresent", "Never"] }
       }
     },
-    "origin": { "type": "string", "pattern": "^https?://[^/]+$" },
+    "origin": { "type": "string", "pattern": "^(https?://[^/]+)?$", "$comment": "Empty only with ingress.enabled: the origins are then derived from the Ingress hosts." },
+    "hostname": {
+      "type": "string",
+      "pattern": "^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$",
+      "$comment": "A lowercase DNS name: no scheme, port, path or wildcard."
+    },
+    "loopbackHostname": { "type": "string", "pattern": "^([a-z0-9]([a-z0-9-]*[a-z0-9])?\\.)*localhost$" },
+    "ingressHost": {
+      "type": "object",
+      "properties": {
+        "host": { "type": "string" },
+        "tlsSecretName": { "type": "string" },
+        "annotations": { "type": "object", "additionalProperties": { "type": ["string", "number", "boolean", "null"] } }
+      }
+    },
+    "egressRules": {
+      "type": "array",
+      "items": { "type": "object", "additionalProperties": false, "properties": { "to": { "type": "array" }, "ports": { "type": "array" } } }
+    },
     "envValue": { "type": ["string", "number", "boolean"] },
     "envMap": {
       "type": "object",
@@ -52,6 +70,54 @@
     },
     "appOrigin": { "$ref": "#/definitions/origin" },
     "contentOrigin": { "$ref": "#/definitions/origin" },
+    "ingress": {
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "className": { "type": "string" },
+        "scheme": { "enum": ["http", "https"] },
+        "port": { "oneOf": [{ "type": "integer", "minimum": 1, "maximum": 65535 }, { "type": "string", "pattern": "^([1-9][0-9]{0,4})?$" }] },
+        "app": { "$ref": "#/definitions/ingressHost" },
+        "content": { "$ref": "#/definitions/ingressHost" }
+      }
+    },
+    "networkPolicy": {
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "ingressController": {
+          "type": "object",
+          "properties": { "namespaceSelector": { "type": ["object", "null"] }, "podSelector": { "type": ["object", "null"] } }
+        },
+        "dns": { "$ref": "#/definitions/egressRules" },
+        "egress": {
+          "type": "object",
+          "properties": {
+            "database": { "$ref": "#/definitions/egressRules" },
+            "redis": { "$ref": "#/definitions/egressRules" },
+            "s3": { "$ref": "#/definitions/egressRules" },
+            "modelGateway": { "$ref": "#/definitions/egressRules" }
+          }
+        },
+        "punderfill": {
+          "type": "object",
+          "properties": { "enabled": { "type": "boolean" }, "egress": { "$ref": "#/definitions/egressRules" } },
+          "if": { "properties": { "enabled": { "const": true } }, "required": ["enabled"] },
+          "then": { "required": ["egress"], "properties": { "egress": { "minItems": 1 } } }
+        }
+      },
+      "$comment": "The database, Redis and S3 egress rules are required with the policies on: without them the platform can't start.",
+      "if": { "properties": { "enabled": { "const": true } }, "required": ["enabled"] },
+      "then": {
+        "required": ["egress"],
+        "properties": {
+          "egress": {
+            "required": ["database", "redis", "s3"],
+            "properties": { "database": { "minItems": 1 }, "redis": { "minItems": 1 }, "s3": { "minItems": 1 } }
+          }
+        }
+      }
+    },
     "modelEndpointAllowlist": { "type": "string" },
     "logLevel": { "enum": ["fatal", "error", "warn", "info", "debug", "trace"] },
     "secrets": {
@@ -191,9 +257,60 @@
   },
   "allOf": [
     {
-      "$comment": "Dev auth trusts any request, so it stays on loopback (port-forward): web keeps a ClusterIP Service.",
+      "$comment": "With the Ingress on, both hosts are required and the origins are derived from them: appOrigin and contentOrigin stay empty, so they can't drift. Without it, both origins are required. (Equal hosts, and a host that is a subdomain of the other, are refused by arp.validate: JSON Schema can't compare two values.)",
+      "if": { "properties": { "ingress": { "properties": { "enabled": { "const": true } }, "required": ["enabled"] } }, "required": ["ingress"] },
+      "then": {
+        "properties": {
+          "appOrigin": { "maxLength": 0 },
+          "contentOrigin": { "maxLength": 0 },
+          "ingress": {
+            "required": ["app", "content"],
+            "properties": {
+              "app": { "required": ["host"], "properties": { "host": { "$ref": "#/definitions/hostname" } } },
+              "content": { "required": ["host"], "properties": { "host": { "$ref": "#/definitions/hostname" } } }
+            }
+          }
+        }
+      },
+      "else": { "required": ["appOrigin", "contentOrigin"], "properties": { "appOrigin": { "minLength": 1 }, "contentOrigin": { "minLength": 1 } } }
+    },
+    {
+      "$comment": "Dev auth trusts any request, so it stays on loopback: web keeps a ClusterIP Service, and an Ingress is allowed only with loopback-only hosts (localhost and *.localhost, which browsers and curl resolve to the loopback address, RFC 6761). The controller must also listen on 127.0.0.1 only, which the chart can't see: deploy/kind/cluster.yaml maps it there.",
       "if": { "properties": { "auth": { "properties": { "mode": { "const": "dev" } } } } },
-      "then": { "properties": { "web": { "properties": { "service": { "properties": { "type": { "const": "ClusterIP" } } } } } } }
+      "then": {
+        "properties": {
+          "web": { "properties": { "service": { "properties": { "type": { "const": "ClusterIP" } } } } },
+          "ingress": {
+            "if": { "properties": { "enabled": { "const": true } }, "required": ["enabled"] },
+            "then": {
+              "properties": {
+                "app": { "properties": { "host": { "$ref": "#/definitions/loopbackHostname" } } },
+                "content": { "properties": { "host": { "$ref": "#/definitions/loopbackHostname" } } }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "$comment": "Outside local/ci an enabled Ingress serves https (the session cookie is Secure, security-boundaries §5.1) and never a loopback host.",
+      "if": {
+        "allOf": [
+          { "not": { "properties": { "deploymentEnv": { "enum": ["local", "ci"] } } } },
+          { "properties": { "ingress": { "properties": { "enabled": { "const": true } }, "required": ["enabled"] } }, "required": ["ingress"] }
+        ]
+      },
+      "then": {
+        "properties": {
+          "ingress": {
+            "properties": {
+              "scheme": { "const": "https" },
+              "app": { "properties": { "host": { "not": { "$ref": "#/definitions/loopbackHostname" } } } },
+              "content": { "properties": { "host": { "not": { "$ref": "#/definitions/loopbackHostname" } } } }
+            }
+          }
+        }
+      }
     },
     {
       "$comment": "Dev auth trusts any request (deployment.md › Auth): only DEPLOYMENT_ENV local or ci may use it, and only those may skip MODEL_ENDPOINT_ALLOWLIST.",

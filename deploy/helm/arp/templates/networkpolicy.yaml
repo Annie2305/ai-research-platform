@@ -1,0 +1,111 @@
+{{- if .Values.networkPolicy.enabled }}
+{{- $fullname := include "arp.fullname" . -}}
+{{- $np := .Values.networkPolicy -}}
+{{- $controller := dict -}}
+{{- with $np.ingressController.namespaceSelector }}{{- $_ := set $controller "namespaceSelector" . -}}{{- end -}}
+{{- with $np.ingressController.podSelector }}{{- $_ := set $controller "podSelector" . -}}{{- end -}}
+{{- /*
+security-boundaries §3 on Kubernetes. Every pod of this release (web, api, both workers, migrate) starts from deny-all
+in both directions; the policies below each allow one component's traffic. Policies are additive, so a pod gets the
+union of the deny-all (nothing) and its own policy. Pods outside the release (for example the kind dev dependencies)
+are not selected. The migrate hook runs before these exist on a first install; on upgrades its own policy applies.
+*/}}
+# Deny all ingress and egress for every pod of the release, unless a policy below allows it.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $fullname }}-default-deny
+  labels:
+    {{- include "arp.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: {{ .Chart.Name }}
+      app.kubernetes.io/instance: {{ .Release.Name }}
+  policyTypes: [Ingress, Egress]
+---
+# web: 3000 from the ingress controller only; egress to the api (8080) and DNS. It holds no credentials.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $fullname }}-web
+  labels:
+    {{- include "arp.labels" . | nindent 4 }}
+    app.kubernetes.io/component: web
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "arp.selector" (list . "web") | nindent 6 }}
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        {{- toYaml (list $controller) | nindent 8 }}
+      ports:
+        - { port: 3000, protocol: TCP }
+  {{- $toApi := dict "to" (list (dict "podSelector" (dict "matchLabels" (include "arp.selector" (list . "api") | fromYaml)))) "ports" (list (dict "port" 8080 "protocol" "TCP")) }}
+  egress:
+    {{- include "arp.egressRules" (list (list $toApi) $np.dns) | nindent 4 }}
+---
+# api: 8080 only from web, 8081 (the content origin) only from the ingress controller. Egress: PostgreSQL, Redis, S3.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $fullname }}-api
+  labels:
+    {{- include "arp.labels" . | nindent 4 }}
+    app.kubernetes.io/component: api
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "arp.selector" (list . "api") | nindent 6 }}
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              {{- include "arp.selector" (list . "web") | nindent 14 }}
+      ports:
+        - { port: 8080, protocol: TCP }
+    - from:
+        {{- toYaml (list $controller) | nindent 8 }}
+      ports:
+        - { port: 8081, protocol: TCP }
+  egress:
+    {{- include "arp.egressRules" (list $np.dns $np.egress.database $np.egress.redis $np.egress.s3) | nindent 4 }}
+{{- range $w := list
+  (dict "name" "agent-worker" "extra" $np.egress.modelGateway "what" "the model gateway")
+  (dict "name" "job-worker" "extra" (ternary $np.punderfill.egress (list) $np.punderfill.enabled) "what" "punderfill when networkPolicy.punderfill.enabled (ADR-024: the only platform caller)") }}
+---
+# {{ $w.name }}: accepts nothing. Egress: PostgreSQL, Redis, S3 and {{ $w.what }}.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $fullname }}-{{ $w.name }}
+  labels:
+    {{- include "arp.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: {{ $w.name }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "arp.selector" (list $ $w.name) | nindent 6 }}
+  policyTypes: [Ingress, Egress]
+  egress:
+    {{- include "arp.egressRules" (list $np.dns $np.egress.database $np.egress.redis $np.egress.s3 $w.extra) | nindent 4 }}
+{{- end }}
+---
+# migrate (the pre-install/pre-upgrade hook Job): accepts nothing; egress to PostgreSQL only.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $fullname }}-migrate
+  labels:
+    {{- include "arp.labels" . | nindent 4 }}
+    app.kubernetes.io/component: migrate
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "arp.selector" (list . "migrate") | nindent 6 }}
+  policyTypes: [Ingress, Egress]
+  egress:
+    {{- include "arp.egressRules" (list $np.dns $np.egress.database) | nindent 4 }}
+{{- end }}
