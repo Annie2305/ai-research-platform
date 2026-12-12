@@ -67,7 +67,7 @@ const SELECT = `SELECT s.id, s.job_id, s.workbench_id, j.status, j.progress, s.s
     COALESCE(j.lease_until > clock_timestamp(), false) AS lease_live,
     j.created_at, j.started_at, j.ended_at,
     COALESCE((SELECT jsonb_agg(jsonb_build_object('name', i.input_name, 'version_id', i.file_version_id, 'sha256', i.sha256, 'file_id', v.file_id, 'workbench_id', v.workbench_id) ORDER BY i.input_name)
-              FROM simulation_run_inputs i JOIN file_versions v ON v.id = i.file_version_id WHERE i.simulation_run_id = s.id), '[]'::jsonb) AS inputs
+              FROM simulation_run_inputs i LEFT JOIN file_versions v ON v.id = i.file_version_id WHERE i.simulation_run_id = s.id), '[]'::jsonb) AS inputs
   FROM simulation_runs s JOIN jobs j ON j.id = s.job_id`;
 
 const iso = (d: Date | null) => d?.toISOString() ?? null;
@@ -160,7 +160,8 @@ export class Simulations {
   /** The simulation as `user` may see it: inputs from another workbench only while a grant still reaches them. */
   private async shown(user: string, r: Row, db: Db = this.pool): Promise<Simulation> {
     const foreign = r.inputs.filter(i => i.workbench_id !== r.workbench_id);
-    const granted = await grantedFiles(db, user, [...new Set(foreign.map(i => i.file_id))], r.workbench_id);
+    // A purged input (HC-06) has no version, file or workbench any more: it is shown by name only.
+    const granted = await grantedFiles(db, user, [...new Set(foreign.flatMap(i => i.file_id ? [i.file_id] : []))], r.workbench_id);
     return toSimulation(r, user, new Set(r.inputs.filter(i => i.workbench_id === r.workbench_id || granted.has(i.file_id)).map(i => i.version_id)));
   }
 

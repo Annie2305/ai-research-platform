@@ -504,6 +504,28 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/workbenches/{workbenchId}/trash": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                workbenchId: components["parameters"]["WorkbenchId"];
+            };
+            cookie?: never;
+        };
+        /**
+         * @description The workbench's Trash entries not yet past `purge_at`, most recently deleted first (HC-06). Every member may list
+         *     it; only owners and editors restore. A folder entry stands for everything deleted with it (`file_count`).
+         */
+        get: operations["listTrash"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/folders": {
         parameters: {
             query?: never;
@@ -533,11 +555,35 @@ export interface paths {
         get?: never;
         put?: never;
         post?: never;
-        /** @description Soft delete of the folder and its descendants (PR-5.5). */
+        /** @description Moves the folder and everything live in it to the Trash (PR-5.5; HC-06): one Trash entry, restorable until its `purge_at`. Grants on the folder and on everything in it are revoked. */
         delete: operations["deleteFolder"];
         options?: never;
         head?: never;
         patch: operations["updateFolder"];
+        trace?: never;
+    };
+    "/api/v1/folders/{folderId}/restore": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                folderId: components["schemas"]["Uuid"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * @description Restores a folder Trash entry (HC-06) with everything deleted with it: the same folder and file IDs, every version and
+         *     its provenance. Owners and editors. It goes back into its original parent folder, or into the workbench root when
+         *     that folder is itself in the Trash. Items deleted on their own earlier, inside it, stay in the Trash. Grants revoked
+         *     by the delete stay revoked.
+         */
+        post: operations["restoreDeletedFolder"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
         trace?: never;
     };
     "/api/v1/files/{fileId}": {
@@ -553,12 +599,35 @@ export interface paths {
         get: operations["getFile"];
         put?: never;
         post?: never;
-        /** @description Soft delete. Versions and lineage are kept. */
+        /** @description Moves the file to the Trash (HC-06): restorable until its `purge_at`; versions and lineage are kept until then. Grants on the file are revoked. */
         delete: operations["deleteFile"];
         options?: never;
         head?: never;
         /** @description Metadata-only. Same file ID, no new version (PR-5.3). */
         patch: operations["renameOrMoveFile"];
+        trace?: never;
+    };
+    "/api/v1/files/{fileId}/restore": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                fileId: components["parameters"]["FileId"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * @description Restores a file Trash entry (HC-06): the same file ID with every version and its provenance (no new version; restoring
+         *     an older version of a live file is `restoreVersion`). Owners and editors. It goes back into its original folder, or
+         *     into the workbench root when that folder is in the Trash. Grants revoked by the delete stay revoked.
+         */
+        post: operations["restoreDeletedFile"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
         trace?: never;
     };
     "/api/v1/files/{fileId}/content": {
@@ -1659,6 +1728,48 @@ export interface components {
             };
         } & {
             [key: string]: unknown;
+        };
+        TrashItem: {
+            id: components["schemas"]["Uuid"];
+            /** @enum {string} */
+            kind: "file" | "folder";
+            workbench_id: components["schemas"]["Uuid"];
+            name: string;
+            /** @description Where it was when deleted (its parent folder's current path and its name) */
+            original_path: string;
+            /** @description The folder a restore puts it in: its original folder, or `/` when that folder is in the Trash */
+            restore_path: string;
+            original_folder_in_trash: boolean;
+            /** Format: date-time */
+            deleted_at: string;
+            /** @description Who deleted it; null when that wasn't recorded (some items deleted before the Trash existed) */
+            deleted_by: {
+                id: components["schemas"]["Uuid"];
+                display_name: string;
+            } | null;
+            /**
+             * Format: date-time
+             * @description When the job-worker purges it permanently; it can't be restored from then on
+             */
+            purge_at: string;
+            /** @description Files only */
+            latest_version?: number | null;
+            /** @description Files only */
+            media_type?: string | null;
+            /** @description Files only: the latest version's bytes */
+            size?: number | null;
+            /** @description Folders only: files deleted with it */
+            file_count?: number | null;
+        };
+        TrashListing: {
+            items: components["schemas"]["TrashItem"][];
+            /** @description Days an entry deleted now stays restorable (TRASH_RETENTION_DAYS, at least 30); each entry's own deadline is its `purge_at` */
+            retention_days: number;
+            next_cursor: string | null;
+        };
+        TrashRestoreInput: {
+            /** @description Restore under this name instead of the original (after a 409 `conflict`) */
+            name?: components["schemas"]["Name"];
         };
         FolderListing: {
             folders?: components["schemas"]["Folder"][];
@@ -3106,6 +3217,33 @@ export interface operations {
             };
         };
     };
+    listTrash: {
+        parameters: {
+            query?: {
+                cursor?: components["parameters"]["Cursor"];
+                limit?: components["parameters"]["Limit"];
+            };
+            header?: never;
+            path: {
+                workbenchId: components["parameters"]["WorkbenchId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Trash entries */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TrashListing"];
+                };
+            };
+            404: components["responses"]["Error"];
+            422: components["responses"]["Error"];
+        };
+    };
     createFolder: {
         parameters: {
             query?: never;
@@ -3146,7 +3284,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Deleted */
+            /** @description Moved to the Trash */
             204: {
                 headers: {
                     [name: string]: unknown;
@@ -3186,6 +3324,52 @@ export interface operations {
             403: components["responses"]["Error"];
         };
     };
+    restoreDeletedFolder: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                folderId: components["schemas"]["Uuid"];
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["TrashRestoreInput"];
+            };
+        };
+        responses: {
+            /** @description The restored folder at its new path */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Folder"];
+                };
+            };
+            403: components["responses"]["Error"];
+            /** @description `not_found`: not a Trash entry in a workbench the caller belongs to, already restored, or past its `purge_at` */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description `conflict`: a live item already has that name in the destination; `details.suggested_name` is a free name and `details.destination_path` the folder */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            422: components["responses"]["Error"];
+        };
+    };
     getFile: {
         parameters: {
             query?: never;
@@ -3220,7 +3404,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Deleted */
+            /** @description Moved to the Trash */
             204: {
                 headers: {
                     [name: string]: unknown;
@@ -3259,6 +3443,52 @@ export interface operations {
             };
             403: components["responses"]["Error"];
             409: components["responses"]["Error"];
+        };
+    };
+    restoreDeletedFile: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                fileId: components["parameters"]["FileId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["TrashRestoreInput"];
+            };
+        };
+        responses: {
+            /** @description The restored file at its new path */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["File"];
+                };
+            };
+            403: components["responses"]["Error"];
+            /** @description `not_found`: not a Trash entry in a workbench the caller belongs to, already restored, deleted with a folder (restore the folder), or past its `purge_at` */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description `conflict`: a live item already has that name in the destination; `details.suggested_name` is a free name and `details.destination_path` the folder */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            422: components["responses"]["Error"];
         };
     };
     downloadLatestContent: {

@@ -149,6 +149,21 @@ class Fixture {
       });
     });
   }
+  /** A file and a folder the owner moved to the Trash (HC-06). */
+  trashedFile() {
+    return this.once("trashed-file", async () => {
+      const v = await this.upload(`/trash/${unique("t")}.txt`, "t");
+      expect((await call(s.base, "DELETE", `/api/v1/files/${v.file_id}`, { as: this.owner })).status).toBe(204);
+      return v.file_id;
+    });
+  }
+  trashedFolder() {
+    return this.once("trashed-folder", async () => {
+      const id = json(await call(s.base, "POST", "/api/v1/folders", { as: this.owner, body: { workbench_id: this.wb, name: unique("trashed") } })).id as string;
+      expect((await call(s.base, "DELETE", `/api/v1/folders/${id}`, { as: this.owner })).status).toBe(204);
+      return id;
+    });
+  }
   /** Another member (a viewer) for the member operations. */
   target() {
     return this.once("target", async () => {
@@ -318,6 +333,9 @@ const CASES: Record<string, Entry> = {
   getFile: { roles: "AAA", run: async (f, req) => status(req("GET", `/api/v1/files/${(await f.file()).file_id}`)) },
   renameOrMoveFile: { roles: "AAD", run: async (f, req) => status(req("PATCH", `/api/v1/files/${(await f.file()).file_id}`, { body: { name: "renamed.txt" } })) },
   deleteFile: { roles: "AAD", run: async (f, req) => status(req("DELETE", `/api/v1/files/${(await f.file()).file_id}`)) },
+  listTrash: { roles: "AAA", run: (f, req) => status(req("GET", `/api/v1/workbenches/${f.wb}/trash`)) },
+  restoreDeletedFile: { roles: "AAD", run: async (f, req) => status(req("POST", `/api/v1/files/${await f.trashedFile()}/restore`, { body: {} })) },
+  restoreDeletedFolder: { roles: "AAD", run: async (f, req) => status(req("POST", `/api/v1/folders/${await f.trashedFolder()}/restore`, { body: {} })) },
   downloadLatestContent: { roles: "AAA", run: async (f, req) => status(req("GET", `/api/v1/files/${(await f.file()).file_id}/content`)) },
   saveContent: { roles: "AAD", run: async (f, req) => status(req("PUT", `/api/v1/files/${(await f.file()).file_id}/content`, { body: "new", headers: { "if-match": "1", "content-type": "application/octet-stream" } })) },
   copyFile: { roles: "AAD", run: async (f, req) => status(req("POST", `/api/v1/files/${(await f.file()).file_id}/copy`, { body: { destination_workbench_id: f.wb, path: "/copies/a.txt" } })) },
@@ -379,6 +397,7 @@ const AUDITED_OPERATIONS = [
   "registerCatalogModel", "updateCatalogModelStatus", "registerSkill", // catalogue changes
   "createWorkbenchLibraryItem", "registerLibraryItem", "createLibraryItemVersion", "forkLibraryItem", "withdrawLibraryItemVersion",
   "deleteWorkbench", "deleteFolder", "deleteFile", "deleteSession", "restoreVersion", // delete and restore
+  "restoreDeletedFile", "restoreDeletedFolder", // restore from the Trash (HC-06)
   "submitSimulation", // run_simulation through the API (the tool: AUDITED_TOOLS)
   "createPreviewToken", "createDownloadLink", // token creation
   "createGrant", "revokeGrant", // grants (ticket 25)

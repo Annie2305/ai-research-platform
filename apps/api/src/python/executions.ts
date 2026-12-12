@@ -72,7 +72,7 @@ interface Row {
 }
 const SELECT = `SELECT x.*, j.created_by_user, j.agent_run_id,
     COALESCE((SELECT jsonb_agg(jsonb_build_object('mount_name', i.mount_name, 'version_id', i.file_version_id, 'sha256', i.sha256, 'file_id', v.file_id, 'workbench_id', v.workbench_id) ORDER BY i.mount_name)
-              FROM sandbox_execution_inputs i JOIN file_versions v ON v.id = i.file_version_id WHERE i.sandbox_execution_id = x.id), '[]'::jsonb) AS inputs
+              FROM sandbox_execution_inputs i LEFT JOIN file_versions v ON v.id = i.file_version_id WHERE i.sandbox_execution_id = x.id), '[]'::jsonb) AS inputs
   FROM sandbox_executions x JOIN jobs j ON j.id = x.job_id`;
 const iso = (d: Date | null) => d?.toISOString() ?? null;
 const sha256 = (s: string) => createHash("sha256").update(Buffer.from(s, "utf8")).digest("hex");
@@ -265,7 +265,8 @@ export class PythonExecutions {
     if (!r) throw notFound();
     await authorize(this.pool, user, r.workbench_id, "workbench.read");
     const foreign = r.inputs.filter(i => i.workbench_id !== r.workbench_id);
-    const granted = await grantedFiles(this.pool, user, [...new Set(foreign.map(i => i.file_id))], r.workbench_id);
+    // A purged input (HC-06) has no version, file or workbench any more: it is shown by name only.
+    const granted = await grantedFiles(this.pool, user, [...new Set(foreign.flatMap(i => i.file_id ? [i.file_id] : []))], r.workbench_id);
     const own = r.created_by_user === user;
     const outputs = await this.outputs(r);
     return {

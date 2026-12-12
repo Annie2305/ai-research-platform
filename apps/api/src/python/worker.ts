@@ -496,9 +496,11 @@ export class PythonWorker {
     const inputs: { name: string; bytes: Buffer }[] = [];
     try {
       const pinned = (await this.o.pool.query<{ name: string; version_id: string; file_id: string; workbench_id: string; sha256: string }>(
-        `SELECT i.mount_name AS name, i.file_version_id AS version_id, v.file_id, v.workbench_id, i.sha256 FROM sandbox_execution_inputs i JOIN file_versions v ON v.id = i.file_version_id
+        `SELECT i.mount_name AS name, i.file_version_id AS version_id, v.file_id, v.workbench_id, i.sha256 FROM sandbox_execution_inputs i LEFT JOIN file_versions v ON v.id = i.file_version_id
          WHERE i.sandbox_execution_id = $1 ORDER BY i.mount_name`, [job.execution_id])).rows;
       for (const p of pinned) {
+        // The purge (HC-06) waits for queued and running jobs, so this only guards that rule.
+        if (!p.version_id) throw new ApiProblem(404, "not_found", `Input ${p.name} was permanently deleted`);
         // Exactly as the call authorised it: this workbench's version, or a grant reaching it from this job's workbench
         // (or to the user). Every read passes that workbench (`from`), the staging read included (ticket 25).
         if (p.workbench_id !== job.workbench_id && !await grantReachesFile(this.o.pool, job.created_by_user, p.file_id, job.workbench_id)) {

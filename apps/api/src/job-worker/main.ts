@@ -18,7 +18,7 @@ import { JOB_CONTROL_PATTERN } from "../python/executions.ts";
 
 /**
  * job-worker entry point (component-architecture §1): storage packing, cleanup, orphan detection and GC, plus purging
- * expired access tokens and idempotency keys.
+ * expired access tokens and idempotency keys, and the Trash past `TRASH_RETENTION_DAYS` (HC-06).
  * Same image as the API: `tsx src/job-worker/main.ts`. Since ticket 22 it also runs simulation jobs: it is the only
  * Simulator Service client (`SIMULATOR_URL`, `SIMULATOR_TOKEN`; ADR-024) and publishes job status and simulation
  * outputs on the workbench event stream (`REDIS_URL`). Since ticket 27 it runs `python_execution` jobs too, as the
@@ -71,6 +71,7 @@ const storage = new Storage(pool, config.storage.store, config.storage.policy, {
   log: (msg, fields) => log("info", msg, fields),
 });
 
+const files = new Files(pool, storage);
 let stopping = false;
 let wake: (() => void) | undefined;
 let wakeSimulations: (() => void) | undefined;
@@ -147,6 +148,9 @@ process.once("SIGINT", () => shutdown("SIGINT"));
 log("info", "job-worker started", { deployment_env: process.env.DEPLOYMENT_ENV, interval_ms: config.intervalMs, policy: config.storage.policy, test_fault: process.env.STORAGE_TEST_FAULT || undefined, simulator_url: config.simulation?.url, sandbox_manager_url: config.python?.url });
 while (!stopping) {
   try {
+    // Before the storage pass, so packs left with purged bytes are compacted in the same pass.
+    const trash = await files.purgeExpiredTrash(100, (msg, fields) => log(msg.endsWith("failed") ? "error" : "info", msg, fields));
+    if (trash) log("info", "trash entries purged", { count: trash });
     await runStorageCycle(storage, log, () => stopping);
     const purged = await purgeExpiredTokens(pool);
     if (purged) log("info", "expired access tokens purged", { count: purged });

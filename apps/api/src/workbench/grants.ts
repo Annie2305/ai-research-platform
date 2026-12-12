@@ -126,6 +126,20 @@ export async function grantReachesFolder(db: Queryable, user: string, folderId: 
   return rows[0]!.ok;
 }
 
+/**
+ * Revokes every active grant on these files and folders, as `by` (HC-06): deleting an item ends its own sharing, and
+ * restoring it from the Trash never brings a grant back (the owner shares it again if they want to). Runs inside the
+ * delete's or restore's transaction. A grant on a live ancestor isn't touched: it covers whatever is live below it.
+ */
+export async function revokeGrantsOn(db: Queryable, fileIds: string[], folderIds: string[], by: string): Promise<number> {
+  if (!fileIds.length && !folderIds.length) return 0;
+  const res = await db.query(
+    `UPDATE resource_grants SET revoked_at = now(), revoked_by = $3
+     WHERE revoked_at IS NULL AND ((resource_type = 'file' AND resource_id = ANY($1::uuid[])) OR (resource_type = 'folder' AND resource_id = ANY($2::uuid[])))`,
+    [fileIds, folderIds, by]);
+  return res.rowCount ?? 0;
+}
+
 /** Whether any active grant from workbench `wb` reaches `user` (they can see something there, read-only). */
 export async function grantReachesWorkbench(db: Queryable, user: string, wb: string): Promise<boolean> {
   if (!isUuid(wb)) return false;

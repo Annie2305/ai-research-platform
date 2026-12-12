@@ -26,7 +26,11 @@ export const PACK_FAULT_POINTS = ["pack.after_select", "pack.after_build", "pack
 export const STANDALONE_FAULT_POINTS = ["standalone.after_record", "standalone.after_upload", "standalone.after_verify", "standalone.in_commit"] as const;
 /** Small writes: after the global capacity reservation (before the version transaction), and inside it. */
 export const STAGED_FAULT_POINTS = ["staged.after_reserve", "staged.in_commit"] as const;
-export const FAULT_POINTS = [...PACK_FAULT_POINTS, ...STANDALONE_FAULT_POINTS, ...STAGED_FAULT_POINTS] as const;
+/** Pack compaction (HC-06): after the replacement pack is uploaded and verified, before the commit that moves entries. */
+export const COMPACT_FAULT_POINTS = ["compact.after_verify"] as const;
+/** Reads (HC-06): after a version's state said its bytes are in an object, before that object's entry is looked up. */
+export const READ_FAULT_POINTS = ["read.before_locate", "read.after_miss"] as const;
+export const FAULT_POINTS = [...PACK_FAULT_POINTS, ...STANDALONE_FAULT_POINTS, ...STAGED_FAULT_POINTS, ...COMPACT_FAULT_POINTS, ...READ_FAULT_POINTS] as const;
 export type FaultPoint = typeof FAULT_POINTS[number];
 export type FaultHook = (point: FaultPoint, context: { workbenchId: string; objectId?: string }) => void | Promise<void>;
 
@@ -79,6 +83,11 @@ export interface StorageOptions {
 }
 
 const PACK_LOCK_CLASS = 16016;
+/** How long compaction leaves a pack it couldn't compact (staging full, a failure) before trying it again (HC-06). */
+export const COMPACT_RETRY_MINUTES = 15;
+/** Location lookups a read makes while compaction or the packer moves its version (each move, and each confirming
+ * re-read, is one more). */
+const LOCATE_ATTEMPTS = 6;
 /** Staged versions `scrubStaged` re-verifies per pass (each < the standalone threshold, so ≤ ~9 MiB hashed). */
 const SCRUB_PAGE = 32;
 const CANDIDATE_PAGE = 5000;
@@ -279,34 +288,49 @@ export class Storage {
   // ── Reads ─────────────────────────────────────────────────────────────────────────────────────────────────
 
   /**
-   * Resolves where a version's bytes live and runs `fromStaged` or `fromObject` there. A staged version can be packed
-   * (and its staged bytes cleaned up) after the caller read its row; `fromStaged` then returns undefined and the
-   * version's current state is read once more. A missing location or a failed object read is an integrity failure.
+   * Resolves where a version's bytes live and runs `fromStaged` or `fromObject` there. The bytes can move after the
+   * caller read the version's row: the packer packs staged bytes (and cleans them up), and compaction moves packed
+   * bytes to a new pack or back to staging (HC-06), and a version can move twice (re-staged, then packed again)
+   * between two looks. Whenever the location the state named is gone, the version's current state is read again and
+   * the read looks there; it is an integrity failure only when the location is missing twice in a row for the same
+   * state with no move in between (a stable re-read), or after `LOCATE_ATTEMPTS` looks, or when an object read fails.
    */
   private async located<T>(db: Db, v: VersionLocation, fromStaged: () => Promise<T | undefined>, fromObject: (key: string, range: { offset: number; length: number } | undefined) => Promise<T>): Promise<T> {
     let state = v.storage_state;
-    for (let attempt = 0; attempt < 2; attempt++) {
+    let missedIn: StorageState | undefined; // the state whose location was just missing, re-read and unchanged
+    for (let attempt = 0; attempt < LOCATE_ATTEMPTS; attempt++) {
       if (state === "staged") {
         const result = await fromStaged();
         if (result !== undefined) return result;
-        const next = (await db.query<{ storage_state: StorageState }>("SELECT storage_state FROM file_versions WHERE id=$1", [v.id])).rows[0]?.storage_state;
-        if (!next || next === "staged") throw integrityFailure();
-        state = next;
-        continue;
+      } else {
+        await this.fault("read.before_locate", v.workbench_id);
+        const loc: { object_key: string; byte_offset?: string; length?: number } | undefined = state === "packed"
+          ? (await db.query<{ object_key: string; byte_offset: string; length: number }>(
+            "SELECT o.object_key, e.byte_offset, e.length FROM pack_entries e JOIN storage_objects o ON o.id=e.pack_id AND o.workbench_id=e.workbench_id WHERE e.file_version_id=$1 AND e.workbench_id=$2 AND o.status='verified'", [v.id, v.workbench_id])).rows[0]
+          : (await db.query<{ object_key: string }>(
+            "SELECT o.object_key FROM standalone_entries e JOIN storage_objects o ON o.id=e.object_id AND o.workbench_id=e.workbench_id WHERE e.file_version_id=$1 AND e.workbench_id=$2 AND o.status='verified'", [v.id, v.workbench_id])).rows[0];
+        if (loc) {
+          try {
+            return await fromObject(loc.object_key, loc.byte_offset !== undefined ? { offset: Number(loc.byte_offset), length: loc.length! } : undefined);
+          } catch (e) {
+            if (e instanceof ApiProblem) throw e;
+            this.log("storage: object read failed", { file_version_id: v.id, error: (e as Error).message });
+            throw integrityFailure();
+          }
+        }
       }
-      const loc: { object_key: string; byte_offset?: string; length?: number } | undefined = state === "packed"
-        ? (await db.query<{ object_key: string; byte_offset: string; length: number }>(
-          "SELECT o.object_key, e.byte_offset, e.length FROM pack_entries e JOIN storage_objects o ON o.id=e.pack_id AND o.workbench_id=e.workbench_id WHERE e.file_version_id=$1 AND e.workbench_id=$2 AND o.status='verified'", [v.id, v.workbench_id])).rows[0]
-        : (await db.query<{ object_key: string }>(
-          "SELECT o.object_key FROM standalone_entries e JOIN storage_objects o ON o.id=e.object_id AND o.workbench_id=e.workbench_id WHERE e.file_version_id=$1 AND e.workbench_id=$2 AND o.status='verified'", [v.id, v.workbench_id])).rows[0];
-      if (!loc) throw integrityFailure();
-      try {
-        return await fromObject(loc.object_key, loc.byte_offset !== undefined ? { offset: Number(loc.byte_offset), length: loc.length! } : undefined);
-      } catch (e) {
-        if (e instanceof ApiProblem) throw e;
-        this.log("storage: object read failed", { file_version_id: v.id, error: (e as Error).message });
-        throw integrityFailure();
+      await this.fault("read.after_miss", v.workbench_id);
+      const next = (await db.query<{ storage_state: StorageState }>("SELECT storage_state FROM file_versions WHERE id=$1", [v.id])).rows[0]?.storage_state;
+      if (!next) throw integrityFailure();
+      if (next === state) {
+        // The same state as before the miss: it may have moved away and back (packed → staged → packed). Look once more;
+        // missing again with the state still unchanged is a real loss.
+        if (missedIn === state) throw integrityFailure();
+        missedIn = state;
+      } else {
+        missedIn = undefined;
       }
+      state = next;
     }
     throw integrityFailure();
   }
@@ -511,6 +535,186 @@ export class Storage {
        WHERE v.id=b.file_version_id AND v.storage_state <> 'staged'${versionIds ? " AND b.file_version_id = ANY($1::uuid[])" : ""}`,
       versionIds ? [versionIds] : []);
     return res.rowCount ?? 0;
+  }
+
+  // ── Purge (HC-06) ─────────────────────────────────────────────────────────────────────────────────────────
+
+  /**
+   * Inside the transaction that deletes these versions (the Trash purge), after it locked their rows: unlinks their
+   * stored bytes so nothing can read them again. A pack still holding other versions counts the bytes as `dead_bytes`
+   * for `compactPacks`. A standalone object, or a pack left with no entries, becomes `orphaned` in `finish` (orphan GC
+   * deletes it `orphanGraceSeconds` later, so a read already under way finishes).
+   *
+   * Their staged bytes go last: deleting staged rows updates the global `staging_total` row (its trigger), and holding
+   * that row while the purge deletes versions, files and folders and writes its audit event would make every small
+   * write in every workbench wait. So this defers the staged rows' foreign key (migration 0021 makes it deferrable)
+   * and returns `finish`, which the caller runs as its transaction's last statement: the global row is then held only
+   * until the commit right after (which still runs the deferred key checks, one index probe per purged version).
+   */
+  async forget(tx: pg.PoolClient, versionIds: string[]): Promise<{ finish: () => Promise<void> }> {
+    if (!versionIds.length) return { finish: async () => {} };
+    await tx.query("SET CONSTRAINTS staged_blobs_file_version_id_workbench_id_fkey DEFERRED");
+    const standalone = (await tx.query<{ object_id: string }>("DELETE FROM standalone_entries WHERE file_version_id = ANY($1::uuid[]) RETURNING object_id", [versionIds])).rows.map(r => r.object_id);
+    const packed = (await tx.query<{ pack_id: string; length: number }>("DELETE FROM pack_entries WHERE file_version_id = ANY($1::uuid[]) RETURNING pack_id, length", [versionIds])).rows;
+    const dead = new Map<string, number>();
+    for (const p of packed) dead.set(p.pack_id, (dead.get(p.pack_id) ?? 0) + Number(p.length));
+    if (dead.size) {
+      await tx.query("UPDATE storage_objects o SET dead_bytes = o.dead_bytes + d.n FROM unnest($1::uuid[], $2::bigint[]) AS d(id, n) WHERE o.id = d.id", [[...dead.keys()], [...dead.values()]]);
+    }
+    const emptied = [...dead.keys()];
+    return {
+      finish: async () => {
+        // Stamped as late as possible, with `clock_timestamp()`: the GC grace a reader of these objects relies on starts
+        // here, after every wait the purge's other statements could have had (convention › Clocks).
+        await tx.query(
+          `UPDATE storage_objects o SET status='orphaned', status_changed_at=clock_timestamp()
+           WHERE o.status='verified' AND (o.id = ANY($1::uuid[]) OR (o.id = ANY($2::uuid[]) AND NOT EXISTS (SELECT 1 FROM pack_entries e WHERE e.pack_id=o.id)))`,
+          [standalone, emptied]);
+        await tx.query("DELETE FROM staged_blobs WHERE file_version_id = ANY($1::uuid[])", [versionIds]);
+      },
+    };
+  }
+
+  /**
+   * Removes purged bytes (`dead_bytes`) from packs, one workbench at a time under the packer's lock. Each live entry is
+   * read back and verified first. If what survives still reaches the store's minimum object size (the packer's target,
+   * AR-8.2/8.6, ADR-003), it becomes a new pack: uploaded, verified, then in one transaction the entries move to it and
+   * the old pack is orphaned for GC. Below that, no undersized object is ever written: the survivors go back to staged
+   * bytes (counted against the staging limits like any small write), the old pack is orphaned, and the ordinary packer
+   * packs them again with other staged bytes. A pack whose entries changed meanwhile (another purge), whose
+   * replacement was taken by orphan GC, or whose survivors don't fit in staging is left as it is for the next pass.
+   * Returns how many packs it rewrote or emptied.
+   */
+  async compactPacks(limit = 10): Promise<number> {
+    // A pack that couldn't be compacted waits until `compact_retry_at` and then queues behind packs not yet tried, so
+    // packs that can't move now (their workbench's staging full, a failure) never hold up the others. A workbench whose
+    // packer lock is busy (another worker packing or compacting it) is skipped for the rest of the pass, and the batch
+    // fills from other workbenches: `limit` counts packs attempted, never packs skipped.
+    const busy: string[] = [], tried: string[] = [];
+    let compacted = 0;
+    while (tried.length < limit) {
+      const p = (await this.pool.query<{ id: string; workbench_id: string; object_key: string }>(
+        `SELECT id, workbench_id, object_key FROM storage_objects
+          WHERE dead_bytes > 0 AND status='verified' AND kind='pack' AND (compact_retry_at IS NULL OR compact_retry_at <= clock_timestamp())
+            AND NOT (workbench_id = ANY($1::uuid[])) AND NOT (id = ANY($2::uuid[]))
+          ORDER BY COALESCE(compact_retry_at, status_changed_at), id LIMIT 1`, [busy, tried])).rows[0];
+      if (!p) break;
+      const lock = await this.pool.connect();
+      try {
+        const got = (await lock.query<{ ok: boolean }>("SELECT pg_try_advisory_lock($1, hashtext($2)) AS ok", [PACK_LOCK_CLASS, p.workbench_id])).rows[0]!.ok;
+        if (!got) {
+          busy.push(p.workbench_id);
+          continue;
+        }
+        tried.push(p.id);
+        if (await this.compact(p)) compacted++;
+      } catch (e) {
+        this.log("storage: pack compaction postponed", { pack_id: p.id, workbench_id: p.workbench_id, error: (e as Error).message, retry_minutes: COMPACT_RETRY_MINUTES });
+        await this.pool.query("UPDATE storage_objects SET compact_retry_at = clock_timestamp() + make_interval(mins => $2) WHERE id=$1", [p.id, COMPACT_RETRY_MINUTES])
+          .catch((err: Error) => this.log("storage: could not postpone compaction", { pack_id: p.id, error: err.message }));
+      } finally {
+        lock.release(true);
+      }
+    }
+    return compacted;
+  }
+
+  private async compact(old: { id: string; workbench_id: string; object_key: string }): Promise<boolean> {
+    const entries = (await this.pool.query<{ file_version_id: string; byte_offset: string; length: number; sha256: string }>(
+      "SELECT file_version_id, byte_offset, length, sha256 FROM pack_entries WHERE pack_id=$1 ORDER BY byte_offset", [old.id])).rows;
+    if (!entries.length) {
+      await this.pool.query("UPDATE storage_objects SET status='orphaned', status_changed_at=clock_timestamp() WHERE id=$1 AND status='verified' AND NOT EXISTS (SELECT 1 FROM pack_entries WHERE pack_id=$1)", [old.id]);
+      return true;
+    }
+    const parts: Buffer[] = [];
+    const moved: { id: string; offset: number; bytes: Buffer }[] = [];
+    let offset = 0;
+    for (const e of entries) {
+      const chunks: Buffer[] = [];
+      for await (const c of await this.store.getStream(old.object_key, { offset: Number(e.byte_offset), length: e.length })) chunks.push(Buffer.from(c));
+      const bytes = Buffer.concat(chunks);
+      // Never copy bad bytes: the old pack stays, and the read path keeps reporting that version as corrupt.
+      if (bytes.length !== e.length || sha256(bytes) !== e.sha256) throw new Error(`entry ${e.file_version_id} failed verification`);
+      parts.push(bytes);
+      moved.push({ id: e.file_version_id, offset, bytes });
+      offset += bytes.length;
+    }
+    if (offset < standaloneThreshold(this.policy)) return this.restage(old, moved);
+
+    const pack = Buffer.concat(parts, offset);
+    const packId = uuidv7();
+    const key = `workbenches/${old.workbench_id}/packs/${packId}`;
+    const digest = sha256(pack);
+    await this.pool.query("INSERT INTO storage_objects(id,workbench_id,kind,object_key,size,sha256) VALUES($1,$2,'pack',$3,$4,$5)", [packId, old.workbench_id, key, pack.length, digest]);
+    try {
+      await this.store.put(key, pack);
+      const back = await this.digestObject(key);
+      if (back.size !== pack.length || back.sha256 !== digest) throw new Error("pack read-back verification failed");
+      await this.fault("compact.after_verify", old.workbench_id, packId);
+      return await inTransaction(this.pool, async tx => {
+        await this.lockUnchanged(tx, old, moved);
+        // Like the packer: the replacement must still be `uploading`. Orphan detection and GC may have taken it while
+        // this process stalled (the grace period can be 0); then nothing moves and the old pack stays authoritative.
+        const o = (await tx.query<{ status: string }>("SELECT status FROM storage_objects WHERE id=$1 FOR UPDATE", [packId])).rows[0];
+        if (o?.status !== "uploading") throw new Error("replacement pack is no longer committable");
+        await tx.query(
+          "UPDATE pack_entries e SET pack_id=$1, byte_offset=m.off FROM unnest($2::uuid[], $3::bigint[]) AS m(id, off) WHERE e.file_version_id=m.id AND e.pack_id=$4",
+          [packId, moved.map(m => m.id), moved.map(m => m.offset), old.id]);
+        // After the locks above, so a wait for them can't use up the grace a reader of the old pack has (Clocks).
+        await tx.query("UPDATE storage_objects SET status='verified', status_changed_at=clock_timestamp() WHERE id=$1", [packId]);
+        await tx.query("UPDATE storage_objects SET status='orphaned', status_changed_at=clock_timestamp() WHERE id=$1", [old.id]);
+        this.log("storage: pack compacted", { workbench_id: old.workbench_id, old_pack_id: old.id, pack_id: packId, versions: moved.length, bytes: pack.length });
+        return true;
+      });
+    } catch (e) {
+      if (!(e instanceof InjectedFault)) await this.markOrphaned(packId);
+      throw e;
+    }
+  }
+
+  /** Inside the compaction's transaction: locks the moved versions, the old pack's entries and the old pack (the
+   * purge's order: versions, entries, object) and checks nothing changed since they were read. */
+  private async lockUnchanged(tx: pg.PoolClient, old: { id: string }, moved: { id: string }[]) {
+    const ids = moved.map(m => m.id);
+    const versions = await tx.query("SELECT id FROM file_versions WHERE id = ANY($1::uuid[]) AND storage_state='packed' ORDER BY id FOR UPDATE", [ids]);
+    const now = (await tx.query<{ file_version_id: string }>("SELECT file_version_id FROM pack_entries WHERE pack_id=$1 ORDER BY byte_offset FOR UPDATE", [old.id])).rows.map(r => r.file_version_id);
+    const o = (await tx.query<{ status: string }>("SELECT status FROM storage_objects WHERE id=$1 FOR UPDATE", [old.id])).rows[0];
+    if (o?.status !== "verified" || versions.rowCount !== ids.length || now.length !== ids.length || now.some((id, i) => id !== ids[i])) throw new Error("pack entries changed during compaction");
+  }
+
+  /**
+   * Survivors below the minimum object size go back to staged bytes (verified above), within the workbench's and the
+   * global staging limits, the way a small write takes them: global capacity is reserved first in its own short
+   * statement (`reserve`, so no transaction holds `staging_total`), then the transaction claims the reservation and
+   * checks the workbench's counter row. The old pack is orphaned. If staging has no room, the pack is left for a later
+   * pass.
+   */
+  private async restage(old: { id: string; workbench_id: string }, moved: { id: string; bytes: Buffer }[]): Promise<boolean> {
+    const size = moved.reduce((n, m) => n + m.bytes.length, 0);
+    const reservation = await this.reserve(old.workbench_id, size);
+    try {
+      return await inTransaction(this.pool, async tx => {
+        await this.lockUnchanged(tx, old, moved);
+        const used = (await tx.query<{ bytes: string }>(
+          `INSERT INTO staging_usage(workbench_id) VALUES($1)
+           ON CONFLICT (workbench_id) DO UPDATE SET bytes = staging_usage.bytes RETURNING bytes`, [old.workbench_id])).rows[0]!;
+        if (Number(used.bytes) + size > this.policy.stagingWorkbenchMaxBytes) throw stagingFull();
+        // The reservation becomes these staged bytes (the total is unchanged), as in `commit`.
+        const claimed = await tx.query("DELETE FROM staging_reservations WHERE id=$1", [reservation]);
+        if (!claimed.rowCount) throw new Error("staging reservation was released before compaction committed");
+        for (const m of moved) {
+          await tx.query("INSERT INTO staged_blobs(file_version_id,workbench_id,bytes,size) VALUES($1,$2,$3,$4)", [m.id, old.workbench_id, m.bytes, m.bytes.length]);
+        }
+        await tx.query("UPDATE file_versions SET storage_state='staged' WHERE id = ANY($1::uuid[])", [moved.map(m => m.id)]);
+        await tx.query("DELETE FROM pack_entries WHERE pack_id=$1", [old.id]);
+        await tx.query("UPDATE storage_objects SET status='orphaned', status_changed_at=clock_timestamp() WHERE id=$1", [old.id]);
+        this.log("storage: pack emptied into staging", { workbench_id: old.workbench_id, old_pack_id: old.id, versions: moved.length, bytes: size });
+        return true;
+      });
+    } catch (e) {
+      await this.release(reservation); // idempotent: a claimed reservation is already gone
+      throw e;
+    }
   }
 
   // ── Recovery ──────────────────────────────────────────────────────────────────────────────────────────────

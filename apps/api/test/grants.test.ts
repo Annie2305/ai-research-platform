@@ -735,8 +735,9 @@ describe("shared sources (ticket 49)", () => {
     expect((await call(s.base, "PATCH", `/api/v1/files/${leaf.file_id}`, { as: a.as, body: { folder_id: awayFolder } })).status).toBe(200);
     expect(await ids(leaf.file_id)).toEqual([]);
 
-    // Deleted resources disclose nothing: no covering grant, not listed as reaching, and no source anywhere.
-    const plainSource = async (id: string) => ((await call(s.base, "GET", "/api/v1/resource-grants", { as: b.as })).json as { id: string; source: unknown }[]).find((g) => g.id === id)!.source;
+    // Deleted resources disclose nothing: no covering grant, not listed as reaching, and no source anywhere. Since HC-06
+    // the delete revokes the grant, so the grantee's list doesn't show it at all (null either way).
+    const plainSource = async (id: string) => ((await call(s.base, "GET", "/api/v1/resource-grants", { as: b.as })).json as { id: string; source: unknown }[]).find((g) => g.id === id)?.source ?? null;
     const reachingIds = async () => ((await call(s.base, "GET", `/api/v1/resource-grants?reaching_workbench_id=${b.id}`, { as: b.as })).json as { id: string }[]).map((g) => g.id);
     expect(await plainSource(directGrant.id)).not.toBeNull();
     expect((await call(s.base, "DELETE", `/api/v1/files/${direct.file_id}`, { as: a.as })).status).toBe(204);

@@ -1,6 +1,6 @@
 # UI/UX healthcheck tickets
 
-HC-01–HC-08 originate in the [2026-11-14 healthcheck report](report.md). HC-01–HC-05 and HC-07–HC-11 are complete. HC-09–HC-11 came from the Product Owner’s 2026-11-22 preview feedback. HC-06 is ready for an agent: the Product Owner chose a Trash with a 30-day automatic purge (2026-12-12).
+HC-01–HC-08 originate in the [2026-11-14 healthcheck report](report.md). HC-01–HC-11 are complete. HC-09–HC-11 came from the Product Owner’s 2026-11-22 preview feedback. HC-06 (done 2026-12-12) adds a Trash with a 30-day automatic purge, as the Product Owner chose.
 
 | Ticket | Scope | Severity | Status |
 | --- | --- | --- | --- |
@@ -9,7 +9,7 @@ HC-01–HC-08 originate in the [2026-11-14 healthcheck report](report.md). HC-01
 | [HC-03](issues/03-settings-library-draft-protection.md) | Protect unsaved Settings and Library drafts | High | done |
 | [HC-04](issues/04-chat-session-drafts.md) | Preserve unsent chat drafts per workbench and session | High | done |
 | [HC-05](issues/05-upload-feedback.md) | Announce upload activity and per-file outcomes | Medium | done |
-| [HC-06](issues/06-deleted-file-recovery.md) | Define and implement recovery of deleted files and folders | High | ready-for-agent |
+| [HC-06](issues/06-deleted-file-recovery.md) | Define and implement recovery of deleted files and folders | High | done |
 | [HC-07](issues/07-scoped-file-search.md) | Add scoped filename/path search and file-type filters | Medium | done |
 | [HC-08](issues/08-library-save-footer.md) | Keep Library draft status and save actions visible | Medium | done |
 | [HC-09](issues/09-simplify-chat-composer.md) | Simplify the Chat composer | Medium | done |

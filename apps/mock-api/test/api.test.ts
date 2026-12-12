@@ -5,6 +5,7 @@ import type { AgentRun, ApiError, FileVersion, Folder, FolderListing, ResourceGr
 import { createApiServer, createContentServer } from "../src/http.ts";
 import { seed, type SeedIds } from "../src/seed.ts";
 import { Store } from "../src/store.ts";
+import { Forbidden, NotFound } from "../src/errors.ts";
 
 let api: Server;
 let content: Server;
@@ -613,7 +614,8 @@ describe("File Explorer: rename, copy, delete, history, restore, shared (ticket 
     expect(reaching).toContain(folderGrant.id);
     expect(reaching).not.toContain(directGrant.id);
     const all = (await (await get("/api/v1/resource-grants")).json()) as ResourceGrant[];
-    expect(all.find((g) => g.id === directGrant.id)?.source).toBeNull();
+    // Since HC-06 the delete revokes the grant: the grantee's list no longer has it (no source either way).
+    expect(all.find((g) => g.id === directGrant.id)?.source ?? null).toBeNull();
     // Revoke by an uppercase ID; tidy up the folder grant too.
     for (const g of [folderGrant, directGrant, alsoToWorkbench]) expect((await as(ids.outsider, "DELETE", `/api/v1/resource-grants/${g.id!.toUpperCase()}`)).status).toBe(204);
     expect(await covering(nested.folderId)).toEqual([]);
@@ -633,10 +635,12 @@ describe("File Explorer: rename, copy, delete, history, restore, shared (ticket 
     // Every named workbench is authorised before an empty covering answer.
     expect((await get(`/api/v1/resource-grants?reaching_workbench_id=${ids.ap6}&covering=not-an-id&owner_workbench_id=${ids.ap3}`)).status).toBe(404);
 
-    // The grantee (a member of AP6) revoking a grant whose folder was deleted: 403, as on the real API.
+    // The grantee (a member of AP6) revoking a live folder's grant: 403, as on the real API. Since HC-06 deleting the
+    // folder revokes the grant, so it no longer reaches the grantee: 404 then, also as on the real API.
     const g = (await (await as(ids.outsider, "POST", "/api/v1/resource-grants", body)).json()) as ResourceGrant;
-    expect((await as(ids.outsider, "DELETE", `/api/v1/folders/${folder.id}`)).status).toBe(204);
     expect((await as(ids.researcher, "DELETE", `/api/v1/resource-grants/${g.id}`)).status).toBe(403);
+    expect((await as(ids.outsider, "DELETE", `/api/v1/folders/${folder.id}`)).status).toBe(204);
+    expect((await as(ids.researcher, "DELETE", `/api/v1/resource-grants/${g.id}`)).status).toBe(404);
     expect((await as(ids.outsider, "DELETE", `/api/v1/resource-grants/${g.id}`)).status).toBe(204);
 
     // Covering isn't capped: past 1,000 older grants that reach the researcher from AP6, the item's grant is found.
@@ -1267,5 +1271,172 @@ describe("simulations and D-06 run cancel (ticket 22)", () => {
     expect((await send("POST", "/api/v1/simulations", { ...body, parameters: { detail: "detailed" } }, key)).status).toBe(422);
     expect((await send("POST", "/api/v1/simulations", { ...body, workbench_id: ids.methods }, { "idempotency-key": `mock-sim-v-${Date.now()}` })).status).toBe(403);
     expect((await send("GET", `/api/v1/simulations/${first.id}/results`)).status).toBe(409);
+  });
+});
+
+describe("Trash (HC-06)", () => {
+  /** A store whose clock the test moves (its own, the only clock the mock compares with). */
+  function clocked() {
+    let now = Date.UTC(2026, 11, 1);
+    const local = new Store({ now: () => now, trashRetentionDays: 30 });
+    const ids = seed(local);
+    return { local, ids, advance: (ms: number) => { now += ms; } };
+  }
+  const DAY = 24 * 3600 * 1000;
+
+  it("lists a deleted file with its purge time, restores it with its ID and versions, and purges it after 30 days", () => {
+    const { local, ids, advance } = clocked();
+    const v1 = local.writeFile(ids.researcher, ids.ap6, "/trash/a.txt", Buffer.from("1"));
+    local.writeFile(ids.researcher, ids.ap6, "/trash/a.txt", Buffer.from("2"));
+    const history = local.listVersions(ids.researcher, v1.file_id!);
+    local.deleteFile(ids.researcher, v1.file_id!);
+    const [item] = local.listTrash(ids.researcher, ids.ap6).items!;
+    expect(item).toMatchObject({ id: v1.file_id, kind: "file", original_path: "/trash/a.txt", restore_path: "/trash", latest_version: 2 });
+    expect(Date.parse(item!.purge_at!) - Date.parse(item!.deleted_at!)).toBe(30 * DAY);
+    expect(local.restoreDeletedFile(ids.researcher, v1.file_id!)).toMatchObject({ id: v1.file_id, path: "/trash/a.txt" });
+    expect(local.listVersions(ids.researcher, v1.file_id!)).toEqual(history);
+
+    local.deleteFile(ids.researcher, v1.file_id!);
+    const root = local.writeFile(ids.researcher, ids.ap6, "/root-r.txt", Buffer.from("r"));
+    local.deleteFile(ids.researcher, root.file_id!);
+    advance(30 * DAY - 1); // just before: listed and restorable
+    expect(local.listTrash(ids.researcher, ids.ap6).items!.map((i) => i.id)).toEqual([root.file_id, v1.file_id]);
+    advance(1); // exactly 30 days: past its purge time
+    // The first request after expiry is a restore (no listing first): never 200, even with the name free at the root.
+    expect(() => local.restoreDeletedFile(ids.researcher, root.file_id!)).toThrow(NotFound);
+    expect(() => local.restoreDeletedFile(ids.researcher, v1.file_id!)).toThrow(NotFound);
+    expect(local.listTrash(ids.researcher, ids.ap6).items).toEqual([]);
+    expect(local.purgeExpiredTrash()).toBe(2);
+    expect(() => local.listVersions(ids.researcher, v1.file_id!)).toThrow(NotFound);
+    expect(() => local.restoreDeletedFile(ids.researcher, root.file_id!)).toThrow(NotFound);
+  });
+
+  it("refuses less than 30 days, keeps each deadline from delete time, and waits for a running simulation", () => {
+    expect(() => new Store({ trashRetentionDays: 29 })).toThrow(/≥ 30/);
+    const { local, ids, advance } = clocked();
+    // A running simulation pins its input: the entry is hidden and unrestorable after 30 days, but not purged.
+    const input = local.writeFile(ids.researcher, ids.ap6, "/pin/in.csv", Buffer.from("x"));
+    const sim = local.simulations.submit(ids.researcher, { workbench_id: ids.ap6, inputs: [{ name: "layout", version_id: input.id! }], parameters: {} });
+    local.deleteFile(ids.researcher, input.file_id!);
+    // A folder entry with an entry inside it deleted later (so due later).
+    const inner = local.writeFile(ids.researcher, ids.ap6, "/outer/inner.txt", Buffer.from("i"));
+    const outer = local.getFile(ids.researcher, inner.file_id!).folder_id!;
+    local.deleteFolder(ids.researcher, outer);
+    const item = local.listTrash(ids.researcher, ids.ap6).items!.find((i) => i.id === outer)!;
+    advance(30 * DAY);
+    expect(local.purgeExpiredTrash()).toBe(1); // the folder; the pinned input waits
+    expect(() => local.restoreDeletedFile(ids.researcher, input.file_id!)).toThrow(NotFound);
+    expect(local.listTrash(ids.researcher, ids.ap6).items).toEqual([]);
+    local.simulations.cancel(ids.researcher, sim.id!);
+    expect(local.purgeExpiredTrash()).toBe(1);
+    expect(item.purge_at).toBe(new Date(Date.UTC(2026, 11, 1) + 30 * DAY).toISOString());
+
+  });
+
+  it("refuses new children in a folder in the Trash, and never purges anything live under an entry", () => {
+    const { local, ids, advance } = clocked();
+    const f = local.writeFile(ids.researcher, ids.ap6, "/dd/x.txt", Buffer.from("x"));
+    const d = local.getFile(ids.researcher, f.file_id!).folder_id!;
+    const live = local.writeFile(ids.researcher, ids.ap6, "/keep.txt", Buffer.from("k"));
+    local.deleteFolder(ids.researcher, d);
+    // D is deleted: no folder C can be created in it, and nothing moves into it (404, as on the API).
+    expect(() => local.createFolder(ids.researcher, ids.ap6, d, "C")).toThrow(NotFound);
+    expect(() => local.updateFile(ids.researcher, live.file_id!, { folder_id: d })).toThrow(NotFound);
+    expect(local.getFile(ids.researcher, live.file_id!).path).toBe("/keep.txt");
+    // Even if something live did end up under it, the purge leaves the whole entry alone.
+    const internals = local as unknown as { files: Map<string, { folder_id: string }> };
+    internals.files.get(live.file_id!)!.folder_id = d;
+    advance(30 * DAY);
+    const error = console.error;
+    console.error = () => {};
+    try {
+      expect(local.purgeExpiredTrash()).toBe(0);
+    } finally {
+      console.error = error;
+    }
+    expect(local.listVersions(ids.researcher, live.file_id!)).toHaveLength(1);
+  });
+
+  it("shows a purged simulation input by name only and leaves a purged output out of the results", async () => {
+    const { local, ids, advance } = clocked();
+    const input = local.writeFile(ids.researcher, ids.ap6, "/sim-in/layout.csv", Buffer.from("x,y\n"));
+    const sim = local.simulations.submit(ids.researcher, { workbench_id: ids.ap6, inputs: [{ name: "layout", version_id: input.id! }], parameters: { mock_duration_s: 0 }, output_folder: "/sim-out" });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(local.simulations.get(ids.researcher, sim.id!)).toMatchObject({ status: "succeeded", inputs: [{ name: "layout", version_id: input.id }] });
+    const [out] = local.simulations.results(ids.researcher, sim.id!).outputs;
+    local.deleteFile(ids.researcher, input.file_id!);
+    local.deleteFile(ids.researcher, out!.file_id!);
+    advance(30 * DAY);
+    expect(local.purgeExpiredTrash()).toBe(2);
+    expect(local.simulations.get(ids.researcher, sim.id!).inputs).toEqual([{ name: "layout", version_id: null, sha256: null }]);
+    expect(local.simulations.results(ids.researcher, sim.id!).outputs).toEqual([]);
+  });
+
+  it("suggests a valid name even for a 255-character name with a long extension", () => {
+    const { local, ids } = clocked();
+    const long = `a.${"x".repeat(253)}`;
+    const old = local.writeFile(ids.researcher, ids.ap6, `/${long}`, Buffer.from("1"));
+    local.deleteFile(ids.researcher, old.file_id!);
+    local.writeFile(ids.researcher, ids.ap6, `/${long}`, Buffer.from("2"));
+    try {
+      local.restoreDeletedFile(ids.researcher, old.file_id!);
+      expect.unreachable();
+    } catch (e) {
+      const suggested = (e as { details: { suggested_name: string } }).details.suggested_name;
+      expect(suggested.length).toBeLessThanOrEqual(255);
+      expect(suggested).toMatch(/ \(2\)$/);
+      expect(local.restoreDeletedFile(ids.researcher, old.file_id!, suggested)).toMatchObject({ id: old.file_id, name: suggested });
+    }
+  });
+
+  it("restores a folder with its contents; collisions suggest a free name; viewers can't restore", () => {
+    const { local, ids, advance } = clocked();
+    const a = local.writeFile(ids.researcher, ids.ap6, "/tf/a.txt", Buffer.from("a"));
+    const early = local.writeFile(ids.researcher, ids.ap6, "/tf/early.txt", Buffer.from("e"));
+    const folder = local.getFile(ids.researcher, a.file_id!).folder_id!;
+    local.deleteFile(ids.researcher, early.file_id!);
+    advance(1000);
+    local.deleteFolder(ids.researcher, folder);
+    expect(local.listTrash(ids.researcher, ids.ap6).items!.map((i) => [i.kind, i.file_count, i.restore_path])).toEqual([["folder", 1, "/"], ["file", null, "/"]]);
+    local.createFolder(ids.researcher, ids.ap6, undefined, "tf");
+    try {
+      local.restoreDeletedFolder(ids.researcher, folder);
+      expect.unreachable();
+    } catch (e) {
+      expect(e).toMatchObject({ code: "conflict", details: { suggested_name: "tf (2)", destination_path: "/" } });
+    }
+    expect(local.restoreDeletedFolder(ids.researcher, folder, "tf (2)")).toMatchObject({ id: folder, path: "/tf (2)" });
+    expect(local.listTrash(ids.researcher, ids.ap6).items).toMatchObject([{ id: early.file_id, restore_path: "/tf (2)" }]);
+    expect(() => local.listTrash(ids.outsider, ids.ap6)).toThrow(NotFound);
+    expect(() => local.restoreDeletedFile(ids.outsider, early.file_id!)).toThrow(NotFound);
+    // A viewer lists the Trash but can't restore.
+    const m = local.writeFile(ids.outsider, ids.methods, "/v.txt", Buffer.from("v"));
+    local.deleteFile(ids.outsider, m.file_id!);
+    expect(local.listTrash(ids.researcher, ids.methods).items!.map((i) => i.id)).toEqual([m.file_id]);
+    expect(() => local.restoreDeletedFile(ids.researcher, m.file_id!)).toThrow(Forbidden);
+  });
+
+  it("serves listTrash and the restore routes over HTTP", async () => {
+    const w = await (await fetch(`${apiBase}/api/v1/workbenches`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ name: "Trash routes" }) })).json() as Workbench;
+    const form = new FormData();
+    form.set("path", "/r.txt");
+    form.set("file", new Blob(["r"]), "r.txt");
+    const v = await (await fetch(`${apiBase}/api/v1/workbenches/${w.id}/files`, { method: "POST", body: form })).json() as FileVersion;
+    expect((await fetch(`${apiBase}/api/v1/files/${v.file_id}`, { method: "DELETE" })).status).toBe(204);
+    const listing = await (await get(`/api/v1/workbenches/${w.id}/trash?limit=10`)).json();
+    expect(listing).toMatchObject({ retention_days: 30, next_cursor: null, items: [{ id: v.file_id, name: "r.txt" }] });
+    expect((await get(`/api/v1/workbenches/${w.id}/trash?limit=x`)).status).toBe(422);
+    const bad = await fetch(`${apiBase}/api/v1/files/${v.file_id}/restore`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ other: 1 }) });
+    expect(bad.status).toBe(422);
+    // An explicit null (or any non-object) is not a TrashRestoreInput; nothing is restored.
+    for (const body of ["null", "\"r.txt\"", "[]"]) {
+      expect((await fetch(`${apiBase}/api/v1/files/${v.file_id}/restore`, { method: "POST", headers: { "content-type": "application/json" }, body })).status).toBe(422);
+    }
+    const cursor = Buffer.from(`2026-02-30|${v.file_id}`, "utf8").toString("base64url");
+    expect((await get(`/api/v1/workbenches/${w.id}/trash?cursor=${cursor}`)).status).toBe(422);
+    // No body at all is fine.
+    const ok = await fetch(`${apiBase}/api/v1/files/${v.file_id}/restore`, { method: "POST" });
+    expect(ok.status).toBe(200);
+    expect(await ok.json()).toMatchObject({ id: v.file_id, path: "/r.txt" });
   });
 });

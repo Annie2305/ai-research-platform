@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: AI Research Platform API
-  version: 0.4.19
+  version: 0.4.22
   summary: Public REST and SSE API of the AI Research Platform (v1 routes).
   description: |
     Phase 0 contract for spec v0.4. The frontend (Phase 1 mocks included) and all integration tests use only this API.
@@ -47,6 +47,17 @@ info:
     - Script tools (ticket 36, 0.4.19): the Library authoring routes take `tool_kind: script` (`LibraryScriptInput`) and
       fork it; a script tool version carries its `code_text`, `code_sha256` and optional `timeout_s`. A call is a Python
       execution whose `tool_id`/`tool_version` name the script tool and whose `code_sha256` equals the version's.
+    - Trash (HC-06, 0.4.20; 0.4.21 fixes each deadline at delete time; 0.4.22 `TrashItem.deleted_by` may be null): `deleteFile` and `deleteFolder` move the item to
+      its workbench's Trash. `listTrash` lists the Trash entries (each item a user deleted; a folder's contents go with
+      it) with `purge_at`. An entry can be restored (`restoreDeletedFile`, `restoreDeletedFolder`) until `purge_at`, which
+      is fixed when it enters the Trash: that moment plus the deployment's retention period then (at least 30 days,
+      measured on the server's database clock), so a later configuration change never moves it. Items deleted before the
+      Trash existed are separate entries each, with 30 days from the upgrade. After `purge_at` the job-worker purges it permanently
+      (the file or folder, everything deleted with it, every version and its stored bytes), and every path answers 404 for
+      it. A restore never overwrites a live item: a name taken in the destination is 409 `conflict` with
+      `details.suggested_name` (always a valid name, at most 255 characters), and the request can be repeated with
+      `name` (that one or another). Deleting an item revokes the grants on it
+      and on everything deleted with it; a restore doesn't bring them back.
 servers:
   - url: http://localhost:8080
     description: Compose app API
@@ -527,6 +538,22 @@ paths:
       responses:
         "200": { description: "Name and path matches, ordered by path; at most 200 of this workbench's and, with `include_shared`, at most 200 shared ones (each scope capped on its own, 0.4.16).", content: { application/json: { schema: { type: array, maxItems: 400, items: { $ref: "#/components/schemas/File" } } } } }
 
+  /api/v1/workbenches/{workbenchId}/trash:
+    parameters: [ { $ref: "#/components/parameters/WorkbenchId" } ]
+    get:
+      tags: [files]
+      operationId: listTrash
+      description: |
+        The workbench's Trash entries not yet past `purge_at`, most recently deleted first (HC-06). Every member may list
+        it; only owners and editors restore. A folder entry stands for everything deleted with it (`file_count`).
+      parameters:
+        - { $ref: "#/components/parameters/Cursor" }
+        - { $ref: "#/components/parameters/Limit" }
+      responses:
+        "200": { description: Trash entries, content: { application/json: { schema: { $ref: "#/components/schemas/TrashListing" } } } }
+        "404": { $ref: "#/components/responses/Error" }
+        "422": { $ref: "#/components/responses/Error" }
+
   /api/v1/folders:
     post:
       tags: [folders]
@@ -552,10 +579,29 @@ paths:
     delete:
       tags: [folders]
       operationId: deleteFolder
-      description: Soft delete of the folder and its descendants (PR-5.5).
+      description: "Moves the folder and everything live in it to the Trash (PR-5.5; HC-06): one Trash entry, restorable until its `purge_at`. Grants on the folder and on everything in it are revoked."
       responses:
-        "204": { description: Deleted }
+        "204": { description: Moved to the Trash }
         "403": { $ref: "#/components/responses/Error" }
+  /api/v1/folders/{folderId}/restore:
+    parameters: [ { name: folderId, in: path, required: true, schema: { $ref: "#/components/schemas/Uuid" } } ]
+    post:
+      tags: [folders]
+      operationId: restoreDeletedFolder
+      description: |
+        Restores a folder Trash entry (HC-06) with everything deleted with it: the same folder and file IDs, every version and
+        its provenance. Owners and editors. It goes back into its original parent folder, or into the workbench root when
+        that folder is itself in the Trash. Items deleted on their own earlier, inside it, stay in the Trash. Grants revoked
+        by the delete stay revoked.
+      requestBody:
+        required: false
+        content: { application/json: { schema: { $ref: "#/components/schemas/TrashRestoreInput" } } }
+      responses:
+        "200": { description: The restored folder at its new path, content: { application/json: { schema: { $ref: "#/components/schemas/Folder" } } } }
+        "403": { $ref: "#/components/responses/Error" }
+        "404": { description: "`not_found`: not a Trash entry in a workbench the caller belongs to, already restored, or past its `purge_at`", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+        "409": { description: "`conflict`: a live item already has that name in the destination; `details.suggested_name` is a free name and `details.destination_path` the folder", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+        "422": { $ref: "#/components/responses/Error" }
 
   /api/v1/files/{fileId}:
     parameters: [ { $ref: "#/components/parameters/FileId" } ]
@@ -580,10 +626,28 @@ paths:
     delete:
       tags: [files]
       operationId: deleteFile
-      description: Soft delete. Versions and lineage are kept.
+      description: "Moves the file to the Trash (HC-06): restorable until its `purge_at`; versions and lineage are kept until then. Grants on the file are revoked."
       responses:
-        "204": { description: Deleted }
+        "204": { description: Moved to the Trash }
         "403": { $ref: "#/components/responses/Error" }
+  /api/v1/files/{fileId}/restore:
+    parameters: [ { $ref: "#/components/parameters/FileId" } ]
+    post:
+      tags: [files]
+      operationId: restoreDeletedFile
+      description: |
+        Restores a file Trash entry (HC-06): the same file ID with every version and its provenance (no new version; restoring
+        an older version of a live file is `restoreVersion`). Owners and editors. It goes back into its original folder, or
+        into the workbench root when that folder is in the Trash. Grants revoked by the delete stay revoked.
+      requestBody:
+        required: false
+        content: { application/json: { schema: { $ref: "#/components/schemas/TrashRestoreInput" } } }
+      responses:
+        "200": { description: The restored file at its new path, content: { application/json: { schema: { $ref: "#/components/schemas/File" } } } }
+        "403": { $ref: "#/components/responses/Error" }
+        "404": { description: "`not_found`: not a Trash entry in a workbench the caller belongs to, already restored, deleted with a folder (restore the folder), or past its `purge_at`", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+        "409": { description: "`conflict`: a live item already has that name in the destination; `details.suggested_name` is a free name and `details.destination_path` the folder", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+        "422": { $ref: "#/components/responses/Error" }
   /api/v1/files/{fileId}/content:
     parameters: [ { $ref: "#/components/parameters/FileId" } ]
     get:
@@ -1508,6 +1572,40 @@ components:
             kind: { type: string, enum: [user, agent_run, simulation_run, sandbox_execution, restore, copy] }
             ref: { type: [string, "null"] }
             user_id: { $ref: "#/components/schemas/Uuid" }
+    TrashItem:
+      type: object
+      required: [id, kind, workbench_id, name, original_path, restore_path, original_folder_in_trash, deleted_at, deleted_by, purge_at]
+      properties:
+        id: { $ref: "#/components/schemas/Uuid" }
+        kind: { type: string, enum: [file, folder] }
+        workbench_id: { $ref: "#/components/schemas/Uuid" }
+        name: { type: string }
+        original_path: { type: string, description: "Where it was when deleted (its parent folder's current path and its name)" }
+        restore_path: { type: string, description: "The folder a restore puts it in: its original folder, or `/` when that folder is in the Trash" }
+        original_folder_in_trash: { type: boolean }
+        deleted_at: { type: string, format: date-time }
+        deleted_by:
+          type: [object, "null"]
+          description: Who deleted it; null when that wasn't recorded (some items deleted before the Trash existed)
+          required: [id, display_name]
+          properties: { id: { $ref: "#/components/schemas/Uuid" }, display_name: { type: string } }
+        purge_at: { type: string, format: date-time, description: "When the job-worker purges it permanently; it can't be restored from then on" }
+        latest_version: { type: [integer, "null"], description: Files only }
+        media_type: { type: [string, "null"], description: Files only }
+        size: { type: [integer, "null"], description: "Files only: the latest version's bytes" }
+        file_count: { type: [integer, "null"], description: "Folders only: files deleted with it" }
+    TrashListing:
+      type: object
+      required: [items, retention_days, next_cursor]
+      properties:
+        items: { type: array, maxItems: 200, items: { $ref: "#/components/schemas/TrashItem" } }
+        retention_days: { type: integer, minimum: 30, description: "Days an entry deleted now stays restorable (TRASH_RETENTION_DAYS, at least 30); each entry's own deadline is its `purge_at`" }
+        next_cursor: { type: [string, "null"] }
+    TrashRestoreInput:
+      type: object
+      additionalProperties: false
+      properties:
+        name: { $ref: "#/components/schemas/Name", description: "Restore under this name instead of the original (after a 409 `conflict`)" }
     FolderListing:
       type: object
       properties:

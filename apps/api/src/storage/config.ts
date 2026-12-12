@@ -19,9 +19,16 @@ export interface StoragePolicy {
   stagingWorkbenchMaxBytes: number;
   /** A staged version older than this breaches the retention SLA (AR-8.9; the fallback is F-05, still open). */
   retentionSlaSeconds: number;
+  /** Days a deleted file or folder stays in the Trash, restorable, before the job-worker purges it (HC-06): at least
+   * the Product Owner's 30. Applied once, at delete time, on the database's clock (`purge_after` = `trashed_at` + this
+   * many 24-hour days), so changing it never moves an item already in the Trash. */
+  trashRetentionDays: number;
   /** An `uploading` object older than this, with nothing committed against it, is an orphan. */
   orphanGraceSeconds: number;
 }
+
+/** The Product Owner's Trash policy (HC-06, 2026-12-12): deleted items stay restorable for at least 30 days. */
+export const MIN_TRASH_RETENTION_DAYS = 30;
 
 /** Files at or above this size skip staging and become standalone objects (ADR-003). */
 export const standaloneThreshold = (p: StoragePolicy) => p.minObjectBytes + p.marginBytes;
@@ -34,6 +41,7 @@ export const DEFAULT_STORAGE_POLICY: StoragePolicy = {
   stagingWorkbenchMaxBytes: 256 * 1024 * 1024,
   retentionSlaSeconds: 24 * 3600,
   orphanGraceSeconds: 3600,
+  trashRetentionDays: 30,
 };
 
 function int(env: NodeJS.ProcessEnv, name: string, fallback: number, min = 0): number {
@@ -54,6 +62,7 @@ export function loadStoragePolicy(env: NodeJS.ProcessEnv = process.env): Storage
     stagingWorkbenchMaxBytes: int(env, "STORAGE_STAGING_WORKBENCH_MAX_BYTES", d.stagingWorkbenchMaxBytes, 1),
     retentionSlaSeconds: int(env, "STORAGE_RETENTION_SLA_SECONDS", d.retentionSlaSeconds, 1),
     orphanGraceSeconds: int(env, "STORAGE_ORPHAN_GRACE_SECONDS", d.orphanGraceSeconds),
+    trashRetentionDays: int(env, "TRASH_RETENTION_DAYS", d.trashRetentionDays, MIN_TRASH_RETENTION_DAYS),
   };
   // Staged files are below the threshold, so 2× guarantees whole-file packs can always reach the target.
   if (p.packMaxBytes < 2 * standaloneThreshold(p)) throw new ConfigError("STORAGE_PACK_MAX_BYTES must be at least twice STORAGE_MIN_OBJECT_BYTES + STORAGE_OBJECT_MARGIN_BYTES.");

@@ -1,5 +1,5 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import type { File, FileVersion, Folder, FolderListing, ResourceGrant, Role, User, Workbench } from "@arp/shared-types";
+import type { File, FileVersion, Folder, FolderListing, ResourceGrant, Role, TrashItem, TrashListing, User, Workbench } from "@arp/shared-types";
 
 /**
  * In-memory domain state for the Phase 1 mock API.
@@ -22,10 +22,24 @@ export function validateName(name: string): string {
   return name;
 }
 
+/** `name (n).ext` (folders `name (n)`), always within `validateName`'s 255: the base is shortened to make room, and
+ * an extension too long to leave one character of base counts as part of the name (HC-06, as the API). */
+export function suggestedName(name: string, n: number, kind: "file" | "folder"): string {
+  const marker = ` (${n})`;
+  const dot = kind === "file" ? name.lastIndexOf(".") : -1;
+  let [base, ext] = [name, ""];
+  if (dot > 0 && name.length - dot + marker.length < 255) [base, ext] = [name.slice(0, dot), name.slice(dot)];
+  return base.slice(0, 255 - marker.length - ext.length) + marker + ext;
+}
+
 interface StoredUser { id: string; display_name: string; is_platform_admin: boolean }
 interface StoredWorkbench { id: string; name: string; settings: Record<string, unknown>; created_at: string; deleted?: boolean }
-interface StoredFolder { id: string; workbench_id: string; parent_id: string | null; name: string; deleted: boolean }
-interface StoredFile { id: string; workbench_id: string; folder_id: string; name: string; latest_version: number; deleted: boolean }
+/** A deleted item is in the Trash (HC-06): `trash_root` is its own ID for the item a user deleted (an entry), or the
+ * deleted folder's for everything deleted with it; `deleted_at` and `purge_at` (fixed at delete time) are ms on this
+ * process's clock (the only one here). */
+interface Trashed { deleted_at?: number; purge_at?: number; deleted_by?: string; trash_root?: string }
+interface StoredFolder extends Trashed { id: string; workbench_id: string; parent_id: string | null; name: string; deleted: boolean }
+interface StoredFile extends Trashed { id: string; workbench_id: string; folder_id: string; name: string; latest_version: number; deleted: boolean }
 interface StoredVersion {
   id: string;
   file_id: string;
@@ -58,7 +72,13 @@ const PREVIEW_TOKEN_TTL_MS = 5 * 60 * 1000;
 export interface StoreOptions {
   /** Delay between scripted agent-run events in ms (MOCK_RUN_STEP_MS). */
   runStepMs?: number;
+  /** Days a Trash entry stays restorable before it is purged (TRASH_RETENTION_DAYS, default and minimum 30; HC-06). */
+  trashRetentionDays?: number;
+  /** The store's clock in ms (tests move it to cross the retention boundary). */
+  now?: () => number;
 }
+
+const DAY_MS = 24 * 3600 * 1000;
 
 export class Store {
   /** Chat sessions and scripted agent runs (ticket 05). */
@@ -68,7 +88,13 @@ export class Store {
   /** The workbench event stream (ticket 22): only simulations publish. */
   readonly events = new MockWorkbenchEvents();
 
+  readonly trashRetentionDays: number;
+  private readonly now: () => number;
+
   constructor(options: StoreOptions = {}) {
+    this.trashRetentionDays = options.trashRetentionDays ?? 30;
+    if (!Number.isSafeInteger(this.trashRetentionDays) || this.trashRetentionDays < 30) throw new Error("TRASH_RETENTION_DAYS must be an integer ≥ 30 (HC-06)");
+    this.now = options.now ?? Date.now;
     this.chat = new ChatService({
       roleOf: (u, w) => this.roleOf(u, w),
       stepMs: options.runStepMs ?? 120,
@@ -225,7 +251,8 @@ export class Store {
     this.requireRole(userId, workbenchId, ["owner", "editor"]);
     const parent = parentId ?? this.rootFolderId(workbenchId);
     const parentFolder = this.folders.get(parent);
-    if (!parentFolder || parentFolder.workbench_id !== workbenchId) throw new NotFound();
+    // A folder in the Trash takes no new children (HC-06: a live item never sits in a deleted folder), as on the API.
+    if (!parentFolder || parentFolder.deleted || parentFolder.workbench_id !== workbenchId) throw new NotFound();
     validateName(name);
     if (this.childFolder(parent, name) || this.childFile(parent, name)) {
       throw new Conflict("conflict", `an item named ${name} already exists here`);
@@ -291,14 +318,15 @@ export class Store {
     return this.appendVersion(f, Buffer.from(source.bytes), userId, { kind: "restore", ref: source.id });
   }
 
-  /** deleteFile (PR-5.5): soft delete. The file leaves listings; its versions stay readable by version ID. */
+  /** deleteFile (PR-5.5; HC-06): moves the file to the Trash and revokes its grants. */
   deleteFile(userId: string, fileId: string): void {
     const f = this.liveFile(fileId);
     this.requireFileWrite(userId, f);
-    f.deleted = true;
+    Object.assign(f, { deleted: true, ...this.trashedNow(), deleted_by: userId, trash_root: f.id });
+    this.revokeGrantsOn([f.id]);
   }
 
-  /** deleteFolder (PR-5.5): soft delete of the folder, its subfolders and their files. */
+  /** deleteFolder (PR-5.5; HC-06): the folder and everything live below it become one Trash entry; grants revoked. */
   deleteFolder(userId: string, folderId: string): void {
     const f = this.folders.get(folderId);
     if (!f || f.deleted) throw new NotFound();
@@ -308,11 +336,148 @@ export class Store {
     for (let grew = true; grew; ) {
       grew = false;
       for (const c of this.folders.values()) {
-        if (c.parent_id && doomed.has(c.parent_id) && !doomed.has(c.id)) (doomed.add(c.id), (grew = true));
+        if (!c.deleted && c.parent_id && doomed.has(c.parent_id) && !doomed.has(c.id)) (doomed.add(c.id), (grew = true));
       }
     }
-    for (const id of doomed) this.folders.get(id)!.deleted = true;
-    for (const file of this.files.values()) if (doomed.has(file.folder_id)) file.deleted = true;
+    const mark = { deleted: true, ...this.trashedNow(), deleted_by: userId, trash_root: f.id };
+    const moved: string[] = [...doomed];
+    for (const id of doomed) Object.assign(this.folders.get(id)!, mark);
+    for (const file of this.files.values()) if (!file.deleted && doomed.has(file.folder_id)) (Object.assign(file, mark), moved.push(file.id));
+    this.revokeGrantsOn(moved);
+  }
+
+  private revokeGrantsOn(ids: string[]) {
+    const set = new Set(ids), at = new Date(this.now()).toISOString();
+    for (const g of this.grants) if (!g.revoked_at && set.has(g.resource_id)) g.revoked_at = at;
+  }
+
+  // ---------------------------------------------------------------- Trash (HC-06)
+  /** The deadline is fixed when the item enters the Trash, so a later setting never moves it. */
+  private trashedNow() { const at = this.now(); return { deleted_at: at, purge_at: at + this.trashRetentionDays * DAY_MS }; }
+  private trashEntries(): (StoredFolder | StoredFile)[] {
+    return [...this.files.values(), ...this.folders.values()].filter((i) => i.deleted && i.trash_root === i.id);
+  }
+  private restorable(e: Trashed) { return e.purge_at! > this.now(); }
+  /** A folder and every folder below it, deleted or not. */
+  private subtree(folderId: string): Set<string> {
+    const folders = new Set([folderId]);
+    for (let grew = true; grew; ) {
+      grew = false;
+      for (const c of this.folders.values()) if (c.parent_id && folders.has(c.parent_id) && !folders.has(c.id)) (folders.add(c.id), (grew = true));
+    }
+    return folders;
+  }
+
+  /**
+   * The job-worker's purge, run by the mock server before every request: removes each entry past its `purge_at` with
+   * everything deleted with it and below it, like the real purge. An entry waits while a queued or running simulation
+   * uses one of its versions, or while an entry inside a folder entry is still restorable.
+   */
+  purgeExpiredTrash(): number {
+    const now = this.now(), pinned = this.simulations.pinnedVersionIds();
+    const due = this.trashEntries().filter((e) => e.purge_at! <= now).sort((a, b) => a.purge_at! - b.purge_at!);
+    let purged = 0;
+    for (const e of due) {
+      if (!e.deleted || !this.folders.has(e.id) && !this.files.has(e.id)) continue; // purged with an earlier entry
+      const folders = this.folders.has(e.id) ? this.subtree(e.id) : new Set<string>();
+      const files = [...this.files.values()].filter((f) => f.id === e.id || folders.has(f.folder_id));
+      const rows = [...[...folders].map((id) => this.folders.get(id)!), ...files];
+      // Never remove something live (the API's purge refuses the same way); never before an entry inside is due.
+      if (rows.some((r) => !r.deleted)) {
+        console.error(`mock: Trash entry ${e.id} has a live item inside; not purged`);
+        continue;
+      }
+      if (rows.some((r) => r.trash_root === r.id && r.purge_at! > now)) continue;
+      const fileIds = new Set(files.map((f) => f.id));
+      const versions = [...this.versions.values()].filter((v) => fileIds.has(v.file_id));
+      if (versions.some((v) => pinned.has(v.id))) continue;
+      this.revokeGrantsOn([...fileIds, ...folders]);
+      for (const v of versions) this.versions.delete(v.id);
+      for (const id of fileIds) this.files.delete(id);
+      for (const id of folders) this.folders.delete(id);
+      purged++;
+    }
+    return purged;
+  }
+
+  /** listTrash: any member; entries not yet past their purge time, newest first. */
+  listTrash(userId: string, workbenchId: string, cursor?: string, limit = 50): TrashListing {
+    this.requireRole(userId, workbenchId, ["owner", "editor", "viewer"]);
+    if (!Number.isInteger(limit) || limit < 1 || limit > 200) throw new ValidationFailed("limit must be 1..200");
+    let after: { at: number; id: string } | undefined;
+    if (cursor !== undefined) {
+      const [at, id] = Buffer.from(cursor, "base64url").toString("utf8").split("|");
+      if (!at || !id || !Number.isFinite(Number(at))) throw new ValidationFailed("Invalid cursor");
+      after = { at: Number(at), id };
+    }
+    const entries = this.trashEntries()
+      .filter((e) => e.workbench_id === workbenchId && this.restorable(e))
+      .sort((a, b) => b.deleted_at! - a.deleted_at! || (a.id < b.id ? 1 : a.id > b.id ? -1 : 0))
+      .filter((e) => !after || e.deleted_at! < after.at || (e.deleted_at === after.at && e.id < after.id));
+    const page = entries.slice(0, limit);
+    const last = page[page.length - 1];
+    return {
+      items: page.map((e) => this.toTrashItem(e)),
+      retention_days: this.trashRetentionDays,
+      next_cursor: entries.length > limit && last ? Buffer.from(`${last.deleted_at}|${last.id}`, "utf8").toString("base64url") : null,
+    };
+  }
+
+  private toTrashItem(e: StoredFolder | StoredFile): TrashItem {
+    const isFile = "folder_id" in e;
+    const parentId = isFile ? e.folder_id : e.parent_id!;
+    const parent = this.folders.get(parentId)!;
+    const parentPath = this.folderPath(parentId);
+    const latest = isFile ? [...this.versions.values()].find((v) => v.file_id === e.id && v.version === e.latest_version) : undefined;
+    return {
+      id: e.id, kind: isFile ? "file" : "folder", workbench_id: e.workbench_id, name: e.name,
+      original_path: (parentPath === "/" ? "" : parentPath) + "/" + e.name,
+      restore_path: parent.deleted ? "/" : parentPath,
+      original_folder_in_trash: parent.deleted,
+      deleted_at: new Date(e.deleted_at!).toISOString(),
+      deleted_by: { id: e.deleted_by!, display_name: this.users.get(e.deleted_by!)?.display_name ?? "Unknown user" },
+      purge_at: new Date(e.purge_at!).toISOString(),
+      latest_version: isFile ? e.latest_version : null,
+      media_type: isFile ? latest?.media_type ?? "application/octet-stream" : null,
+      size: isFile ? latest?.bytes.length ?? 0 : null,
+      file_count: isFile ? null : [...this.files.values()].filter((f) => f.trash_root === e.id).length,
+    };
+  }
+
+  restoreDeletedFile(userId: string, fileId: string, name?: string): File {
+    return this.toFile(this.restoreEntry(userId, "file", fileId, name) as StoredFile);
+  }
+  restoreDeletedFolder(userId: string, folderId: string, name?: string): Folder {
+    return this.toFolder(this.restoreEntry(userId, "folder", folderId, name) as StoredFolder);
+  }
+
+  /**
+   * One Trash entry back with everything deleted with it (same IDs and versions), into its original folder, or the
+   * root when that folder is in the Trash. A taken name is `conflict` with a free `suggested_name`; grants stay revoked.
+   */
+  private restoreEntry(userId: string, kind: "file" | "folder", id: string, name?: string): StoredFolder | StoredFile {
+    if (name !== undefined) validateName(name);
+    // Looked up now, so an entry purged meanwhile is gone; one past its purge time is never restored, purged or not.
+    const e = kind === "file" ? this.files.get(id) : this.folders.get(id);
+    if (!e || !e.deleted) throw new NotFound();
+    this.requireRole(userId, e.workbench_id, ["owner", "editor"]);
+    if (e.trash_root !== e.id || !this.restorable(e)) throw new NotFound();
+    const isFile = "folder_id" in e;
+    const parent = this.folders.get(isFile ? e.folder_id : e.parent_id!)!;
+    const destination = parent.deleted ? this.rootFolderId(e.workbench_id) : parent.id;
+    const finalName = name ?? e.name;
+    const taken = (n: string) => !!(this.childFolder(destination, n) || this.childFile(destination, n));
+    if (taken(finalName)) {
+      let n = 2;
+      while (taken(suggestedName(finalName, n, kind))) n++;
+      const path = this.folderPath(destination);
+      throw new Conflict("conflict", `An item named “${finalName}” already exists in ${path}`, { suggested_name: suggestedName(finalName, n, kind), destination_path: path });
+    }
+    const root = e.id, clear = { deleted: false, deleted_at: undefined, purge_at: undefined, deleted_by: undefined, trash_root: undefined };
+    if (isFile) Object.assign(e, { folder_id: destination, name: finalName });
+    else Object.assign(e, { parent_id: destination, name: finalName });
+    for (const i of [...this.folders.values(), ...this.files.values()]) if (i.trash_root === root) Object.assign(i, clear);
+    return e;
   }
 
   private resolveFilePath(workbenchId: string, path: string, expectedVersion?: number, copying = false): { folderId: string; name: string } {

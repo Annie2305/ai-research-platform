@@ -253,6 +253,7 @@ bucket a lifecycle rule that aborts incomplete multipart uploads (for example af
 | `STORAGE_STAGING_MAX_BYTES`, `STORAGE_STAGING_WORKBENCH_MAX_BYTES` | 2 GiB, 256 MiB | Staging capacity; beyond it small writes get retryable 503 `staging_capacity_exceeded` |
 | `STORAGE_RETENTION_SLA_SECONDS` | 86400 | Staged age that raises the `retention_sla_breached` alert (the fallback, F-05, is still open) |
 | `STORAGE_ORPHAN_GRACE_SECONDS` | 3600 | Age at which an uncommitted upload is an orphan for GC, and a small write's staging reservation is released as stale |
+| `TRASH_RETENTION_DAYS` | 30 | Days a deleted file or folder stays in the Trash, restorable, before the job-worker purges it with all its versions and stored bytes (HC-06; 24-hour days on the database's clock). At least 30 (the Product Owner's policy; startup refuses less). Fixed into each item's deadline when it is deleted, so changing it affects only later deletes |
 | `STORAGE_PACK_INTERVAL_MS` | 10000 | job-worker pass interval |
 
 Set the **same storage values for the API, agent-worker and job-worker**. Every job-worker pass logs a JSON

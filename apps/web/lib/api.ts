@@ -1,7 +1,7 @@
 import type { PlatformComponents } from "@arp/shared-types";
 import type { LibraryConfig } from "./library";
 type ConfigSchemas = PlatformComponents["schemas"];
-import type { AgentRun, AgentRunCancellation, ApiError, Job, ContentUrl, File, FileVersion, Folder, FolderListing, ResourceGrant, Session, TranscriptEntry, User, Workbench, WorkbenchPage } from "@arp/shared-types";
+import type { AgentRun, AgentRunCancellation, ApiError, Job, ContentUrl, File, FileVersion, Folder, FolderListing, ResourceGrant, Session, TranscriptEntry, TrashListing, User, Workbench, WorkbenchPage } from "@arp/shared-types";
 
 /** Typed client for the platform API. Types are generated from platform-api.openapi.yaml (AR-11.5). */
 export class ApiRequestError extends Error {
@@ -72,9 +72,15 @@ export const api = {
     request<File>(`/api/v1/files/${encodeURIComponent(fileId)}`, { method: "PATCH", body: JSON.stringify({ name }) }),
   renameFolder: (folderId: string, name: string) =>
     request<Folder>(`/api/v1/folders/${encodeURIComponent(folderId)}`, { method: "PATCH", body: JSON.stringify({ name }) }),
-  /** Soft delete (PR-5.5): versions are kept. */
+  /** Moves to the Trash (PR-5.5; HC-06): restorable until the entry's `purge_at`. */
   deleteFile: (fileId: string) => request<void>(`/api/v1/files/${encodeURIComponent(fileId)}`, { method: "DELETE" }),
   deleteFolder: (folderId: string) => request<void>(`/api/v1/folders/${encodeURIComponent(folderId)}`, { method: "DELETE" }),
+  /** The workbench's Trash entries, newest first (HC-06). */
+  listTrash: (workbenchId: string, cursor?: string) =>
+    request<TrashListing>(`/api/v1/workbenches/${encodeURIComponent(workbenchId)}/trash?limit=100` + (cursor ? `&cursor=${encodeURIComponent(cursor)}` : "")),
+  /** Restores a Trash entry (same IDs and versions); `name` after a `conflict` (its `details.suggested_name`). */
+  restoreDeleted: (kind: "file" | "folder", id: string, name?: string) =>
+    request<File | Folder>(`/api/v1/${kind === "file" ? "files" : "folders"}/${encodeURIComponent(id)}/restore`, { method: "POST", body: JSON.stringify(name === undefined ? {} : { name }) }),
   copyFile: (fileId: string, destinationWorkbenchId: string, path: string) =>
     request<FileVersion>(`/api/v1/files/${encodeURIComponent(fileId)}/copy`, {
       method: "POST",

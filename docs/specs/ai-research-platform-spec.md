@@ -297,7 +297,7 @@ Use these terms consistently in code, APIs, documentation and UI.
 - **PR-5.2** [C] Logical folders in PostgreSQL are authoritative. S3 prefixes never define structure.
 - **PR-5.3** [P] Rename and move are metadata-only and keep the same file ID.
 - **PR-5.4** [P] Copy creates a new file with a `copied_from` edge. A cross-workbench copy rewrites the bytes into the destination workbench (ADR-004).
-- **PR-5.5** [P] Delete is a soft delete. Versions and lineage are kept.
+- **PR-5.5** [P] Delete moves the file or folder to its workbench's Trash, where it can be restored with its versions and lineage for 30 days. After that it is purged automatically and permanently, with every version and its stored bytes (Product Owner, 2026-12-12; HC-06). Lineage edges and audit events keep their IDs.
 - **PR-5.6** [P] Names are unique among non-deleted siblings.
 - **PR-5.7** [P] The explorer updates through the per-workbench event stream.
 - **PR-5.8** [P] Search matches name and path only.
@@ -660,7 +660,7 @@ The platform HTTP contract implemented by the mock is defined in [simulator-serv
 - Real Underfill Simulator integration, GPU execution, numerical validation (Phase 6 or a separate track).
 - Kubernetes deployment, and the production sandbox runtime and staging mechanism (Phase 6).
 - PDF editing. Image editing.
-- Hard deletion, retention or purge, and pack compaction (F-07 open).
+- Hard deletion on demand, and retention rules other than the Trash. *(The Product Owner's 2026-12-12 decision (HC-06) brought the Trash into the MVP: a 30-day retention, then an automatic permanent purge with pack compaction. F-07 stays open for everything else.)*
 - Deleting or archiving workbenches.
 - Cross-workbench write. Grants on sessions, jobs or configuration.
 - Full-text search.

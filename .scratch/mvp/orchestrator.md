@@ -89,7 +89,7 @@ This brief and the handoff carry the state. If your context grows long, or a ses
 - **Usage limits / sleep:** agents stop on the 5-hour limit or when the Mac sleeps; resume the *same* agent with SendMessage once the limit resets (check the checkout for half-written files first). Keep the Mac on AC power with the lid open.
 - **Codex unavailable** (usage limit): review the change yourself and say so (as for 27's concurrency round).
 - **Look at screenshots** for UI tickets: the testing agent's screenshots caught clipped text the geometry tests missed (HC-09).
-- **Owner files:** `.scratch/ui-healthcheck/tickets.md` has uncommitted Product Owner edits — update individual HC issue files, not that table.
+- **HC table:** `.scratch/ui-healthcheck/tickets.md` was committed on 2026-12-12 at the Product Owner's request; update it together with the HC issue files.
 - **RA-01 is suspended** (2026-12-08); ticket 50's evidence is recorded (2026-12-12). Don't open the phase PR until the Product Owner lifts it and asks for the PR.
 - **Mac sleep:** on battery with the lid closed the Mac goes into maintenance sleep and `caffeinate` can't stop it; timing runs that overlapped a sleep (check `pmset -g log`) don't count. Codex runs also need the Mac awake (two 30 min/2 h timeouts on 2026-12-11).
 - **Fake engines hide real-client bugs:** ticket 50's fractional timeout broke every real `run_python` while all fake-manager tests passed; always have the testing agent run `python-sandbox.test.ts` on the real manager when the job-worker's manager calls change.

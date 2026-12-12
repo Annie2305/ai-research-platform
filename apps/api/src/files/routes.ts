@@ -153,10 +153,30 @@ export function registerFileRoutes(v1: FastifyInstance, files: Files, tokens: Co
     });
     scope.post<{ Body: { workbench_id: string; parent_id?: string; name: string } }>("/folders", { schema: { body: object({ workbench_id: id, parent_id: id, name }, ["workbench_id", "name"]) } }, async (req, reply) => reply.code(201).send(await files.createFolder(req.principal!.id, req.body.workbench_id, req.body.parent_id, req.body.name)));
     scope.patch<D & { Body: { name?: string; parent_id?: string } }>("/folders/:folderId", { schema: { body: object({ name, parent_id: id }) } }, async req => files.updateFolder(req.principal!.id, req.params.folderId, req.body));
-    scope.delete<D>("/folders/:folderId", async (req, reply) => { await files.deleteFolder(req.principal!.id, req.params.folderId); return reply.code(204).send(); });
+    scope.delete<D>("/folders/:folderId", async (req, reply) => {
+      const { grantsRevoked } = await files.deleteFolder(req.principal!.id, req.params.folderId);
+      req.auditDetails = { grants_revoked: grantsRevoked };
+      return reply.code(204).send();
+    });
+    // Trash (HC-06): any member lists it; owners and editors restore an entry (optionally under a new name).
+    // The body is optional (no body, or `{}`, keeps the original name), so it is checked here rather than by a schema.
+    const restoreName = (body: unknown): string | undefined => {
+      if (body === undefined) return undefined; // no body at all; an explicit `null` is not a TrashRestoreInput
+      if (typeof body !== "object" || body === null || Array.isArray(body) || Object.keys(body).some(k => k !== "name")) throw validationFailed("The body may only contain name");
+      const n = (body as { name?: unknown }).name;
+      if (n !== undefined && typeof n !== "string") throw validationFailed("name must be a string");
+      return n;
+    };
+    scope.get<W & { Querystring: { cursor?: string; limit?: string } }>("/workbenches/:workbenchId/trash", { schema: { querystring: object({ cursor: { type: "string", maxLength: 512 }, limit: { type: "string", pattern: "^[0-9]{1,3}$" } }) } }, async req => files.trash(req.principal!.id, req.params.workbenchId, req.query.cursor, req.query.limit === undefined ? undefined : Number(req.query.limit)));
+    scope.post<D & { Body: unknown }>("/folders/:folderId/restore", async req => files.restoreDeletedFolder(req.principal!.id, req.params.folderId, restoreName(req.body)));
+    scope.post<F & { Body: unknown }>("/files/:fileId/restore", async req => files.restoreDeletedFile(req.principal!.id, req.params.fileId, restoreName(req.body)));
     scope.get<F>("/files/:fileId", async req => files.get(req.principal!.id, req.params.fileId));
     scope.patch<F & { Body: { name?: string; folder_id?: string } }>("/files/:fileId", { schema: { body: object({ name, folder_id: id }) } }, async req => files.updateFile(req.principal!.id, req.params.fileId, req.body));
-    scope.delete<F>("/files/:fileId", async (req, reply) => { await files.deleteFile(req.principal!.id, req.params.fileId); return reply.code(204).send(); });
+    scope.delete<F>("/files/:fileId", async (req, reply) => {
+      const { grantsRevoked } = await files.deleteFile(req.principal!.id, req.params.fileId);
+      req.auditDetails = { grants_revoked: grantsRevoked };
+      return reply.code(204).send();
+    });
     scope.get<F>("/files/:fileId/versions", async req => files.versions(req.principal!.id, req.params.fileId));
     scope.put<F & { Body: unknown; Headers: { "if-match": string } }>("/files/:fileId/content", { schema: { headers: { type: "object", required: ["if-match"], properties: { ...idempotencyKeyHeader, "if-match": { type: "string", pattern: '^(?:[1-9][0-9]*|"[1-9][0-9]*")$' } } } } }, async (req, reply) => {
       // Only raw bytes: a multipart body here would be stored as a MIME envelope.

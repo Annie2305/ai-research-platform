@@ -301,10 +301,12 @@ export class SimulationWorker {
     let inputs;
     try {
       const pinned = (await this.o.pool.query<{ name: string; version_id: string; file_id: string; workbench_id: string; sha256: string }>(
-        `SELECT i.input_name AS name, i.file_version_id AS version_id, v.file_id, v.workbench_id, i.sha256 FROM simulation_run_inputs i JOIN file_versions v ON v.id = i.file_version_id
+        `SELECT i.input_name AS name, i.file_version_id AS version_id, v.file_id, v.workbench_id, i.sha256 FROM simulation_run_inputs i LEFT JOIN file_versions v ON v.id = i.file_version_id
          WHERE i.simulation_run_id = $1 ORDER BY i.input_name`, [job.simulation_id])).rows;
       inputs = [];
       for (const p of pinned) {
+        // The purge (HC-06) waits for queued and running jobs, so this only guards that rule.
+        if (!p.version_id) throw new ApiProblem(404, "not_found", `Input ${p.name} was permanently deleted`);
         // Re-authorised for the submitting user exactly as submission authorised it (PR-9.7): this workbench's version,
         // or a grant reaching it from this job's workbench (or to the user). Another route to the same file (a grant to
         // another workbench, membership of the source) doesn't count. Then read, and verified against the pinned SHA-256.

@@ -37,6 +37,7 @@ import { cn } from "@/lib/utils";
 import { DeleteDialog } from "./delete-dialog";
 import { FileSearchControls, FileSearchResults, useFileSearch } from "./file-search";
 import { NameDialog } from "./name-dialog";
+import { TrashDialog } from "./trash-dialog";
 
 /**
  * File Explorer (PR-5.1 to PR-5.6, PR-5.9): the current workbench's logical folder tree, loaded one folder at a time,
@@ -147,6 +148,9 @@ export function FileExplorer({ workbenchId, workbenchName, canWrite, onOpenFile,
   const [sharedFailed, setSharedFailed] = useState(false);
   /** A write succeeded: an open search asks again, whether or not the tree's follow-up listing works. */
   const filesChanged = () => setFilesRevision((n) => n + 1);
+  /** The Trash (HC-06), opened from the button below the tree; every member can open it, owners and editors restore. */
+  const [trashOpen, setTrashOpen] = useState(false);
+  const trashButton = useRef<HTMLButtonElement>(null);
   /** Read after a frame by `focusItem`, so it sees whether results cover the tree now. */
   const searchCovering = useRef(false);
   const search = useFileSearch({
@@ -995,6 +999,30 @@ export function FileExplorer({ workbenchId, workbenchName, canWrite, onOpenFile,
       <FileSearchResults search={search} workbenchName={searchScopeName} liveRoot={liveRoot} />
       </div>
 
+      <div className="flex shrink-0 items-center border-t px-2 py-1">
+        <Button ref={trashButton} variant="ghost" size="sm" onClick={() => setTrashOpen(true)}>
+          <Trash2 aria-hidden />
+          Trash
+        </Button>
+      </div>
+      <TrashDialog
+        open={trashOpen}
+        onOpenChange={setTrashOpen}
+        onCloseAutoFocus={(e) => {
+          // A restored row (and its focused button) is gone, and the Explorer re-renders: focus the opener explicitly.
+          e.preventDefault();
+          trashButton.current?.focus();
+        }}
+        workbenchId={workbenchId}
+        workbenchName={searchScopeName}
+        canWrite={canWrite}
+        onRestored={(text) => {
+          filesChanged();
+          setNotice({ kind: "status", text });
+          void refreshLoaded();
+        }}
+      />
+
       {canWrite && (
         <NameDialog
           open={dialog?.kind === "new-folder"}
@@ -1075,7 +1103,7 @@ export function FileExplorer({ workbenchId, workbenchName, canWrite, onOpenFile,
             filesChanged();
             setSelected(null);
             setExpanded((prev) => new Set([...prev].filter((k) => k !== entry.id)));
-            setNotice({ kind: "status", text: `Deleted ${entry.name}.` });
+            setNotice({ kind: "status", text: `Moved ${entry.name} to the Trash.` });
             await refreshLoaded();
           }}
         />

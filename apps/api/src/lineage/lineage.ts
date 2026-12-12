@@ -188,13 +188,15 @@ export class Lineage {
      */
     const redactInputs = async (visible: { ref: string; e: Entity }[]) => {
       const runs = visible.filter(v => v.ref.startsWith("simulation_run:") || v.ref.startsWith("sandbox_execution:"));
-      const ids = runs.flatMap(v => (v.e.attributes.inputs as { version_id: string }[]).map(i => i.version_id));
-      if (!ids.length) return new Map<string, Record<string, unknown>>();
-      const readable = await readableVersions(this.pool, user, ids, viewer);
+      const ids = runs.flatMap(v => (v.e.attributes.inputs as { version_id: string | null }[]).flatMap(i => i.version_id ? [i.version_id] : []));
+      if (!runs.length) return new Map<string, Record<string, unknown>>();
+      const readable = await readableVersions(this.pool, user, ids, viewer); // empty `ids`: no query
       return new Map(runs.map(v => [v.ref, {
         ...v.e.attributes,
-        inputs: (v.e.attributes.inputs as { name: string; version_id: string; sha256: string }[]).map(i =>
-          readable.has(i.version_id) ? i : { name: i.name, version_id: this.redactedKey(viewer, "file_version", i.version_id), sha256: null }),
+        inputs: (v.e.attributes.inputs as { name: string; version_id: string | null; sha256: string }[]).map(i =>
+          // A purged input (HC-06) keeps only its name.
+          !i.version_id ? { name: i.name, version_id: null, sha256: null }
+            : readable.has(i.version_id) ? i : { name: i.name, version_id: this.redactedKey(viewer, "file_version", i.version_id), sha256: null }),
       }]));
     };
 

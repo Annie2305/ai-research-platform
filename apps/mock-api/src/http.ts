@@ -319,6 +319,25 @@ export function createApiServer(store: Store, config: MockConfig): Server {
     store.deleteFile(userId, params.fileId!);
     res.writeHead(204).end();
   });
+  // Trash (HC-06): listTrash, restoreDeletedFile, restoreDeletedFolder. The body is optional ({} or { name }).
+  r.on("GET", "/api/v1/workbenches/{workbenchId}/trash", ({ res, params, url, userId }) => {
+    const limit = url.searchParams.get("limit");
+    if (limit !== null && !/^[0-9]{1,3}$/.test(limit)) throw new ValidationFailed("limit must be an integer");
+    sendJson(res, 200, store.listTrash(userId, params.workbenchId!, url.searchParams.get("cursor") ?? undefined, limit === null ? undefined : Number(limit)));
+  });
+  const restoreName = async (req: IncomingMessage): Promise<string | undefined> => {
+    const body = await readJson(req); // an empty body reads as {}; an explicit `null` is not a TrashRestoreInput
+    if (typeof body !== "object" || body === null || Array.isArray(body) || Object.keys(body).some((k) => k !== "name")) throw new ValidationFailed("The body may only contain name");
+    const name = (body as { name?: unknown }).name;
+    if (name !== undefined && typeof name !== "string") throw new ValidationFailed("name must be a string");
+    return name;
+  };
+  r.on("POST", "/api/v1/files/{fileId}/restore", async ({ req, res, params, userId }) => {
+    sendJson(res, 200, store.restoreDeletedFile(userId, params.fileId!, await restoreName(req)));
+  });
+  r.on("POST", "/api/v1/folders/{folderId}/restore", async ({ req, res, params, userId }) => {
+    sendJson(res, 200, store.restoreDeletedFolder(userId, params.folderId!, await restoreName(req)));
+  });
   r.on("POST", "/api/v1/files/{fileId}/copy", async ({ req, res, params, userId }) => {
     const fileId = params.fileId!;
     const read = async () => {
@@ -560,8 +579,9 @@ export function createApiServer(store: Store, config: MockConfig): Server {
   });
 
   const handle = wrap(r, store, config);
-  // Expired Idempotency-Key results go on every request, keyed or not.
-  return createServer((req, res) => { idempotency.purge(); return handle(req, res); });
+  // Expired Idempotency-Key results go on every request, keyed or not; so do Trash entries past their purge time
+  // (HC-06: the job-worker's purge), before any route can read them.
+  return createServer((req, res) => { idempotency.purge(); store.purgeExpiredTrash(); return handle(req, res); });
 }
 
 /**
@@ -576,5 +596,6 @@ export function createContentServer(store: Store, config: MockConfig): Server {
     res.writeHead(200, { ...contentOriginHeaders(version.media_type, config.appOrigin), "content-length": String(version.bytes.length) });
     res.end(version.bytes);
   });
-  return createServer(wrap(r, store, config));
+  const handle = wrap(r, store, config);
+  return createServer((req, res) => { store.purgeExpiredTrash(); return handle(req, res); });
 }

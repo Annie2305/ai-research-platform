@@ -6,7 +6,8 @@ import { grantOwnerWorkbench } from "../workbench/grants.ts";
 
 /**
  * Append-only audit events (AR-13.4, ticket 24; `audit_events`, migration 0016). Audited actions: member and role
- * changes, configuration snapshots, catalogue and Library changes, deletes and restores, `run_simulation` (tool and
+ * changes, configuration snapshots, catalogue and Library changes, deletes and restores (including restores from the
+ * Trash, HC-06; the job-worker's purge records `file.purge`/`folder.purge` itself, system actor), `run_simulation` (tool and
  * API), `run_python` (`python.execute`, ticket 27), preview and download token creation, grants (creation and
  * revocation, ticket 25), and every authorisation denial. Sign-in (SSO, F-29) adds its own when it's built.
  *
@@ -69,6 +70,8 @@ export const AUDITED_ROUTES: Readonly<Record<string, AuditedRoute>> = Object.fre
   "POST /api/v1/library/items/:itemId/versions/:version/withdraw": { operation: "withdrawLibraryItemVersion", action: "library.version_withdraw", resource: "library_item" },
   "DELETE /api/v1/folders/:folderId": { operation: "deleteFolder", action: "folder.delete", resource: "folder" },
   "DELETE /api/v1/files/:fileId": { operation: "deleteFile", action: "file.delete", resource: "file" },
+  "POST /api/v1/files/:fileId/restore": { operation: "restoreDeletedFile", action: "file.undelete", resource: "file" },
+  "POST /api/v1/folders/:folderId/restore": { operation: "restoreDeletedFolder", action: "folder.undelete", resource: "folder" },
   "POST /api/v1/files/:fileId/versions/:versionId/restore": { operation: "restoreVersion", action: "file.restore", resource: "file_version" },
   "POST /api/v1/files/:fileId/versions/:versionId/preview-token": { operation: "createPreviewToken", action: "token.preview_create", resource: "file_version" },
   "POST /api/v1/files/:fileId/versions/:versionId/download-link": { operation: "createDownloadLink", action: "token.download_create", resource: "file_version" },
