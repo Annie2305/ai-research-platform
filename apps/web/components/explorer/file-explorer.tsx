@@ -52,7 +52,7 @@ interface Props {
   /** Named in upload progress, so the destination is unambiguous. */
   workbenchName?: string;
   canWrite: boolean;
-  /** Opens a file in the Result Viewer (Enter or double-click on a file). */
+  /** Opens a file in the Result Viewer. */
   onOpenFile?: (file: ApiFile) => void;
   /** Opens a file in the Result Viewer with its version picker (the "Version history" action). */
   onOpenVersions?: (file: ApiFile) => void;
@@ -463,13 +463,17 @@ export function FileExplorer({ workbenchId, workbenchName, canWrite, onOpenFile,
     if (e.defaultPrevented) return;
     const items = [...e.currentTarget.querySelectorAll<HTMLElement>('[role="treeitem"]:not([aria-disabled="true"])')];
     const current = document.activeElement as HTMLElement | null;
+    const select = (next: HTMLElement | undefined | null) => {
+      const entry = entryIndex.current.get(next?.dataset.entryId ?? "");
+      if (!next || !entry) return;
+      e.preventDefault();
+      setSelected(entry);
+      next.focus();
+    };
     // Focus on the tree itself (after the last item was deleted, say): Down/Home go to the first item, Up/End the last.
     if (current === e.currentTarget) {
       const next = e.key === "ArrowDown" || e.key === "Home" ? items[0] : e.key === "ArrowUp" || e.key === "End" ? items.at(-1) : undefined;
-      if (next) {
-        e.preventDefault();
-        next.focus();
-      }
+      select(next);
       return;
     }
     const i = current ? items.indexOf(current) : -1;
@@ -481,9 +485,7 @@ export function FileExplorer({ workbenchId, workbenchName, canWrite, onOpenFile,
     else if (e.key === "End") next = items.at(-1);
     else if (e.key === "ArrowLeft") next = current!.parentElement?.closest<HTMLElement>('[role="treeitem"]');
     else if (e.key === "ArrowRight" && current!.getAttribute("aria-expanded") === "true") next = current!.querySelector<HTMLElement>('[role="treeitem"]');
-    if (!next) return;
-    e.preventDefault();
-    next.focus();
+    select(next);
   };
 
   const openFile = (entry: Entry) => {
@@ -1334,7 +1336,14 @@ function FileItem({
   };
   return (
     <li role="treeitem" data-entry-id={entryId} aria-label={file.name} aria-level={level} aria-selected={selected} tabIndex={tabbable ? 0 : -1} onKeyDown={onKeyDown} className={itemClass} {...drag}>
-      <div onClick={onSelect} onDoubleClick={onOpen} style={indent(level, 18)} className={rowClass(selected, dimmed)}>
+      <div
+        onClick={(e) => {
+          if (e.defaultPrevented || e.detail > 1 || (e.target as Element).closest("button, input, a, [role=button]")) return;
+          onOpen();
+        }}
+        style={indent(level, 18)}
+        className={rowClass(selected, dimmed)}
+      >
         <FileText className="size-4 shrink-0 text-muted-foreground" aria-hidden />
         <span className="min-w-0 flex-1 truncate" title={file.name}>
           {file.name}

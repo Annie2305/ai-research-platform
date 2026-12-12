@@ -306,7 +306,8 @@ export function FileSearchResults({ search, workbenchName, liveRoot }: { search:
             aria-selected={i === active}
             // Focus stays in the search field; the field's aria-activedescendant names the highlighted result.
             onMouseDown={(e) => e.preventDefault()}
-            onClick={() => {
+            onClick={(e) => {
+              if (e.detail > 1) return;
               setActive(i);
               search.open(f);
             }}
