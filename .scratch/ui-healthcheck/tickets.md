@@ -1,6 +1,6 @@
 # UI/UX healthcheck tickets
 
-Source: [2026-11-14 healthcheck report](report.md). One ticket per finding; HC numbers match the report. HC-01–HC-05, HC-07 and HC-08 are complete; HC-06 is filed and not implemented (left as is by the Product Owner, 2026-11-19: recovery/purge policy undecided).
+HC-01–HC-08 originate in the [2026-11-14 healthcheck report](report.md). HC-01–HC-05 and HC-07–HC-11 are complete. HC-09–HC-11 came from the Product Owner’s 2026-11-22 preview feedback. HC-06 is ready for an agent: the Product Owner chose a Trash with a 30-day automatic purge (2026-12-12).
 
 | Ticket | Scope | Severity | Status |
 | --- | --- | --- | --- |
@@ -9,9 +9,12 @@ Source: [2026-11-14 healthcheck report](report.md). One ticket per finding; HC n
 | [HC-03](issues/03-settings-library-draft-protection.md) | Protect unsaved Settings and Library drafts | High | done |
 | [HC-04](issues/04-chat-session-drafts.md) | Preserve unsent chat drafts per workbench and session | High | done |
 | [HC-05](issues/05-upload-feedback.md) | Announce upload activity and per-file outcomes | Medium | done |
-| [HC-06](issues/06-deleted-file-recovery.md) | Define and implement recovery of deleted files and folders | High | needs-triage |
+| [HC-06](issues/06-deleted-file-recovery.md) | Define and implement recovery of deleted files and folders | High | ready-for-agent |
 | [HC-07](issues/07-scoped-file-search.md) | Add scoped filename/path search and file-type filters | Medium | done |
 | [HC-08](issues/08-library-save-footer.md) | Keep Library draft status and save actions visible | Medium | done |
+| [HC-09](issues/09-simplify-chat-composer.md) | Simplify the Chat composer | Medium | done |
+| [HC-10](issues/10-simplify-file-explorer-controls.md) | Remove the Explorer type selector and duplicate Actions button | Medium | done |
+| [HC-11](issues/11-cross-platform-typography.md) | Simplify typography with Linux and Windows fallbacks | Medium | done |
 
 Recommended order (revised 2026-11-14, after HC-04): HC-02 and HC-08 (both done) first, since they don't touch file storage; then Phase 3 (MVP 15–19); then HC-05 and HC-07, then HC-06 (triage its recovery policy against 15's storage first). HC-05, HC-06 and HC-07 wait for Phase 3 because MVP 15 rewrites upload, delete and file search on the real backend, and building them against the mock first would mean doing them twice. Do HC-05 close to MVP 43, which shares upload wording and state. Severity is retained independently of scheduling. HC-03 and HC-08 share draft/discard semantics.
 
