@@ -16,8 +16,10 @@ These are the Git rules for people and agents working in this repo. The Product 
   - `phase-1`: `f3cc263`, the Phase 1 exit evidence.
   - `phase-2`: `6dc279b`, PR #1.
   - `phase-3`: `96cbdeb`, PR #2.
+  - `phase-4`: `eeb37cd`, PR #3.
+  - `phase-5`: `a6734fe`, PR #4.
   - Tag each later phase on its merge commit into `main` after the PR merges, with a one-line message giving the exit and the PR number.
-- **The MVP exit (ticket 29) gets `mvp`.** Before the repository moves into company Git, tag `main` as `v0.1.0-pre-company`.
+- **The MVP exit (ticket 29) gets `mvp`:** on `a6734fe`, PR #4 (2026-12-12), the same commit as `phase-5`. Before the repository moves into company Git, tag `main` as `v0.1.0-pre-company`.
 - **Never move or delete a pushed tag.** If a tag is wrong, add a new one.
 
 ## Commits
