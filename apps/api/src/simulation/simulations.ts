@@ -5,11 +5,13 @@ import type pg from "pg";
 import type { FileVersion, Job, JobError, Simulation } from "@arp/shared-types";
 import { inTransaction } from "../db/pool.ts";
 import { toJsonb } from "../db/jsonb.ts";
-import { ApiProblem, notFound, validationFailed } from "../errors.ts";
+import { AccessDenied, ApiProblem, notFound, validationFailed } from "../errors.ts";
 import { pathSegments } from "../files/files.ts";
 import { isUuid, uuidv7 } from "../ids.ts";
 import { recordEdges } from "../lineage/lineage.ts";
+import { recordAudit } from "../audit/audit.ts";
 import { authorize } from "../workbench/authorization.ts";
+import { grantedFiles, grantReachesFile } from "../workbench/grants.ts";
 import type { SimulatorCapabilities } from "./simulator.ts";
 import type { WorkbenchEvents } from "../events/workbench-events.ts";
 
@@ -42,6 +44,11 @@ export interface SubmitContext {
   idempotencyKey?: string;
   guard?: Guard;
   committed?: () => void;
+  /**
+   * The `run_simulation` tool call's audit details (ticket 24): its `simulation.submit` success event is written in
+   * the transaction that creates the simulation, with the run's request ID. Refusals are recorded by the tool registry.
+   */
+  toolAudit?: { toolId: string; toolCallId: string };
 }
 export type RunSimulationOutcome = "kept_running" | "cancel_requested" | "cancelled" | "not_cancellable";
 
@@ -49,37 +56,62 @@ interface Row {
   id: string; job_id: string; workbench_id: string; status: NonNullable<Simulation["status"]>; progress: number | null; simulator_version: string | null;
   simulator_run_id: string | null; parameters: Record<string, unknown>; output_folder: string; label: string | null; tool_execution_id: string | null;
   initiated_by_user: string; error: JobError | null; failure_code: string | null; agent_run_id: string | null; cancel_requested_at: Date | null;
-  cancel_status: "accepted" | "rejected" | null; attempt: number; submitted_attempt: number | null; lease_until: Date | null; created_at: Date; started_at: Date | null; ended_at: Date | null;
-  inputs: { name: string; version_id: string; sha256: string }[];
+  cancel_status: "accepted" | "rejected" | null; attempt: number; submitted_attempt: number | null; lease_until: Date | null;
+  /** The lease is live on the database's clock (clock_timestamp(); ticket 50), read with the row. */
+  lease_live: boolean; created_at: Date; started_at: Date | null; ended_at: Date | null;
+  /** `file_id`/`workbench_id`: the input version's, to decide whether the viewer may still see it (never returned). */
+  inputs: { name: string; version_id: string; sha256: string; file_id: string; workbench_id: string }[];
 }
 const SELECT = `SELECT s.id, s.job_id, s.workbench_id, j.status, j.progress, s.simulator_version, s.simulator_run_id, s.parameters, s.output_folder, s.label,
     s.tool_execution_id, s.initiated_by_user, j.error, j.failure_code, j.agent_run_id, j.cancel_requested_at, j.cancel_status, j.attempt, j.submitted_attempt, j.lease_until,
+    COALESCE(j.lease_until > clock_timestamp(), false) AS lease_live,
     j.created_at, j.started_at, j.ended_at,
-    COALESCE((SELECT jsonb_agg(jsonb_build_object('name', i.input_name, 'version_id', i.file_version_id, 'sha256', i.sha256) ORDER BY i.input_name)
-              FROM simulation_run_inputs i WHERE i.simulation_run_id = s.id), '[]'::jsonb) AS inputs
+    COALESCE((SELECT jsonb_agg(jsonb_build_object('name', i.input_name, 'version_id', i.file_version_id, 'sha256', i.sha256, 'file_id', v.file_id, 'workbench_id', v.workbench_id) ORDER BY i.input_name)
+              FROM simulation_run_inputs i LEFT JOIN file_versions v ON v.id = i.file_version_id WHERE i.simulation_run_id = s.id), '[]'::jsonb) AS inputs
   FROM simulation_runs s JOIN jobs j ON j.id = s.job_id`;
 
 const iso = (d: Date | null) => d?.toISOString() ?? null;
 const cancelStatus = (r: Pick<Row, "cancel_requested_at" | "cancel_status">) => r.cancel_requested_at ? r.cancel_status ?? "pending" : null;
 
-/** Runs are private to their user (PR-3.2): only that user sees which run and tool execution submitted a simulation. */
-function toSimulation(r: Row, viewer: string): Simulation {
+/**
+ * Runs are private to their user (PR-3.2): only that user sees which run and tool execution submitted a simulation.
+ * `visibleInputs`: the input versions the viewer may see; any other input (another workbench's version no active grant
+ * reaches from this simulation's workbench or the viewer, e.g. after revocation) keeps its name only (ticket 25).
+ */
+function toSimulation(r: Row, viewer: string, visibleInputs: Set<string>): Simulation {
   const own = r.initiated_by_user === viewer;
   return {
     id: r.id, job_id: r.job_id, workbench_id: r.workbench_id, status: r.status, progress: r.progress, simulator_version: r.simulator_version,
-    parameters: r.parameters, inputs: r.inputs, output_folder: r.output_folder, label: r.label,
+    parameters: r.parameters, output_folder: r.output_folder, label: r.label,
+    inputs: r.inputs.map(i => visibleInputs.has(i.version_id) ? { name: i.name, version_id: i.version_id, sha256: i.sha256 } : { name: i.name, version_id: null, sha256: null }),
     agent_run_id: own ? r.agent_run_id : null, tool_execution_id: own ? r.tool_execution_id : null,
     cancel_requested: r.cancel_requested_at !== null, cancel_status: cancelStatus(r), failure_code: r.failure_code, error: r.error,
     created_at: r.created_at.toISOString(), started_at: iso(r.started_at), ended_at: iso(r.ended_at),
   };
 }
-function toJob(r: Row, viewer: string): Job {
+/**
+ * Jobs of either recorded kind (simulation, ticket 22; python_execution, ticket 27), as the jobs routes show them.
+ * Runs are private (PR-3.2): only the job's own user sees its agent run.
+ */
+interface JobRow {
+  job_id: string; workbench_id: string; type: "simulation" | "python_execution"; status: NonNullable<Job["status"]>; progress: number | null; failure_code: string | null;
+  error: JobError | null; agent_run_id: string | null; initiated_by_user: string; cancel_requested_at: Date | null; cancel_status: "accepted" | "rejected" | null;
+  attempt: number; created_at: Date; started_at: Date | null; ended_at: Date | null; simulation_id: string | null; python_execution_id: string | null;
+}
+const JOB_SELECT = `SELECT j.id AS job_id, j.workbench_id, j.type, j.status, j.progress, j.failure_code, j.error, j.agent_run_id, j.created_by_user AS initiated_by_user,
+    j.cancel_requested_at, j.cancel_status, j.attempt, j.created_at, j.started_at, j.ended_at, s.id AS simulation_id, x.id AS python_execution_id
+  FROM jobs j LEFT JOIN simulation_runs s ON s.job_id = j.id LEFT JOIN sandbox_executions x ON x.job_id = j.id`;
+const RECORDED_JOB_TYPES = ["simulation", "python_execution"];
+function toJob(r: JobRow, viewer: string): Job {
   return {
-    id: r.job_id, workbench_id: r.workbench_id, type: "simulation", status: r.status, progress: r.progress, failure_code: r.failure_code, error: r.error,
-    agent_run_id: r.initiated_by_user === viewer ? r.agent_run_id : null, simulation_id: r.id, cancel_requested: r.cancel_requested_at !== null,
-    cancel_status: cancelStatus(r), attempt: r.attempt, created_at: r.created_at.toISOString(), started_at: iso(r.started_at), ended_at: iso(r.ended_at),
+    id: r.job_id, workbench_id: r.workbench_id, type: r.type, status: r.status, progress: r.progress, failure_code: r.failure_code, error: r.error,
+    agent_run_id: r.initiated_by_user === viewer ? r.agent_run_id : null, simulation_id: r.simulation_id, python_execution_id: r.python_execution_id,
+    cancel_requested: r.cancel_requested_at !== null, cancel_status: cancelStatus(r), attempt: r.attempt,
+    created_at: r.created_at.toISOString(), started_at: iso(r.started_at), ended_at: iso(r.ended_at),
   };
 }
+/** A simulation's row as its job. */
+const simulationJob = (r: Row): JobRow => ({ ...r, type: "simulation", simulation_id: r.id, python_execution_id: null });
 
 const ajv = new Ajv2020({ strict: false, allErrors: true, validateFormats: false });
 const validators = new Map<string, ReturnType<typeof ajv.compile>>();
@@ -125,13 +157,22 @@ export class Simulations {
     return r;
   }
 
+  /** The simulation as `user` may see it: inputs from another workbench only while a grant still reaches them. */
+  private async shown(user: string, r: Row, db: Db = this.pool): Promise<Simulation> {
+    const foreign = r.inputs.filter(i => i.workbench_id !== r.workbench_id);
+    // A purged input (HC-06) has no version, file or workbench any more: it is shown by name only.
+    const granted = await grantedFiles(db, user, [...new Set(foreign.flatMap(i => i.file_id ? [i.file_id] : []))], r.workbench_id);
+    return toSimulation(r, user, new Set(r.inputs.filter(i => i.workbench_id === r.workbench_id || granted.has(i.file_id)).map(i => i.version_id)));
+  }
+
   /** Access check of submitSimulation without the effect (an Idempotency-Key replay runs it first). */
   async authorizeSubmit(user: string, workbenchId: string): Promise<void> {
     await authorize(this.pool, user, workbenchId, "simulation.submit");
   }
 
   async submit(user: string, input: SubmitSimulationInput, context: SubmitContext = {}): Promise<Simulation> {
-    const wb = input.workbenchId;
+    // Compared as text with database IDs below: one spelling, the database's.
+    const wb = typeof input.workbenchId === "string" ? input.workbenchId.toLowerCase() : input.workbenchId;
     await authorize(this.pool, user, wb, "simulation.submit");
     if (!Array.isArray(input.inputs) || input.inputs.length === 0) throw validationFailed("At least one input is required", { field: "inputs" });
     if (!input.parameters || typeof input.parameters !== "object" || Array.isArray(input.parameters)) throw validationFailed("parameters must be an object", { field: "parameters" });
@@ -157,20 +198,27 @@ export class Simulations {
     const fields = { workbench_id: wb, inputs: input.inputs, parameters: input.parameters, output_folder: input.outputFolder ?? null, label: input.label ?? null };
     const secret = this.options.idempotencySecret ?? "arp-simulation-idempotency";
     const requestFields = Object.fromEntries(Object.entries(fields).map(([k, v]) => [k, createHmac("sha256", secret).update(`${scopedKey}\u0000${k}\u0000${canonicalJson(v)}`).digest("hex")]));
+    let runRequestId: string | null = null;
     const row = await inTransaction(this.pool, async tx => {
       await authorize(tx, user, wb, "simulation.submit");
       // D-06: a run whose cancellation was requested submits nothing more, so cancelling it with
       // `cancel_simulations` sees every simulation it submitted (the cancel holds this row while it lists them).
       if (context.agentRunId) {
-        const run = (await tx.query<{ cancel_requested_at: Date | null; status: string }>("SELECT cancel_requested_at, status FROM agent_runs WHERE id=$1 FOR SHARE", [context.agentRunId])).rows[0];
+        const run = (await tx.query<{ cancel_requested_at: Date | null; status: string; request_id: string | null }>("SELECT cancel_requested_at, status, request_id FROM agent_runs WHERE id=$1 FOR SHARE", [context.agentRunId])).rows[0];
         if (!run || run.cancel_requested_at || run.status !== "running") throw new ApiProblem(409, "run_terminal", "The agent run was cancelled; the simulation wasn't submitted");
+        runRequestId = run.request_id; // a tool's job carries its run's request ID (worker denials, ticket 24)
       }
       const pinned: { name: string; version_id: string; sha256: string; size: number; media_type: string }[] = [];
       for (const i of input.inputs) {
         // Exact versions of this workbench's files (PR-7.2); a deleted file's version stays usable by ID, like read_file.
-        const v = isUuid(i.version_id) ? (await tx.query<{ id: string; sha256: string; size: number; media_type: string; workbench_id: string }>(
-          "SELECT id, sha256, size, media_type, workbench_id FROM file_versions WHERE id=$1", [i.version_id])).rows[0] : undefined;
-        if (!v || v.workbench_id !== wb) throw new ApiProblem(404, "not_found", `Input ${i.name}: no such file version in this workbench`, { field: "inputs", input: i.name });
+        // Another workbench's version only when a grant to this workbench or the user reaches its live file (PR-9.4);
+        // the job-worker re-checks it when the job starts (`access_revoked`, PR-9.7).
+        const v = isUuid(i.version_id) ? (await tx.query<{ id: string; file_id: string; sha256: string; size: number; media_type: string; workbench_id: string }>(
+          "SELECT id, file_id, sha256, size, media_type, workbench_id FROM file_versions WHERE id=$1", [i.version_id])).rows[0] : undefined;
+        const missing = `Input ${i.name}: no such file version in this workbench`, details = { field: "inputs", input: i.name };
+        if (!v) throw new ApiProblem(404, "not_found", missing, details);
+        // Another workbench's version no grant reaches: an authorisation denial (audited as one), still 404 to the caller.
+        if (v.workbench_id !== wb && !await grantReachesFile(tx, user, v.file_id, wb)) throw new AccessDenied(404, v.workbench_id, "workbench.read", missing, details);
         const spec = accepted.get(i.name)!;
         if (spec.max_bytes !== undefined && v.size > spec.max_bytes) throw validationFailed(`Input ${i.name} is larger than the simulator accepts (${spec.max_bytes} bytes)`, { field: "inputs", input: i.name });
         if (spec.media_types.length && !spec.media_types.includes(v.media_type)) throw validationFailed(`Input ${i.name} must be ${spec.media_types.join(" or ")}, not ${v.media_type}`, { field: "inputs", input: i.name });
@@ -179,7 +227,7 @@ export class Simulations {
       await context.guard?.(tx);
       if (scopedKey) {
         // An expired key may be used again (24 h, like the wrapper's results).
-        await tx.query("UPDATE jobs SET idempotency_key = NULL, idempotency_expires_at = NULL WHERE idempotency_key = $1 AND idempotency_expires_at <= now()", [scopedKey]);
+        await tx.query("UPDATE jobs SET idempotency_key = NULL, idempotency_expires_at = NULL WHERE idempotency_key = $1 AND idempotency_expires_at <= clock_timestamp()", [scopedKey]);
         // A first request that committed but crashed before its result was stored: answer with its simulation.
         const earlier = (await tx.query<{ id: string; workbench_id: string; request_fields: Record<string, string> | null }>(
           `SELECT s.id, s.workbench_id, j.payload->'request_fields' AS request_fields FROM jobs j JOIN simulation_runs s ON s.job_id = j.id
@@ -195,8 +243,8 @@ export class Simulations {
       }
       try {
         await tx.query(`INSERT INTO jobs(id, workbench_id, type, status, payload, max_attempts, created_by_user, agent_run_id, tool_execution_id, request_id, idempotency_key, idempotency_expires_at)
-          VALUES ($1, $2, 'simulation', 'queued', $3::jsonb, $4, $5, $6, $7, $8, $9, CASE WHEN $9::text IS NULL THEN NULL ELSE now() + make_interval(secs => $10) END)`,
-        [jobId, wb, JSON.stringify({ simulation_id: id, ...(scopedKey ? { request_fields: requestFields } : {}) }), this.options.maxAttempts ?? 3, user, context.agentRunId ?? null, context.toolExecutionId ?? null, context.requestId ?? null, scopedKey, IDEMPOTENCY_KEY_TTL_SECONDS]);
+          VALUES ($1, $2, 'simulation', 'queued', $3::jsonb, $4, $5, $6, $7, $8, $9, CASE WHEN $9::text IS NULL THEN NULL ELSE clock_timestamp() + make_interval(secs => $10) END)`,
+        [jobId, wb, JSON.stringify({ simulation_id: id, ...(scopedKey ? { request_fields: requestFields } : {}) }), this.options.maxAttempts ?? 3, user, context.agentRunId ?? null, context.toolExecutionId ?? null, context.requestId ?? runRequestId, scopedKey, IDEMPOTENCY_KEY_TTL_SECONDS]);
       } catch (e) {
         // Another transaction with the same key committed first (the unique constraint caught it).
         if ((e as { code?: string }).code === "23505") throw new ApiProblem(409, "idempotency_request_in_progress", "A request with this Idempotency-Key is still running", undefined, true);
@@ -213,14 +261,20 @@ export class Simulations {
         ...pinned.map(p => ({ sourceType: "simulation_run" as const, sourceId: id, relation: "used" as const, targetType: "file_version" as const, targetId: p.version_id, workbenchId: wb })),
         ...(context.toolExecutionId ? [{ sourceType: "tool_execution" as const, sourceId: context.toolExecutionId, relation: "invoked" as const, targetType: "simulation_run" as const, targetId: id, workbenchId: wb }] : []),
       ]);
+      if (context.toolAudit) {
+        await recordAudit(tx, {
+          actorUserId: user, actorKind: "agent_run", action: "simulation.submit", outcome: "success", workbenchId: wb, resourceType: "simulation", resourceId: id,
+          requestId: runRequestId, details: { tool_id: context.toolAudit.toolId, tool_call_id: context.toolAudit.toolCallId, ...(context.agentRunId ? { agent_run_id: context.agentRunId } : {}) },
+        });
+      }
       return (await this.row(tx, id))!;
     });
     context.committed?.();
-    return toSimulation(row, user);
+    return this.shown(user, row);
   }
 
   async get(user: string, id: string, workbenchId?: string): Promise<Simulation> {
-    return toSimulation(await this.readable(user, id, "simulation", workbenchId), user);
+    return this.shown(user, await this.readable(user, id, "simulation", workbenchId));
   }
 
   /** The committed output versions, once the simulation has succeeded. */
@@ -238,19 +292,23 @@ export class Simulations {
     };
   }
 
+  /** Any recorded job (simulation or Python execution) the caller can read. */
   async getJob(user: string, jobId: string): Promise<Job> {
-    return toJob(await this.readable(user, jobId, "job"), user);
+    const r = isUuid(jobId) ? (await this.pool.query<JobRow>(`${JOB_SELECT} WHERE j.id = $1 AND j.type = ANY($2::text[])`, [jobId.toLowerCase(), RECORDED_JOB_TYPES])).rows[0] : undefined;
+    if (!r) throw notFound();
+    await authorize(this.pool, user, r.workbench_id, "workbench.read");
+    return toJob(r, user);
   }
 
   /** Newest first, at most 200; `cursor` is the last job ID of the previous page. */
   async listJobs(user: string, workbenchId: string, filter: { type?: string; agentRunId?: string; cursor?: string } = {}): Promise<Job[]> {
     await authorize(this.pool, user, workbenchId, "workbench.read");
-    if (filter.type !== undefined && filter.type !== "simulation") return []; // only simulation jobs are recorded as jobs so far
+    if (filter.type !== undefined && !RECORDED_JOB_TYPES.includes(filter.type)) return []; // only simulation and Python jobs are recorded as jobs so far
     if (filter.agentRunId !== undefined && !isUuid(filter.agentRunId)) throw validationFailed("agent_run_id must be a UUID", { field: "agent_run_id" });
     if (filter.cursor !== undefined && !isUuid(filter.cursor)) throw validationFailed("cursor is not valid", { field: "cursor" });
-    const params: unknown[] = [workbenchId];
-    let where = "s.workbench_id = $1";
-    if (filter.agentRunId) { params.push(filter.agentRunId, user); where += ` AND j.agent_run_id = $${params.length - 1} AND s.initiated_by_user = $${params.length}`; }
+    const params: unknown[] = [workbenchId, filter.type ? [filter.type] : RECORDED_JOB_TYPES];
+    let where = "j.workbench_id = $1 AND j.type = ANY($2::text[])";
+    if (filter.agentRunId) { params.push(filter.agentRunId, user); where += ` AND j.agent_run_id = $${params.length - 1} AND j.created_by_user = $${params.length}`; }
     if (filter.cursor) {
       // Resolved inside this workbench only: an unknown and another workbench's job are the same invalid cursor.
       const known = await this.pool.query("SELECT 1 FROM jobs WHERE id = $1 AND workbench_id = $2", [filter.cursor, workbenchId]);
@@ -258,7 +316,7 @@ export class Simulations {
       params.push(filter.cursor);
       where += ` AND (j.created_at, j.id) < (SELECT created_at, id FROM jobs WHERE id = $${params.length} AND workbench_id = $1)`;
     }
-    const rows = (await this.pool.query<Row>(`${SELECT} WHERE ${where} ORDER BY j.created_at DESC, j.id DESC LIMIT 200`, params)).rows;
+    const rows = (await this.pool.query<JobRow>(`${JOB_SELECT} WHERE ${where} ORDER BY j.created_at DESC, j.id DESC LIMIT 200`, params)).rows;
     return rows.map(r => toJob(r, user));
   }
 
@@ -270,13 +328,13 @@ export class Simulations {
   async cancelJob(user: string, jobId: string): Promise<Job> {
     const r = await this.cancelRow(user, jobId);
     await this.announce([r]);
-    return toJob(r, user);
+    return toJob(simulationJob(r), user);
   }
   async cancel(user: string, simulationId: string): Promise<Simulation> {
     const r = await this.readable(user, simulationId);
     const after = await this.cancelRow(user, r.job_id);
     await this.announce([after]);
-    return toSimulation(after, user);
+    return this.shown(user, after);
   }
   /** A job the API itself cancelled (before the simulator had it) is published like the job-worker's terminal states. */
   private async announce(rows: Pick<Row, "id" | "job_id" | "workbench_id" | "status" | "progress">[]) {
@@ -301,7 +359,8 @@ export class Simulations {
       if (!r) throw notFound();
       await authorize(tx, user, r.workbench_id, "simulation.submit");
       if ((TERMINAL_JOB_STATUSES as readonly string[]).includes(r.status)) throw new ApiProblem(409, "run_terminal", "The simulation has already finished");
-      const submitting = r.lease_until !== null && r.lease_until.getTime() > Date.now();
+      // Read under the row lock (`row(..., true)`), on the database's clock (ticket 50).
+      const submitting = r.lease_live;
       // A job whose current attempt was never sent (a new job, or a retry not yet submitted) ends here. After a send
       // whose outcome is unknown the simulator may have a run, so the request is recorded and the job-worker
       // resubmits with the same key to learn it, then cancels it.

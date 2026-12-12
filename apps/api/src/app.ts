@@ -4,7 +4,7 @@ import type { Queue } from "bullmq";
 import Fastify, { type FastifyError, type FastifyInstance, type FastifyRequest, type FastifyServerOptions } from "fastify";
 import type { Redis } from "ioredis";
 import type pg from "pg";
-import type { User } from "@arp/shared-types";
+import type { Role, User } from "@arp/shared-types";
 import type { AgentRunJob } from "./agent/redis.ts";
 import { AgentConfigs, etagOf, type SnapshotInput } from "./agent-config/agent-config.ts";
 import { Files } from "./files/files.ts";
@@ -21,13 +21,18 @@ import { Catalog } from "./catalog/catalog.ts";
 import type { ModelPolicy } from "./catalog/model-policy.ts";
 import { Chat } from "./chat/chat.ts";
 import { streamRunEvents } from "./chat/run-events.ts";
-import { ApiProblem, envelope, validationFailed } from "./errors.ts";
+import { ApiProblem, envelope, isDenial, validationFailed } from "./errors.ts";
 import type { Authenticator, Principal } from "./identity/dev-auth.ts";
 import { Workbenches } from "./workbench/workbenches.ts";
+import { Members } from "./workbench/members.ts";
+import { Grants, type GrantInput } from "./workbench/grants.ts";
+import { isUuid } from "./ids.ts";
+import { registerAuditHook } from "./audit/audit.ts";
 import { Idempotency, idempotencyHeaders, idempotencySecret, jsonOperation, sendIdempotent } from "./idempotency/idempotency.ts";
 import { Simulations } from "./simulation/simulations.ts";
 import { registerSimulationRoutes } from "./simulation/routes.ts";
 import { WorkbenchEvents } from "./events/workbench-events.ts";
+import { jobControlChannel, PythonExecutions, requestRunPythonCancel } from "./python/executions.ts";
 
 declare module "fastify" {
   interface FastifyRequest {
@@ -119,7 +124,11 @@ export function buildApp({ pool, redis, agentQueue, authenticate, modelPolicy, l
     reply.header("cache-control", "no-store");
   });
 
+  // Audit events (AR-13.4, ticket 24): audited operations and authorisation denials, recorded before the response.
+  registerAuditHook(app, pool);
+
   app.setErrorHandler((err: FastifyError | ApiProblem, req, reply) => {
+    if (isDenial(err)) req.auditDenial = err;
     if (err instanceof ApiProblem) {
       const body = envelope(err.code, err.message, req.id, err.details);
       return reply.status(err.status).send(err.retryable === undefined ? body : { ...body, retryable: err.retryable });
@@ -153,7 +162,7 @@ export function buildApp({ pool, redis, agentQueue, authenticate, modelPolicy, l
   // Single-use download links carry their own authority (the token), so this route sits outside the authenticated
   // v1 scope; redemption re-authorises the token's user (ADR-009, I-6).
   app.get<{ Params: { token: string } }>("/api/v1/downloads/:token", async (req, reply) => {
-    const read = await tokens.redeemDownload(req.params.token);
+    const read = await tokens.redeemDownload(req.params.token, req.id);
     reply.raw.setHeader("x-request-id", req.id);
     reply.hijack();
     sendFileBytesAsAttachment(reply.raw, read.bytes, read.version.media_type!, read.file.name!, read.version.sha256!);
@@ -168,9 +177,14 @@ export function buildApp({ pool, redis, agentQueue, authenticate, modelPolicy, l
       registerFileRoutes(v1, files, tokens, idempotency);
       registerLineageRoutes(v1, new Lineage(pool, lineageRedactionKey));
       registerRoutes(v1, new Workbenches(pool), idempotency);
+      registerMemberRoutes(v1, new Members(pool));
+      registerGrantRoutes(v1, new Grants(pool), idempotency);
       const simulations = new Simulations(pool, { events: new WorkbenchEvents(redis), idempotencySecret: idempotency.secret });
+      const python = new PythonExecutions(pool, { events: new WorkbenchEvents(redis), redis });
       registerChatRoutes(v1, new Chat(pool, agentQueue, redis, modelPolicy, libraryCaps), redis, idempotency, simulations);
-      registerSimulationRoutes(v1, simulations, idempotency, { pool, redis });
+      registerSimulationRoutes(v1, simulations, idempotency, { pool, redis, python });
+      // Python executions (ticket 27, ADR-015): the record with its code, for members of its workbench.
+      v1.get<{ Params: { executionId: string } }>("/python-executions/:executionId", async (req) => python.get(me(req).id, req.params.executionId));
       registerCatalogRoutes(v1, new Catalog(pool, modelPolicy));
       registerAgentConfigRoutes(v1, new AgentConfigs(pool, modelPolicy, libraryCaps));
       registerLibraryRoutes(v1, new Library(pool, libraryCaps), new AgentConfigs(pool, modelPolicy, libraryCaps));
@@ -239,6 +253,37 @@ function registerRoutes(v1: FastifyInstance, workbenches: Workbenches, idempoten
     },
     async (req) => workbenches.update(me(req).id, req.params.workbenchId, req.body),
   );
+}
+
+/** Workbench membership (contract tag `members`, ticket 24). Owners manage members; the last owner stays (PR-1.5).
+ * `Members` records these routes' audit events itself, the success inside the change's transaction. */
+function registerMemberRoutes(v1: FastifyInstance, members: Members) {
+  type P = { workbenchId: string };
+  type PU = P & { userId: string };
+  const role = { type: "string", enum: ["owner", "editor", "viewer"] } as const;
+  v1.get<{ Params: P }>("/workbenches/:workbenchId/members", async (req) => members.list(me(req).id, req.params.workbenchId));
+  v1.post<{ Params: P; Body: { user_id: string; role: Role } }>(
+    "/workbenches/:workbenchId/members",
+    { schema: { body: { type: "object", required: ["user_id", "role"], additionalProperties: false, properties: { user_id: { type: "string" }, role } } } },
+    async (req, reply) => {
+      req.auditRecorded = true;
+      const change = await members.add(me(req).id, req.params.workbenchId, req.body.user_id, req.body.role, { requestId: req.id });
+      return reply.status(201).send(change.member);
+    },
+  );
+  v1.patch<{ Params: PU; Body: { role: Role } }>(
+    "/workbenches/:workbenchId/members/:userId",
+    { schema: { body: { type: "object", required: ["role"], additionalProperties: false, properties: { role } } } },
+    async (req) => {
+      req.auditRecorded = true;
+      return (await members.changeRole(me(req).id, req.params.workbenchId, req.params.userId, req.body.role, { requestId: req.id })).member;
+    },
+  );
+  v1.delete<{ Params: PU }>("/workbenches/:workbenchId/members/:userId", async (req, reply) => {
+    req.auditRecorded = true;
+    await members.remove(me(req).id, req.params.workbenchId, req.params.userId, { requestId: req.id });
+    return reply.status(204).send();
+  });
 }
 
 const limitOf = (raw: string | undefined) => {
@@ -346,8 +391,14 @@ function registerChatRoutes(v1: FastifyInstance, chat: Chat, redis: Redis, idemp
       }
       let outcomes: Awaited<ReturnType<Simulations["forRunCancel"]>> = [];
       const stop = (body as { cancel_simulations?: boolean } | undefined)?.cancel_simulations === true;
-      const run = await chat.cancelRun(me(req).id, req.params.runId, async (tx) => { outcomes = await simulations.forRunCancel(me(req).id, req.params.runId, stop, tx); });
+      // ADR-022: the run's Python jobs are asked to stop in the same transaction (the tool asks too when it sees the cancel).
+      let pythonJobs: string[] = [];
+      const run = await chat.cancelRun(me(req).id, req.params.runId, async (tx) => {
+        outcomes = await simulations.forRunCancel(me(req).id, req.params.runId, stop, tx);
+        pythonJobs = await requestRunPythonCancel(tx, req.params.runId);
+      });
       await simulations.announceCancelled(outcomes);
+      for (const job of pythonJobs) await redis.publish(jobControlChannel(job), "cancel").catch(() => undefined);
       return reply.status(202).send({ ...run, simulations: outcomes });
     },
   );
@@ -466,11 +517,11 @@ export function buildContentApp({ pool, storage, content = DEFAULT_CONTENT_CONFI
   app.get<{ Params: { token: string } }>("/p/:token", async (req, reply) => {
     reply.hijack();
     try {
-      await tokens.servePreview(req.params.token, reply.raw);
+      await tokens.servePreview(req.params.token, reply.raw, req.id);
     } catch (e) {
       const status = e instanceof ApiProblem && e.status < 500 ? 404 : 500;
       if (status === 500) req.log.error({ err: e }, "content origin error");
-      reply.raw.writeHead(status, { "content-type": "application/json", "cache-control": "no-store", "x-content-type-options": "nosniff" });
+      reply.raw.writeHead(status, { "content-type": "application/json", "cache-control": "no-store", "x-content-type-options": "nosniff", "x-request-id": req.id });
       reply.raw.end(JSON.stringify(envelope(status === 404 ? "not_found" : "internal", status === 404 ? "Not found" : "Internal error", req.id)));
     }
   });
@@ -478,12 +529,57 @@ export function buildContentApp({ pool, storage, content = DEFAULT_CONTENT_CONFI
 }
 
 function registerLineageRoutes(v1: FastifyInstance, lineage: Lineage) {
-  const depth = { type: "object", additionalProperties: false, properties: { depth: { type: "string", pattern: "^(10|[1-9])$" } } } as const;
-  type Q = { Querystring: { depth?: string } };
+  // `workbench_id`: the viewer workbench, which scopes redacted keys (ADR-020; default: the root's workbench).
+  const depth = { type: "object", additionalProperties: false, properties: { depth: { type: "string", pattern: "^(10|[1-9])$" }, workbench_id: { type: "string" } } } as const;
+  type Q = { Querystring: { depth?: string; workbench_id?: string } };
   v1.get<{ Params: { versionId: string } } & Q>("/lineage/files/:versionId", { schema: { querystring: depth } }, async (req) =>
-    lineage.fileVersion(me(req).id, req.params.versionId, Number(req.query.depth ?? 3)));
+    lineage.fileVersion(me(req).id, req.params.versionId, Number(req.query.depth ?? 3), req.query.workbench_id));
   v1.get<{ Params: { runId: string } } & Q>("/lineage/agent-runs/:runId", { schema: { querystring: depth } }, async (req) =>
-    lineage.agentRun(me(req).id, req.params.runId, Number(req.query.depth ?? 3)));
+    lineage.agentRun(me(req).id, req.params.runId, Number(req.query.depth ?? 3), req.query.workbench_id));
   v1.get<{ Params: { runId: string } } & Q>("/lineage/simulations/:runId", { schema: { querystring: depth } }, async (req) =>
-    lineage.simulation(me(req).id, req.params.runId, Number(req.query.depth ?? 3)));
+    lineage.simulation(me(req).id, req.params.runId, Number(req.query.depth ?? 3), req.query.workbench_id));
+  v1.get<{ Params: { executionId: string } } & Q>("/lineage/python-executions/:executionId", { schema: { querystring: depth } }, async (req) =>
+    lineage.pythonExecution(me(req).id, req.params.executionId, Number(req.query.depth ?? 3), req.query.workbench_id));
+}
+
+/**
+ * Read-only resource grants (contract tag `grants`, ADR-009; ticket 25). Owners of the resource's workbench create
+ * and revoke them; createGrant honours Idempotency-Key. Audited through `AUDITED_ROUTES` (`grant.create`, `grant.revoke`).
+ */
+function registerGrantRoutes(v1: FastifyInstance, grants: Grants, idempotency: Idempotency) {
+  const uuid = { type: "string" } as const;
+  v1.get<{ Querystring: { owner_workbench_id?: string; grantee_workbench_id?: string; reaching_workbench_id?: string; covering?: string; include_revoked?: string } }>(
+    "/resource-grants",
+    { schema: { querystring: { type: "object", additionalProperties: false, properties: { owner_workbench_id: uuid, grantee_workbench_id: uuid, reaching_workbench_id: uuid, covering: uuid, include_revoked: { type: "string", enum: ["true", "false"] } } } } },
+    async (req) => grants.list(me(req).id, {
+      owner_workbench_id: req.query.owner_workbench_id, grantee_workbench_id: req.query.grantee_workbench_id,
+      reaching_workbench_id: req.query.reaching_workbench_id, covering: req.query.covering, include_revoked: req.query.include_revoked === "true",
+    }),
+  );
+  v1.post<{ Body: GrantInput }>(
+    "/resource-grants",
+    {
+      schema: {
+        headers: idempotencyHeaders,
+        body: {
+          type: "object", additionalProperties: false, required: ["resource_type", "resource_id", "grantee_type", "grantee_id", "permission"],
+          properties: { resource_type: { type: "string", enum: ["file", "folder"] }, resource_id: uuid, grantee_type: { type: "string", enum: ["user", "workbench"] }, grantee_id: uuid, permission: { type: "string", enum: ["read"] } },
+        },
+      },
+    },
+    async (req, reply) => {
+      const { resource_type, resource_id, grantee_type, grantee_id, permission } = req.body;
+      if (!isUuid(resource_id) || !isUuid(grantee_id)) throw validationFailed("resource_id and grantee_id must be IDs", { field: isUuid(resource_id) ? "grantee_id" : "resource_id" });
+      req.auditDetails = { resource_type, resource_id, grantee_type, grantee_id };
+      return sendIdempotent(idempotency, req, reply, jsonOperation(
+        "createGrant", 201, { resource_type, resource_id, grantee_type, grantee_id, permission }, { resource_type, resource_id },
+        (target) => grants.authorizeCreate(me(req).id, String(target.resource_type), String(target.resource_id)),
+        ({ guard }) => grants.create(me(req).id, req.body, guard),
+      ));
+    },
+  );
+  v1.delete<{ Params: { grantId: string } }>("/resource-grants/:grantId", async (req, reply) => {
+    await grants.revoke(me(req).id, req.params.grantId);
+    return reply.status(204).send();
+  });
 }

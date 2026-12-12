@@ -43,7 +43,10 @@ export class MockSimulations {
     return s;
   }
   private view(s: Stored, userId: string): Simulation {
-    return s.ownerId === userId ? structuredClone(s.sim) : { ...structuredClone(s.sim), agent_run_id: null, tool_execution_id: null };
+    const sim = structuredClone(s.sim);
+    // An input whose version the Trash purge removed keeps its name only, as on the API (HC-06).
+    sim.inputs = sim.inputs?.map((i) => (i.version_id && this.deps.version(sim.workbench_id!, i.version_id) ? i : { name: i.name, version_id: null, sha256: null }));
+    return s.ownerId === userId ? sim : { ...sim, agent_run_id: null, tool_execution_id: null };
   }
   private job(s: Stored, userId: string): Job {
     const v = this.view(s, userId);
@@ -52,6 +55,15 @@ export class MockSimulations {
       error: v.error ?? null, agent_run_id: v.agent_run_id ?? null, simulation_id: v.id!, cancel_requested: !!v.cancel_requested, cancel_status: v.cancel_status ?? null,
       attempt: 1, created_at: v.created_at!, started_at: v.started_at ?? null, ended_at: v.ended_at ?? null,
     };
+  }
+
+  /** Input versions of queued or running simulations: the Trash purge leaves them until the run ends (HC-06). */
+  pinnedVersionIds(): Set<string> {
+    const ids = new Set<string>();
+    for (const s of this.sims.values()) {
+      if (s.sim.status === "queued" || s.sim.status === "running") for (const i of s.sim.inputs ?? []) if (i.version_id) ids.add(i.version_id);
+    }
+    return ids;
   }
 
   assertCanSubmit(userId: string, workbenchId: string): void {
@@ -134,7 +146,9 @@ export class MockSimulations {
   results(userId: string, id: string) {
     const s = this.readable(userId, id);
     if (s.sim.status !== "succeeded" || !s.output) throw new Conflict("conflict", `The simulation hasn't succeeded (status ${s.sim.status})`);
-    return { simulation_id: s.sim.id!, simulator_version: s.sim.simulator_version ?? null, outputs: [{ ...s.output, provenance: { kind: "simulation_run", ref: s.sim.id!, user_id: s.ownerId } }] };
+    // A purged output version is gone from the results, as on the API (HC-06).
+    const outputs = this.deps.version(s.sim.workbench_id!, s.output.id) ? [{ ...s.output, provenance: { kind: "simulation_run", ref: s.sim.id!, user_id: s.ownerId } }] : [];
+    return { simulation_id: s.sim.id!, simulator_version: s.sim.simulator_version ?? null, outputs };
   }
 
   /** The job cancel path: a cancellable simulation ends `cancelled`; one that refuses is `not_cancellable`. */

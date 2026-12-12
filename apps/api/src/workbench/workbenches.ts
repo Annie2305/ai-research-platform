@@ -93,7 +93,10 @@ export class Workbenches {
   async update(userId: string, workbenchId: string, patch: { name?: string | undefined; settings?: Record<string, unknown> | undefined }): Promise<Workbench> {
     const name = patch.name === undefined ? null : displayName(patch.name);
     const settings = patch.settings === undefined ? null : JSON.stringify(patch.settings);
+    if (!isUuid(workbenchId)) throw notFound();
     return inTransaction(this.pool, async (tx) => {
+      // Under the workbench row lock membership changes take, so a concurrent demotion can't be overtaken (ticket 24).
+      await tx.query("SELECT id FROM workbenches WHERE id=$1 FOR UPDATE", [workbenchId]);
       await authorize(tx, userId, workbenchId, "workbench.update");
       await tx.query(
         `UPDATE workbenches SET name = COALESCE($2, name), settings = COALESCE($3::jsonb, settings), updated_at = now() WHERE id = $1`,

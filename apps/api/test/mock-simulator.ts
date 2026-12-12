@@ -11,7 +11,7 @@ import { fileURLToPath } from "node:url";
  */
 export const SIMULATOR_DIR = join(dirname(fileURLToPath(import.meta.url)), "../../mock-simulator");
 const VENV_PYTHON = join(SIMULATOR_DIR, ".venv/bin/python");
-const PYTHON = process.env.MOCK_SIMULATOR_PYTHON ?? (existsSync(VENV_PYTHON) ? VENV_PYTHON : "python3");
+export const PYTHON = process.env.MOCK_SIMULATOR_PYTHON ?? (existsSync(VENV_PYTHON) ? VENV_PYTHON : "python3");
 
 export interface MockSimulatorProcess { base: string; stop: () => Promise<void> }
 

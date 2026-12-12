@@ -10,7 +10,7 @@ A multi-workbench agentic research platform built on the Pi agent runtime.
 
 ## Current phase
 
-**Phase 3: Unified file storage** (starting with ticket 15; Phase 2 exited on 2026-11-14). Identity, workbenches, chat, model configuration, the Library and file workflows run on the real API (`apps/api`, PostgreSQL/Redis). File versions are durably staged in PostgreSQL and checksum-verified on read. S3 placement, isolated previews, grants and lineage follow in later tickets. **Synthetic data only.**
+**Phase 5: Security, sandbox and Python analysis** (starting with ticket 24; Phase 4 exited on 2026-11-22). Identity, workbenches, chat, model configuration, the Library, unified file storage (PostgreSQL staging, S3 packing, isolated previews, lineage) and simulations through the Mock Simulator run on the real API (`apps/api`, PostgreSQL/Redis, job-worker). Grants, role enforcement, audit events and the Python sandbox follow in Phase 5. **Synthetic data only.**
 
 ## Development
 
@@ -40,6 +40,10 @@ CSP allows its preview frames.
 Redis and an S3-compatible store (SeaweedFS), plus one-shot jobs for the bucket and for migrations and the seed.
 `ARP_WEB_PORT`, `ARP_API_PORT` and `ARP_CONTENT_PORT` change the host ports. `docker compose down -v` removes it and
 its data. Images, environment variables and Kubernetes notes: [docs/architecture/deployment.md](docs/architecture/deployment.md).
+`apps/api/scripts/compose-topology-check.sh` is the AC-12 topology check on a running stack (ticket 29): health,
+networks per security-boundaries §3, the runtime socket, 127.0.0.1 ports, which service reaches which, and the
+start-up refusals. It starts its own project (ports 18290–18292) and removes it, or checks a running one named by
+`ARP_TOPOLOGY_PROJECT` and leaves it up.
 To work on the web app against the Compose API instead, stop the `web` service, run the mock on another port and
 point `next dev` at both:
 
@@ -107,6 +111,54 @@ The API tests in `simulations.test.ts` and `simulation-job-worker-process.test.t
 they use `MOCK_SIMULATOR_PYTHON`, else `apps/mock-simulator/.venv/bin/python` (created as above), else `python3`,
 which needs the packages in `tests/simulator-contract/requirements.txt`.
 
+### Sandbox Manager and AC-13 (ticket 26)
+
+`run_python` code runs in throwaway containers started by the **Sandbox Manager** (`apps/sandbox-manager`), the only
+service that holds the container runtime socket (ADR-016, accepted under RA-01 for local development and CI with
+synthetic data only). Compose builds the sandbox image (`apps/sandbox-image`, Python 3.13 with the D-04 packages)
+and starts the manager on the internal `sandbox-control` network, which only the job-worker joins. The control API
+is `docs/api/sandbox-manager.openapi.yaml`; the mount and quota mechanism (spike S-3) is in
+[security-boundaries §4.2](docs/architecture/security-boundaries.md#42-trusted-staging-and-collection-no-sandbox-network);
+limits and variables are in [deployment.md](docs/architecture/deployment.md#sandbox-manager).
+
+```sh
+npm test -w @arp/sandbox-manager    # unit tests, Compose topology, and AC-13 against a real container engine
+```
+
+Compose's manager token pair is synthetic (like the Mock Simulator's): override `SANDBOX_MANAGER_TOKEN` and
+`SANDBOX_MANAGER_TOKEN_SHA256` together. The manager refuses the default verifier outside `DEPLOYMENT_ENV` local/ci,
+and every limit can be retuned from `.env` (Compose forwards them with their defaults).
+
+The suite builds `arp-sandbox:ac13` and `arp-sandbox-manager:ac13` (the first build downloads the Python wheels and
+takes a few minutes; later runs reuse the layers), then runs the manager exactly as `compose.yaml` configures it,
+with a test-only staging volume, instance label and smaller memory, scratch and output limits. It removes every
+container, volume and network it creates. Without a container engine the container suites are **skipped** with the
+reason printed; set `SANDBOX_TESTS_REQUIRED=1` to make that a failure. To test prebuilt images, set
+`SANDBOX_TEST_IMAGE` and `SANDBOX_MANAGER_TEST_IMAGE`.
+
+**What CI needs** (R-22; the `Sandbox security` GitHub workflow does this): Docker Engine ≥ 26 (API 1.45, volume
+sub-path mounts) with Compose v2 and cgroup v2; the runner's user can use `/var/run/docker.sock`; about 3 GB of disk
+for the images; and access to the base images and Python wheels, or mirrors through `BASE_IMAGE`, `PIP_INDEX_URL`
+and `NPM_REGISTRY`. A runner with less than about 2 GiB free memory can't run the memory fixtures. Run
+`npm test -w @arp/sandbox-manager` with `SANDBOX_TESTS_REQUIRED=1`.
+
+### Python analysis, `run_python` and AC-15 (ticket 27)
+
+The agent's `run_python` tool records a `python_execution` job and waits for it; the job-worker runs it through the
+Sandbox Manager and commits the outputs, the execution log and their lineage in one transaction (ADR-015). Give the
+job-worker `SANDBOX_MANAGER_URL` and `SANDBOX_MANAGER_TOKEN` (Compose does) and every process the same `PYTHON_*`
+values ([deployment.md](docs/architecture/deployment.md#job-worker)).
+
+```sh
+npx vitest run test/python.test.ts test/python-sandbox.test.ts   # in apps/api: fake manager, then the real one (AC-15)
+E2E_DATABASE_URL=... E2E_REDIS_URL=... npm run test:e2e:real -- tests/e2e/python-real.spec.ts   # AC-15 previews
+```
+
+`python-sandbox.test.ts` and `python-real.spec.ts` start a real Sandbox Manager with ticket 26's harness (same images,
+reduced limits; the real E2E's job-worker runs through `apps/api/scripts/e2e-job-worker.ts`, which removes the manager
+when Playwright stops it). Without a container engine they skip with the reason; `SANDBOX_TESTS_REQUIRED=1` makes
+that a failure.
+
 ### Models and agent configuration (ticket 13)
 
 Every run uses its workbench's saved **agent configuration snapshot** (model, tools, skills, parameters). The dev seed
@@ -140,7 +192,8 @@ The Library publishes `list_files`, `read_file`, `write_file` and `search_files`
 snapshot. Each invocation rechecks permissions and stays inside its run's workbench, including when the caller belongs
 to other workbenches. Tool inputs and outputs use logical paths and IDs. UTF-8 `write_file` is limited to 1 MiB;
 uploads and UI saves to 50 MiB.
-Resource grants (ticket 25) are not implemented on the real backend yet; its shared listing is empty.
+Owners share files and folders read-only through `POST /api/v1/resource-grants` (ticket 25); a grantee reads them on
+every path and its agent reads them by `file_id` (see `docs/conventions.md` › Grants). There is no sharing UI yet.
 
 ### Lineage and chat attachments (ticket 18)
 
@@ -200,6 +253,7 @@ bucket a lifecycle rule that aborts incomplete multipart uploads (for example af
 | `STORAGE_STAGING_MAX_BYTES`, `STORAGE_STAGING_WORKBENCH_MAX_BYTES` | 2 GiB, 256 MiB | Staging capacity; beyond it small writes get retryable 503 `staging_capacity_exceeded` |
 | `STORAGE_RETENTION_SLA_SECONDS` | 86400 | Staged age that raises the `retention_sla_breached` alert (the fallback, F-05, is still open) |
 | `STORAGE_ORPHAN_GRACE_SECONDS` | 3600 | Age at which an uncommitted upload is an orphan for GC, and a small write's staging reservation is released as stale |
+| `TRASH_RETENTION_DAYS` | 30 | Days a deleted file or folder stays in the Trash, restorable, before the job-worker purges it with all its versions and stored bytes (HC-06; 24-hour days on the database's clock). At least 30 (the Product Owner's policy; startup refuses less). Fixed into each item's deadline when it is deleted, so changing it affects only later deletes |
 | `STORAGE_PACK_INTERVAL_MS` | 10000 | job-worker pass interval |
 
 Set the **same storage values for the API, agent-worker and job-worker**. Every job-worker pass logs a JSON
@@ -217,6 +271,10 @@ runs the API suite against S3 (a fresh bucket per run), for example a SeaweedFS 
 `docker run -d -p 127.0.0.1:58333:8333 chrislusf/seaweedfs:3.97 server -s3 -dir=/data -volume.max=200`. Without it,
 objects go to a throwaway directory. `apps/api/scripts/compose-storage-sigkill.sh` is the Compose-level AC-07 test:
 it SIGKILLs the job-worker container mid-pack and verifies every committed version after a restart.
+`apps/api/scripts/compose-python-sigkill.sh` is the Compose-level AC-16 test (ticket 28): during a `run_python`
+analysis in the real sandbox it SIGKILLs the agent-worker (b), the job-worker (c) and the sandbox-manager (d), and checks
+`worker_lost`/`sandbox_lost`, the cancelled job, the repaired transcript, sandbox cleanup and the next message (about
+3 minutes; its own Compose project and ports 18190–18192).
 
 ### Library API (tickets 30–31)
 
@@ -340,6 +398,8 @@ remain subject to admission/runtime `context_exceeded`; content is never truncat
 | `apps/web` | Next.js UI |
 | `apps/api` | Platform API: identity, workbenches, membership authorisation; SQL migrations in `apps/api/migrations` |
 | `apps/mock-api` | Phase 1 mock of the platform API, plus a mock content origin (ADR-017) |
+| `apps/sandbox-manager` | Sandbox Manager (ticket 26): the only holder of the container runtime socket; runs Python sandboxes, stages inputs, validates outputs |
+| `apps/sandbox-image` | The `run_python` sandbox image (Python 3.13, D-04 packages) |
 | `packages/shared-types` | Types generated from the OpenAPI contracts. Don't edit `src/generated` by hand. |
 
 **Toolchain note.** TypeScript is pinned to 5.9.3, because `openapi-typescript` 7.13 requires TypeScript 5.x. All dependency versions are pinned exactly (`.npmrc` `save-exact`).

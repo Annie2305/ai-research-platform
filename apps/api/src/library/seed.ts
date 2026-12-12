@@ -11,8 +11,8 @@ import { itemInput } from "./routes.ts";
 
 /**
  * Built-in Domain Bundles as version-controlled data (ADR-023, PR-2.10; ticket 34). Each subdirectory of
- * `apps/api/domain-bundles` holds one platform-scope bundle: a `bundle.json` naming its skills, prompts, preset tools
- * and the bundle manifest, plus the Markdown files their bodies come from. Nothing here knows any domain: it seeds
+ * `apps/api/domain-bundles` holds one platform-scope bundle: a `bundle.json` naming its skills, prompts, preset and
+ * script tools and the bundle manifest, plus the Markdown files their bodies (and the `.py` files script code) come from. Nothing here knows any domain: it seeds
  * whatever the directory contains. Each expanded item is validated against the admin registration route's request
  * schema (`itemInput`), then registered through the same `Library` validation as an admin registration.
  *
@@ -28,7 +28,8 @@ const SEED_LOCK = "arp:domain-bundle-seed";
 interface SeedFile {
   skills?: (Omit<ItemInput, "kind" | "body_md"> & { skill_id: string; body_md_file: string })[];
   prompts?: (Omit<ItemInput, "kind" | "body"> & { prompt_id: string; body_file: string })[];
-  tools?: (Omit<ItemInput, "kind" | "tool_kind"> & { tool_id: string })[];
+  /** Preset tools, or script tools (`tool_kind: "script"`) whose code comes from `code_file` (a `.py` file in the bundle). */
+  tools?: (Omit<ItemInput, "kind" | "code_text"> & { tool_id: string; code_file?: string })[];
   bundle: Omit<ItemInput, "kind" | "manifest"> & { bundle_id: string; manifest: BundleManifest };
 }
 export interface SeedItem { item_id: string; input: ItemInput }
@@ -38,7 +39,8 @@ const SEED_KEYS = new Set(["$comment", "skills", "prompts", "tools", "bundle"]);
 // Options as the API's (app.ts): no coercion, defaults or removal, so a seed item passes exactly when the route would.
 // One validator per `oneOf` branch of the route's schema (the branches are told apart by `kind`), for precise problems.
 const ajv = new Ajv({ strict: false, allErrors: true, coerceTypes: false, useDefaults: false, removeAdditional: false });
-const itemValidators = new Map(itemInput.oneOf.map((branch) => [branch.properties.kind.const as string, ajv.compile(branch)]));
+const branchKey = (kind: string, toolKind?: unknown) => kind === "tool" ? `tool:${String(toolKind)}` : kind;
+const itemValidators = new Map(itemInput.oneOf.map((branch) => [branchKey(branch.properties.kind.const, "tool_kind" in branch.properties ? branch.properties.tool_kind.const : undefined), ajv.compile(branch)]));
 
 /** Reads every bundle directory, in name order. Within a bundle: skills, prompts, tools, then the bundle itself. */
 export function loadDomainBundles(dir: string = DOMAIN_BUNDLES_DIR): SeedItem[] {
@@ -79,13 +81,19 @@ function loadBundle(bundleDir: string): SeedItem[] {
   for (const { prompt_id, body_file, ...rest } of file.prompts ?? []) {
     items.push({ item_id: prompt_id, input: { ...rest, kind: "prompt", body: read(body_file, `prompt ${prompt_id} body_file`) } });
   }
-  for (const { tool_id, ...rest } of file.tools ?? []) items.push({ item_id: tool_id, input: { ...rest, kind: "tool", tool_kind: "preset" } });
+  for (const { tool_id, code_file, ...rest } of file.tools ?? []) {
+    // `tool_kind` defaults to "preset" only when absent; any other explicit kind fails validation below.
+    if (rest.tool_kind === "script") items.push({ item_id: tool_id, input: { ...rest, kind: "tool", tool_kind: "script", code_text: read(code_file, `tool ${tool_id} code_file`) } });
+    else if (code_file !== undefined) throw where(`tool ${tool_id}: code_file is only for script tools (tool_kind "script")`);
+    else items.push({ item_id: tool_id, input: { ...rest, kind: "tool", tool_kind: Object.hasOwn(rest, "tool_kind") ? rest.tool_kind : "preset" } });
+  }
   const { bundle_id, ...bundle } = file.bundle;
   items.push({ item_id: bundle_id, input: { ...bundle, kind: "bundle" } });
   for (const { item_id, input } of items) {
     const id: unknown = item_id;
     if (typeof id !== "string" || !id) throw where(`every ${input.kind} needs a string ID`);
-    const validate = itemValidators.get(input.kind)!;
+    const validate = itemValidators.get(branchKey(input.kind, input.tool_kind));
+    if (!validate) throw where(`tool ${item_id}: unknown tool_kind ${JSON.stringify(input.tool_kind)} (a built-in bundle seeds "preset" or "script" tools)`);
     if (!validate(input)) {
       const problems = (validate.errors ?? []).map((e) => `${e.instancePath || "(root)"} ${e.message ?? "is invalid"}`);
       throw where(`${input.kind} ${item_id} doesn't match the Library registration schema: ${[...new Set(problems)].slice(0, 10).join("; ")}`);
@@ -136,7 +144,8 @@ export class DomainBundleSeeder {
   get done(): boolean { return this.seeded; }
 
   async afterPass(capabilitiesReported: boolean): Promise<SeedResult | undefined> {
-    const now = this.options.now ?? Date.now;
+    // Monotonic (ticket 50): a wall-clock step back must not postpone the retry, nor a step forward hurry it.
+    const now = this.options.now ?? (() => performance.now());
     if (this.seeded || now() < this.nextAt) return undefined;
     if (!capabilitiesReported) {
       if (!this.waitingLogged) this.log("warn", "domain bundles not seeded yet: the simulator hasn't reported its parameter schema");

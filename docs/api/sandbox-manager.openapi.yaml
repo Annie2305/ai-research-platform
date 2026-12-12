@@ -1,0 +1,263 @@
+openapi: 3.1.0
+info:
+  title: Sandbox Manager control API
+  version: 1.1.0
+  description: |
+    Internal API of the `sandbox-manager` deployable (ADR-016, security-boundaries §4.4), reachable only on the
+    internal `sandbox-control` network. Its only client is the job-worker (ticket 27). Every operation except
+    `/healthz` requires the job-worker's bearer token; the manager holds only its SHA-256
+    (`SANDBOX_MANAGER_TOKEN_SHA256`).
+
+    The manager keeps no durable state. After a restart it reaps every labelled container, volume and staging
+    directory, and answers 404 for executions it no longer knows; the job-worker reports that as `sandbox_lost`.
+
+    Lifecycle: `POST /v1/executions` stages and starts; poll `GET /v1/executions/{id}` until `terminal` is true (the
+    state is `exited`, `killed` or `failed_to_start` and the containers and output volume are confirmed removed). Then
+    `outputs_ready` says whether `/outputs` exists: false means there will never be a result (a start failure, or a
+    collection the manager couldn't finish; `failure_code` is `sandbox_lost` and `error` says why). Fetch `/outputs`
+    when ready, then `DELETE`, which wipes the staging directory. Executions nobody deletes are destroyed
+    `SANDBOX_RESULT_TTL_S` after they finish.
+servers:
+  - url: http://sandbox-manager:8080
+security:
+  - jobWorkerToken: []
+paths:
+  /healthz:
+    get:
+      operationId: sandboxManagerHealth
+      security: []
+      responses:
+        "200":
+          description: The process is up.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status]
+                properties:
+                  status: { type: string, enum: [ok] }
+  /v1/executions:
+    post:
+      operationId: createExecution
+      description: |
+        Stages the bundle and starts the sandbox. Idempotent on `execution_id`: a repeat answers 200 with the current
+        status without reading the rest of the body. The bundle is a tar of regular files, in this order:
+        `execution.json` (`ExecutionSpec`), `main.py` (the code, at most `SANDBOX_CODE_MAX_BYTES`), optionally
+        `args.json` (a script tool call's arguments, at most `SANDBOX_CODE_MAX_BYTES`; 1.1.0), then
+        `input/<as>` for each input (at most `SANDBOX_INPUT_MAX_FILES` files and `SANDBOX_INPUT_MAX_BYTES` in total;
+        `<as>` matches `[A-Za-z0-9._-]{1,128}` and isn't `.platform`). The sandbox sees `/input/<as>` read-only,
+        the code at `/input/.platform/main.py` and the arguments, when sent, at `/input/.platform/args.json`.
+        `.platform` is reserved for these two files.
+      requestBody:
+        required: true
+        content:
+          application/x-tar:
+            schema: { type: string, format: binary }
+      responses:
+        "201":
+          description: Staged and started (or `failed_to_start`).
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ExecutionStatus" }
+        "200":
+          description: An execution with this ID already exists.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ExecutionStatus" }
+        "401": { $ref: "#/components/responses/Error" }
+        "409":
+          description: "`conflict`: a staging directory with this execution's name already exists (left untouched)."
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "413": { $ref: "#/components/responses/Error" }
+        "415": { $ref: "#/components/responses/Error" }
+        "422": { $ref: "#/components/responses/Error" }
+        "429":
+          description: "`capacity_exceeded` (retryable): the platform-wide or per-workbench concurrency cap is reached."
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "503":
+          description: "`staging_full` (retryable): staged inputs and undeleted results would exceed `SANDBOX_STAGING_MAX_BYTES`."
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+  /v1/executions/{execution_id}:
+    parameters:
+      - { name: execution_id, in: path, required: true, schema: { type: string, format: uuid } }
+    get:
+      operationId: getExecution
+      responses:
+        "200":
+          description: Current status.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ExecutionStatus" }
+        "401": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+    delete:
+      operationId: deleteExecution
+      description: Kills the sandbox if it still runs, removes its containers and volume, and wipes its staging directory. Answers 204 only once the engine confirms they are gone.
+      responses:
+        "204": { description: Gone. }
+        "401": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+        "503":
+          description: "`cleanup_pending` (retryable): something isn't confirmed removed yet; DELETE again."
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+  /v1/executions/{execution_id}/cancel:
+    parameters:
+      - { name: execution_id, in: path, required: true, schema: { type: string, format: uuid } }
+    post:
+      operationId: cancelExecution
+      description: Kills the sandbox (SIGKILL). The execution ends `killed` with `kill_reason` `cancelled`; no outputs are collected. Accepted until `terminal` is true, so also while the manager is still cleaning up after the sandbox exited; such an execution ends `cancelled` too and its outputs are discarded (logs kept). A no-op once terminal.
+      responses:
+        "200":
+          description: Status after the kill was requested (it may still show `running` briefly).
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ExecutionStatus" }
+        "401": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+  /v1/executions/{execution_id}/outputs:
+    parameters:
+      - { name: execution_id, in: path, required: true, schema: { type: string, format: uuid } }
+    get:
+      operationId: getExecutionOutputs
+      description: |
+        A tar: `manifest.json` (`OutputManifest`), `stdout.log`, `stderr.log` (the newest `SANDBOX_LOG_MAX_BYTES` of
+        each), then `files/<path>` for every accepted output. Outputs are collected only when the program ended by
+        itself (`exited`); a killed execution has logs only. Content checks (extension allowlist, magic bytes,
+        UTF-8) are the job-worker's.
+      responses:
+        "200":
+          description: The result archive.
+          content:
+            application/x-tar:
+              schema: { type: string, format: binary }
+        "401": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+        "409": { $ref: "#/components/responses/Error" }
+components:
+  securitySchemes:
+    jobWorkerToken:
+      type: http
+      scheme: bearer
+  responses:
+    Error:
+      description: Error envelope.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+  schemas:
+    Error:
+      type: object
+      required: [code, message, request_id]
+      properties:
+        code: { type: string }
+        message: { type: string }
+        request_id: { type: string }
+        retryable: { type: boolean }
+    ExecutionSpec:
+      type: object
+      additionalProperties: false
+      required: [execution_id, workbench_id]
+      properties:
+        execution_id: { type: string, format: uuid }
+        workbench_id:
+          type: string
+          format: uuid
+          description: Counted for `PYTHON_MAX_CONCURRENT_PER_WORKBENCH`.
+        timeout_s:
+          type: integer
+          minimum: 1
+          description: Wall-clock limit, at most `PYTHON_MAX_JOB_TIMEOUT_S`; default `PYTHON_DEFAULT_JOB_TIMEOUT_S`.
+    FailureCode:
+      type: string
+      enum: [nonzero_exit, timeout, oom, output_quota_exceeded, cancelled, sandbox_lost]
+    ExecutionStatus:
+      type: object
+      required: [execution_id, workbench_id, state, terminal, exit_code, kill_reason, failure_code, error, timeout_s, created_at, started_at, finished_at, duration_ms, outputs_ready, limits, environment]
+      properties:
+        execution_id: { type: string, format: uuid }
+        workbench_id: { type: string, format: uuid }
+        state: { type: string, enum: [created, running, exited, killed, failed_to_start] }
+        terminal:
+          type: boolean
+          description: The execution will not change again and its containers and volume are confirmed removed. Stop polling.
+        exit_code: { type: [integer, "null"] }
+        kill_reason: { type: [string, "null"], enum: [timeout, cancelled, oom, internal_error, null] }
+        failure_code:
+          description: "`null` while running and on success. `sandbox_lost` covers `failed_to_start` and manager faults."
+          oneOf:
+            - { $ref: "#/components/schemas/FailureCode" }
+            - { type: "null" }
+        error: { type: [string, "null"] }
+        timeout_s: { type: integer }
+        created_at: { type: string, format: date-time }
+        started_at: { type: [string, "null"], format: date-time }
+        finished_at: { type: [string, "null"], format: date-time }
+        duration_ms: { type: [integer, "null"] }
+        outputs_ready:
+          type: boolean
+          description: "`/outputs` is available. Once `terminal` is true, false means it never will be."
+        limits: { $ref: "#/components/schemas/Limits" }
+        environment: { $ref: "#/components/schemas/Environment" }
+    Limits:
+      type: object
+      required: [cpus, memory_bytes, swap_bytes, pids, scratch_bytes, output_quota_bytes, output_max_files, output_max_file_bytes, nofile]
+      properties:
+        cpus: { type: number }
+        memory_bytes: { type: integer }
+        swap_bytes: { type: integer, enum: [0] }
+        pids: { type: integer }
+        scratch_bytes: { type: integer }
+        output_quota_bytes: { type: integer }
+        output_max_files: { type: integer }
+        output_max_file_bytes: { type: integer }
+        nofile: { type: integer }
+    Environment:
+      type: object
+      required: [image_digest, python_version, package_manifest_sha256]
+      properties:
+        image_digest: { type: string, description: "The pinned digest, or the local image ID in local/ci." }
+        python_version: { type: string }
+        package_manifest_sha256: { type: string }
+    OutputManifest:
+      type: object
+      required: [execution_id, state, exit_code, kill_reason, failure_code, outputs_collected, outputs, rejected_outputs, stdout_bytes, stderr_bytes, environment]
+      properties:
+        execution_id: { type: string, format: uuid }
+        state: { type: string, enum: [exited, killed] }
+        exit_code: { type: [integer, "null"] }
+        kill_reason: { type: [string, "null"] }
+        failure_code:
+          oneOf:
+            - { $ref: "#/components/schemas/FailureCode" }
+            - { type: "null" }
+        outputs_collected:
+          type: boolean
+          description: "False when the execution was killed, or broke the output quota (more than `SANDBOX_OUTPUT_MAX_FILES` regular files, or more logical bytes than `SANDBOX_OUTPUT_QUOTA_BYTES`): then nothing is kept."
+        outputs:
+          type: array
+          items:
+            type: object
+            required: [path, size, sha256]
+            properties:
+              path: { type: string, description: "Relative to /output; at most 4 segments of [A-Za-z0-9._-]{1,128}." }
+              size: { type: integer }
+              sha256: { type: string }
+        rejected_outputs:
+          type: array
+          items:
+            type: object
+            required: [name, reason]
+            properties:
+              name: { type: string }
+              reason: { type: string, enum: [symlink, hard_link, device, fifo, unsupported_type, invalid_path, file_too_large, duplicate] }
+        stdout_bytes: { type: integer }
+        stderr_bytes: { type: integer }
+        environment: { $ref: "#/components/schemas/Environment" }

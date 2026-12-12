@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: AI Research Platform API
-  version: 0.4.14
+  version: 0.4.22
   summary: Public REST and SSE API of the AI Research Platform (v1 routes).
   description: |
     Phase 0 contract for spec v0.4. The frontend (Phase 1 mocks included) and all integration tests use only this API.
@@ -25,6 +25,39 @@ info:
       served as `application/octet-stream` (ADR-017). Previews come only from the content origin (`/p/{token}`).
     - Pagination is cursor-based (`cursor`, `limit` ≤ 200, response `next_cursor`).
     - The v0.2 confirmed routes [C] are preserved with their original paths and methods.
+    - Roles (PR-1.4, ADR-007; ticket 24, 0.4.15): every operation is checked against the caller's workbench role on the
+      server. A member whose role doesn't allow the action gets 403 `forbidden`; a non-member gets 404. Agent tools are held
+      to the role of the run's user at each call (`agent.run` plus the tool's permission). Audited operations and every
+      authorisation denial are recorded as append-only audit events with the request's `X-Request-Id` and outcome (AR-13.4).
+    - Grants (ADR-009, PR-9; ticket 25, 0.4.16): an owner shares a file or folder read-only with a user or a workbench. A
+      folder grant covers everything below it, including what is added later. A grant reaches a user when it is granted to
+      them or to a workbench they are a member of. Through a grant, every read path works (file and version reads,
+      listings of a granted folder, `listSharedWithWorkbench`, `searchFiles` with `include_shared`, preview and download
+      tokens, lineage, agent tools by `file_id`, simulation inputs) and every write path is 403 `forbidden`. Without an
+      active grant every path is 404, as before. Revocation applies at the next access check; nothing is deleted, and a
+      queued job whose input lost its grant fails with category `access_revoked`.
+    - Shared sources (ticket 49, 0.4.17): a grantee still gets 404 on the owner workbench itself. While a grant reaches
+      them, `listGrants` gives its `source` (the owner workbench's name and the granting user's display name; the grant
+      date is `created_at`) and nothing else about that workbench; `reaching_workbench_id` lists the grants behind a
+      workbench's shared section, and `covering` the grants that cover one shared item there now.
+    - Python executions (ticket 27, 0.4.18): `run_python` runs as a `python_execution` job. `getJob`, `listJobs` and
+      `cancelJob` cover it (`python_execution_id`); `getPythonExecution` returns the execution record with its `code_text` to
+      members of its workbench, and its lineage is `getPythonExecutionLineage`. Its outputs and log are file versions with
+      provenance `sandbox_execution`, published on the workbench event stream like simulation outputs.
+    - Script tools (ticket 36, 0.4.19): the Library authoring routes take `tool_kind: script` (`LibraryScriptInput`) and
+      fork it; a script tool version carries its `code_text`, `code_sha256` and optional `timeout_s`. A call is a Python
+      execution whose `tool_id`/`tool_version` name the script tool and whose `code_sha256` equals the version's.
+    - Trash (HC-06, 0.4.20; 0.4.21 fixes each deadline at delete time; 0.4.22 `TrashItem.deleted_by` may be null): `deleteFile` and `deleteFolder` move the item to
+      its workbench's Trash. `listTrash` lists the Trash entries (each item a user deleted; a folder's contents go with
+      it) with `purge_at`. An entry can be restored (`restoreDeletedFile`, `restoreDeletedFolder`) until `purge_at`, which
+      is fixed when it enters the Trash: that moment plus the deployment's retention period then (at least 30 days,
+      measured on the server's database clock), so a later configuration change never moves it. Items deleted before the
+      Trash existed are separate entries each, with 30 days from the upgrade. After `purge_at` the job-worker purges it permanently
+      (the file or folder, everything deleted with it, every version and its stored bytes), and every path answers 404 for
+      it. A restore never overwrites a live item: a name taken in the destination is 409 `conflict` with
+      `details.suggested_name` (always a valid name, at most 255 characters), and the request can be repeated with
+      `name` (that one or another). Deleting an item revokes the grants on it
+      and on everything deleted with it; a restore doesn't bring them back.
 servers:
   - url: http://localhost:8080
     description: Compose app API
@@ -121,52 +154,79 @@ paths:
     get:
       tags: [members]
       operationId: listMembers
+      description: Any member. Owners first, then editors, then viewers.
       responses:
         "200": { description: Members, content: { application/json: { schema: { type: array, items: { $ref: "#/components/schemas/Member" } } } } }
+        "404": { $ref: "#/components/responses/Error" }
     post:
       tags: [members]
       operationId: addMember
-      description: Owner only. [C] route.
+      description: Owner only. [C] route. Audited (`member.add`). `user_id` must name an active user (else 422 `validation_failed`); an existing member is 409 `conflict` (change their role instead).
       requestBody:
         required: true
         content: { application/json: { schema: { type: object, required: [user_id, role], additionalProperties: false, properties: { user_id: { $ref: "#/components/schemas/Uuid" }, role: { $ref: "#/components/schemas/Role" } } } } }
       responses:
         "201": { description: Added, content: { application/json: { schema: { $ref: "#/components/schemas/Member" } } } }
         "403": { $ref: "#/components/responses/Error" }
-        "409": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+        "409": { description: "`conflict`: already a member", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+        "422": { $ref: "#/components/responses/Error" }
   /api/v1/workbenches/{workbenchId}/members/{userId}:
     parameters: [ { $ref: "#/components/parameters/WorkbenchId" }, { name: userId, in: path, required: true, schema: { $ref: "#/components/schemas/Uuid" } } ]
     patch:
       tags: [members]
       operationId: changeMemberRole
+      description: Owner only, including an owner changing their own role. Audited (`member.role_change`). Demoting the last owner is 409 `last_owner` (PR-1.5). Takes effect at once, also for agent runs the member already started.
       requestBody:
         required: true
-        content: { application/json: { schema: { type: object, required: [role], properties: { role: { $ref: "#/components/schemas/Role" } } } } }
+        content: { application/json: { schema: { type: object, required: [role], additionalProperties: false, properties: { role: { $ref: "#/components/schemas/Role" } } } } }
       responses:
         "200": { description: Updated, content: { application/json: { schema: { $ref: "#/components/schemas/Member" } } } }
+        "403": { $ref: "#/components/responses/Error" }
+        "404": { description: "`not_found`: no such workbench for the caller, or the user isn't a member", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
         "409": { description: "`last_owner`: would leave the workbench without an owner", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+        "422": { $ref: "#/components/responses/Error" }
     delete:
       tags: [members]
       operationId: removeMember
+      description: Owner only, including an owner leaving. Audited (`member.remove`). Removing the last owner is 409 `last_owner` (PR-1.5).
       responses:
         "204": { description: Removed }
-        "409": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+        "409": { description: "`last_owner`: would leave the workbench without an owner", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
 
   # ---------------------------------------------------------------- grants (ADR-009)
   /api/v1/resource-grants:
     get:
       tags: [grants]
       operationId: listGrants
+      description: |
+        Grants of workbenches the caller is a member of (any role), and grants to the caller or to a workbench they are a
+        member of; at most 1,000, oldest first. A filter naming a workbench the caller can't read is 404. Revoked grants
+        only with `include_revoked`. Each grant that reaches the caller now carries its `source` (0.4.17).
       parameters:
         - { name: owner_workbench_id, in: query, schema: { $ref: "#/components/schemas/Uuid" } }
         - { name: grantee_workbench_id, in: query, schema: { $ref: "#/components/schemas/Uuid" } }
+        - name: reaching_workbench_id
+          in: query
+          schema: { $ref: "#/components/schemas/Uuid" }
+          description: "Only the active grants on live resources from other workbenches that reach the caller from this workbench: granted to it or to the caller (the grants behind `listSharedWithWorkbench`; 0.4.17)."
+        - name: covering
+          in: query
+          schema: { $ref: "#/components/schemas/Uuid" }
+          description: "With `reaching_workbench_id` (else 422): only the grants that cover this live file or folder now, on the item itself or on a folder above it, resolved at this request (0.4.17). Empty for an item nothing reaching the caller covers, including a deleted or moved-out one."
         - { name: include_revoked, in: query, schema: { type: boolean, default: false } }
       responses:
         "200": { description: Grants visible to the caller, content: { application/json: { schema: { type: array, items: { $ref: "#/components/schemas/ResourceGrant" } } } } }
     post:
       tags: [grants]
       operationId: createGrant
-      description: "[C] route. Owner of the resource's workbench only. Only `file` or `folder`, and only `read`."
+      description: |
+        [C] route. Owner of the resource's workbench only (403 for its other members and for a grantee of the resource; 404
+        for anyone else, or a missing or deleted resource). Only `file` or `folder`, and only `read` (anything else is 422).
+        The grantee must be an active user, or a live workbench other than the resource's own (else 422). One active grant
+        per resource and grantee (409 `conflict`, `details.grant_id`). Audited (`grant.create`).
       parameters: [ { $ref: "#/components/parameters/IdempotencyKey" } ]
       requestBody:
         required: true
@@ -185,17 +245,22 @@ paths:
       responses:
         "201": { description: Granted, content: { application/json: { schema: { $ref: "#/components/schemas/ResourceGrant" } } } }
         "403": { $ref: "#/components/responses/Error" }
-        "409": { $ref: "#/components/responses/IdempotencyInProgress" }
-        "422": { description: "`validation_failed`, or `idempotency_key_reused`", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+        "404": { $ref: "#/components/responses/Error" }
+        "409": { description: "`conflict` (already shared with this grantee) or `idempotency_request_in_progress`", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+        "422": { description: "`validation_failed`, or `idempotency_key_reused` (compared fields: `resource_type`, `resource_id`, `grantee_type`, `grantee_id`, `permission`)", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
   /api/v1/resource-grants/{grantId}:
     parameters: [ { name: grantId, in: path, required: true, schema: { $ref: "#/components/schemas/Uuid" } } ]
     delete:
       tags: [grants]
       operationId: revokeGrant
-      description: Revoke. Takes effect at the next access check. Nothing is deleted.
+      description: |
+        Revoke. Takes effect at the next access check. Nothing is deleted. Owner of the grant's workbench only (403 for its
+        other members and for the grantee; 404 for anyone else). Revoking a revoked grant is a 204 that changes nothing.
+        Audited (`grant.revoke`).
       responses:
         "204": { description: Revoked }
         "403": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
 
   # ---------------------------------------------------------------- catalog
   /api/v1/catalog/models:
@@ -320,7 +385,7 @@ paths:
     post:
       tags: [library]
       operationId: forkLibraryItem
-      description: Owner/editor copies an authorised skill, prompt or preset tool version into a new workbench identity at version 1.0.0, recording forked_from. Builtin tools cannot be forked. No source version is changed.
+      description: Owner/editor copies an authorised skill, prompt, preset or script tool version into a new workbench identity at version 1.0.0, recording forked_from. Builtin tools cannot be forked. No source version is changed.
       requestBody:
         required: true
         content: { application/json: { schema: { type: object, additionalProperties: false, required: [version], properties: { version: { $ref: "#/components/schemas/LibraryVersion" } } } } }
@@ -461,7 +526,7 @@ paths:
       tags: [files]
       operationId: listSharedWithWorkbench
       responses:
-        "200": { description: Read-only resources granted to this workbench or the caller (PR-5.9), content: { application/json: { schema: { $ref: "#/components/schemas/FolderListing" } } } }
+        "200": { description: "Read-only resources granted to this workbench or the caller from other workbenches (PR-5.9), active grants only. Files are `shared: true`; paths and `workbench_id` are the owning workbench's (PR-9.1).", content: { application/json: { schema: { $ref: "#/components/schemas/FolderListing" } } } }
   /api/v1/workbenches/{workbenchId}/search:
     parameters: [ { $ref: "#/components/parameters/WorkbenchId" } ]
     get:
@@ -469,9 +534,25 @@ paths:
       operationId: searchFiles
       parameters:
         - { name: q, in: query, required: true, schema: { type: string, minLength: 1, maxLength: 200 } }
-        - { name: include_shared, in: query, schema: { type: boolean, default: false } }
+        - { name: include_shared, in: query, schema: { type: boolean, default: false }, description: "Also the live files `listSharedWithWorkbench` reaches (granted files and everything below a granted folder), `shared: true`, matched on their path in the owning workbench." }
       responses:
-        "200": { description: "Name and path matches, ordered by path; at most 200.", content: { application/json: { schema: { type: array, maxItems: 200, items: { $ref: "#/components/schemas/File" } } } } }
+        "200": { description: "Name and path matches, ordered by path; at most 200 of this workbench's and, with `include_shared`, at most 200 shared ones (each scope capped on its own, 0.4.16).", content: { application/json: { schema: { type: array, maxItems: 400, items: { $ref: "#/components/schemas/File" } } } } }
+
+  /api/v1/workbenches/{workbenchId}/trash:
+    parameters: [ { $ref: "#/components/parameters/WorkbenchId" } ]
+    get:
+      tags: [files]
+      operationId: listTrash
+      description: |
+        The workbench's Trash entries not yet past `purge_at`, most recently deleted first (HC-06). Every member may list
+        it; only owners and editors restore. A folder entry stands for everything deleted with it (`file_count`).
+      parameters:
+        - { $ref: "#/components/parameters/Cursor" }
+        - { $ref: "#/components/parameters/Limit" }
+      responses:
+        "200": { description: Trash entries, content: { application/json: { schema: { $ref: "#/components/schemas/TrashListing" } } } }
+        "404": { $ref: "#/components/responses/Error" }
+        "422": { $ref: "#/components/responses/Error" }
 
   /api/v1/folders:
     post:
@@ -498,10 +579,29 @@ paths:
     delete:
       tags: [folders]
       operationId: deleteFolder
-      description: Soft delete of the folder and its descendants (PR-5.5).
+      description: "Moves the folder and everything live in it to the Trash (PR-5.5; HC-06): one Trash entry, restorable until its `purge_at`. Grants on the folder and on everything in it are revoked."
       responses:
-        "204": { description: Deleted }
+        "204": { description: Moved to the Trash }
         "403": { $ref: "#/components/responses/Error" }
+  /api/v1/folders/{folderId}/restore:
+    parameters: [ { name: folderId, in: path, required: true, schema: { $ref: "#/components/schemas/Uuid" } } ]
+    post:
+      tags: [folders]
+      operationId: restoreDeletedFolder
+      description: |
+        Restores a folder Trash entry (HC-06) with everything deleted with it: the same folder and file IDs, every version and
+        its provenance. Owners and editors. It goes back into its original parent folder, or into the workbench root when
+        that folder is itself in the Trash. Items deleted on their own earlier, inside it, stay in the Trash. Grants revoked
+        by the delete stay revoked.
+      requestBody:
+        required: false
+        content: { application/json: { schema: { $ref: "#/components/schemas/TrashRestoreInput" } } }
+      responses:
+        "200": { description: The restored folder at its new path, content: { application/json: { schema: { $ref: "#/components/schemas/Folder" } } } }
+        "403": { $ref: "#/components/responses/Error" }
+        "404": { description: "`not_found`: not a Trash entry in a workbench the caller belongs to, already restored, or past its `purge_at`", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+        "409": { description: "`conflict`: a live item already has that name in the destination; `details.suggested_name` is a free name and `details.destination_path` the folder", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+        "422": { $ref: "#/components/responses/Error" }
 
   /api/v1/files/{fileId}:
     parameters: [ { $ref: "#/components/parameters/FileId" } ]
@@ -526,10 +626,28 @@ paths:
     delete:
       tags: [files]
       operationId: deleteFile
-      description: Soft delete. Versions and lineage are kept.
+      description: "Moves the file to the Trash (HC-06): restorable until its `purge_at`; versions and lineage are kept until then. Grants on the file are revoked."
       responses:
-        "204": { description: Deleted }
+        "204": { description: Moved to the Trash }
         "403": { $ref: "#/components/responses/Error" }
+  /api/v1/files/{fileId}/restore:
+    parameters: [ { $ref: "#/components/parameters/FileId" } ]
+    post:
+      tags: [files]
+      operationId: restoreDeletedFile
+      description: |
+        Restores a file Trash entry (HC-06): the same file ID with every version and its provenance (no new version; restoring
+        an older version of a live file is `restoreVersion`). Owners and editors. It goes back into its original folder, or
+        into the workbench root when that folder is in the Trash. Grants revoked by the delete stay revoked.
+      requestBody:
+        required: false
+        content: { application/json: { schema: { $ref: "#/components/schemas/TrashRestoreInput" } } }
+      responses:
+        "200": { description: The restored file at its new path, content: { application/json: { schema: { $ref: "#/components/schemas/File" } } } }
+        "403": { $ref: "#/components/responses/Error" }
+        "404": { description: "`not_found`: not a Trash entry in a workbench the caller belongs to, already restored, deleted with a folder (restore the folder), or past its `purge_at`", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+        "409": { description: "`conflict`: a live item already has that name in the destination; `details.suggested_name` is a free name and `details.destination_path` the folder", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+        "422": { $ref: "#/components/responses/Error" }
   /api/v1/files/{fileId}/content:
     parameters: [ { $ref: "#/components/parameters/FileId" } ]
     get:
@@ -690,22 +808,24 @@ paths:
     patch:
       tags: [sessions]
       operationId: renameSession
-      description: Creator only (sessions are private, PR-3.2). Added in 0.4.2 (ticket 37).
+      description: Creator only (sessions are private, PR-3.2), with the owner or editor role (a viewer reads their history only; 0.4.15). Added in 0.4.2 (ticket 37).
       requestBody:
         required: true
         content: { application/json: { schema: { type: object, required: [title], additionalProperties: false, properties: { title: { type: string, minLength: 1, maxLength: 200 } } } } }
       responses:
         "200": { description: Renamed, content: { application/json: { schema: { $ref: "#/components/schemas/Session" } } } }
+        "403": { $ref: "#/components/responses/Error" }
         "404": { $ref: "#/components/responses/Error" }
         "422": { $ref: "#/components/responses/Error" }
     delete:
       tags: [sessions]
       operationId: deleteSession
       description: |
-        Creator only. Soft delete: the session leaves the session list and can't be continued, but its transcript and
-        agent runs are kept for lineage and audit. Refused with `run_active` while a run is active. Added in 0.4.2 (ticket 37).
+        Creator only, with the owner or editor role (0.4.15). Soft delete: the session leaves the session list and can't be continued, but its transcript and
+        agent runs are kept for lineage and audit. Refused with `run_active` while a run is active. Audited (`session.delete`). Added in 0.4.2 (ticket 37).
       responses:
         "204": { description: Deleted }
+        "403": { $ref: "#/components/responses/Error" }
         "404": { $ref: "#/components/responses/Error" }
         "409": { description: "`run_active`", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
   /api/v1/sessions/{sessionId}/transcript:
@@ -775,7 +895,8 @@ paths:
         unless `cancel_simulations` is true (D-06, decided 2026-11-18; 0.4.14): then each of the run's active simulation jobs is
         cancelled through the job cancel path (`cancelJob`), subject to the simulator's capability (ADR-024). `simulations` lists
         every active simulation of the run with what happened to it, so the client can say which keep running. Simulations kept
-        running can still be cancelled on their own later (`cancelSimulation`).
+        running can still be cancelled on their own later (`cancelSimulation`). The run's own user only, with the owner or editor
+        role (PR-1.4; 0.4.15).
       requestBody:
         required: false
         content:
@@ -787,6 +908,8 @@ paths:
                 cancel_simulations: { type: boolean, default: false, description: "Also stop the run's active simulations (default: keep them running)." }
       responses:
         "202": { description: Cancellation requested, content: { application/json: { schema: { $ref: "#/components/schemas/AgentRunCancellation" } } } }
+        "403": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
         "409": { description: "`run_terminal`", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
 
   # ---------------------------------------------------------------- jobs
@@ -892,14 +1015,19 @@ paths:
     get:
       tags: [python-executions]
       operationId: getPythonExecution
-      description: Execution record, including `code_text` for authorised readers (owner decision, 2026-11-13).
+      description: |
+        Execution record, including `code_text` for authorised readers (owner decision, 2026-11-13): members of the
+        execution's workbench, like its job (0.4.18). The tool execution and agent run that started it are shown only to
+        the run's user (runs are private). An input from another workbench that no active grant reaches from the
+        execution's workbench or the caller shows only its `mount_name` (`version_id` and `sha256` null), as simulation
+        inputs do.
       responses:
         "200": { description: Execution, content: { application/json: { schema: { $ref: "#/components/schemas/PythonExecution" } } } }
         "404": { $ref: "#/components/responses/Error" }
 
   # ---------------------------------------------------------------- lineage [C] (ADR-020)
   /api/v1/lineage/files/{versionId}:
-    parameters: [ { name: versionId, in: path, required: true, schema: { $ref: "#/components/schemas/Uuid" } }, { $ref: "#/components/parameters/Depth" } ]
+    parameters: [ { name: versionId, in: path, required: true, schema: { $ref: "#/components/schemas/Uuid" } }, { $ref: "#/components/parameters/Depth" }, { $ref: "#/components/parameters/ViewerWorkbench" } ]
     get:
       tags: [lineage]
       operationId: getFileVersionLineage
@@ -907,14 +1035,20 @@ paths:
         Causes of a file version, breadth first to `depth` hops along effect → cause edges (data-model §7). A simulation run's
         invoking tool execution (`tool_execution invoked simulation_run`) is part of the simulation run's hop, so a simulation
         output reaches its run, inputs, tool execution, agent run and snapshot within the default depth (0.4.14). Visible node keys are
-        `<entity_type>:<id>`; nodes in workbenches the caller can't read are redacted references, never expanded (ADR-020; grants
-        extend visibility in ticket 25). Agent runs and tool executions are visible only to the run's user (chat sessions are private).
+        `<entity_type>:<id>`; nodes the caller can't read are redacted references, never expanded (ADR-020). A file version is
+        readable through membership of its workbench or an active grant on its live file (0.4.16); after revocation it is a
+        redacted reference again. Agent runs and tool executions are visible only to the run's user (chat sessions are private).
+        Redacted keys are per viewer workbench: `workbench_id` (one the caller can read, else 404). It defaults to the root's
+        workbench only when the caller is a member there; for a root the caller reads through a grant it is required (422
+        `validation_failed`, `details.field` `workbench_id`). A visible simulation run's inputs that the caller can't read
+        show the redacted key as `version_id` and a null `sha256`.
         An unreadable root is 404. At most 500 nodes (`truncated`).
       responses:
         "200": { description: Lineage graph, content: { application/json: { schema: { $ref: "#/components/schemas/LineageGraph" } } } }
         "404": { $ref: "#/components/responses/Error" }
+        "422": { description: "`validation_failed`: `workbench_id` is required for a root shared with the caller", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
   /api/v1/lineage/simulations/{runId}:
-    parameters: [ { $ref: "#/components/parameters/RunId" }, { $ref: "#/components/parameters/Depth" } ]
+    parameters: [ { $ref: "#/components/parameters/RunId" }, { $ref: "#/components/parameters/Depth" }, { $ref: "#/components/parameters/ViewerWorkbench" } ]
     get:
       tags: [lineage]
       operationId: getSimulationLineage
@@ -922,21 +1056,31 @@ paths:
       responses:
         "200": { description: Lineage graph, content: { application/json: { schema: { $ref: "#/components/schemas/LineageGraph" } } } }
         "404": { $ref: "#/components/responses/Error" }
+        "422": { description: "`validation_failed`: `workbench_id` is required for a root shared with the caller", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
   /api/v1/lineage/agent-runs/{runId}:
-    parameters: [ { $ref: "#/components/parameters/RunId" }, { $ref: "#/components/parameters/Depth" } ]
+    parameters: [ { $ref: "#/components/parameters/RunId" }, { $ref: "#/components/parameters/Depth" }, { $ref: "#/components/parameters/ViewerWorkbench" } ]
     get:
       tags: [lineage]
       operationId: getAgentRunLineage
       description: Like file lineage, plus the run's own tool executions (`executed_in`) and outputs (`generated_by`) pointing at the root.
       responses:
         "200": { description: Lineage graph, content: { application/json: { schema: { $ref: "#/components/schemas/LineageGraph" } } } }
+        "404": { $ref: "#/components/responses/Error" }
+        "422": { description: "`validation_failed`: `workbench_id` is required for a root shared with the caller", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
   /api/v1/lineage/python-executions/{executionId}:
-    parameters: [ { name: executionId, in: path, required: true, schema: { $ref: "#/components/schemas/Uuid" } }, { $ref: "#/components/parameters/Depth" } ]
+    parameters: [ { name: executionId, in: path, required: true, schema: { $ref: "#/components/schemas/Uuid" } }, { $ref: "#/components/parameters/Depth" }, { $ref: "#/components/parameters/ViewerWorkbench" } ]
     get:
       tags: [lineage]
       operationId: getPythonExecutionLineage
+      description: |
+        Like file lineage from the Python execution (its inputs, the tool execution that invoked it, the agent run and the
+        configuration snapshot), plus its outputs and log (`generated_by`) pointing at the root (0.4.18). The
+        `sandbox_execution` node carries `code_sha256`, `image_digest`, `python_version`, `package_manifest_sha256`, `limits`,
+        `job_id` and its inputs with their SHA-256 (AR-10.4); the code text itself is only in `getPythonExecution`.
       responses:
         "200": { description: Lineage graph, content: { application/json: { schema: { $ref: "#/components/schemas/LineageGraph" } } } }
+        "404": { $ref: "#/components/responses/Error" }
+        "422": { description: "`validation_failed`: `workbench_id` is required for a root shared with the caller", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
 
   # ---------------------------------------------------------------- workbench events
   /api/v1/workbenches/{workbenchId}/events:
@@ -973,6 +1117,7 @@ components:
     Cursor: { name: cursor, in: query, schema: { type: string } }
     Limit: { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 200, default: 50 } }
     Depth: { name: depth, in: query, schema: { type: integer, minimum: 1, maximum: 10, default: 3 } }
+    ViewerWorkbench: { name: workbench_id, in: query, description: "The workbench the caller views lineage from; it scopes redacted keys (ADR-020). Default: the root's workbench, when the caller is a member there; otherwise required (422).", schema: { $ref: "#/components/schemas/Uuid" } }
     IdempotencyKey:
       name: Idempotency-Key
       in: header
@@ -1065,6 +1210,15 @@ components:
         permission: { type: string, const: read }
         created_at: { type: string, format: date-time }
         revoked_at: { type: [string, "null"], format: date-time }
+        source:
+          description: "listGrants only (0.4.17): where a shared resource comes from, for a grant that reaches the caller now (granted to them or to a workbench they are a member of, active, its resource and owner workbench live); otherwise null. The grant date is `created_at`."
+          oneOf:
+            - type: "null"
+            - type: object
+              required: [workbench_name, granted_by_name]
+              properties:
+                workbench_name: { type: string, description: The owner workbench's name }
+                granted_by_name: { type: string, description: Display name of the user who granted it }
 
     CatalogModel:
       type: object
@@ -1112,14 +1266,23 @@ components:
         - { $ref: "#/components/schemas/LibrarySkillInput" }
         - { $ref: "#/components/schemas/LibraryPromptInput" }
         - { $ref: "#/components/schemas/LibraryBundleInput" }
-        - { $ref: "#/components/schemas/LibraryPresetInput" }
+        - { $ref: "#/components/schemas/LibraryToolInput" }
       discriminator:
         propertyName: kind
         mapping:
           skill: '#/components/schemas/LibrarySkillInput'
           prompt: '#/components/schemas/LibraryPromptInput'
           bundle: '#/components/schemas/LibraryBundleInput'
-          tool: '#/components/schemas/LibraryPresetInput'
+          tool: '#/components/schemas/LibraryToolInput'
+    LibraryToolInput:
+      oneOf:
+        - { $ref: "#/components/schemas/LibraryPresetInput" }
+        - { $ref: "#/components/schemas/LibraryScriptInput" }
+      discriminator:
+        propertyName: tool_kind
+        mapping:
+          preset: '#/components/schemas/LibraryPresetInput'
+          script: '#/components/schemas/LibraryScriptInput'
     PresetBaseTool:
       type: object
       additionalProperties: false
@@ -1146,6 +1309,28 @@ components:
         base_tool: { $ref: "#/components/schemas/PresetBaseTool" }
         fixed_arguments: { type: object, additionalProperties: true }
         input_schema: { type: object, additionalProperties: true }
+    LibraryScriptInput:
+      type: object
+      additionalProperties: false
+      required: [kind, tool_kind, version, name, description, code_text, input_schema]
+      description: >-
+        Script tool (ADR-023, AR-4.7; 0.4.19). A call runs code_text as a python_execution job through the run_python
+        path (same limits, queue budget, caps, output validation and commit); the model supplies only arguments,
+        validated against input_schema and staged read-only at /input/.platform/args.json. input_schema must be a
+        closed object (additionalProperties false) using standard JSON Schema keywords; a top-level string property
+        marked "x-platform-file": true takes a file version ID, authorised for read at call time and at job start
+        and staged as /input/<property name> (the name must match [A-Za-z0-9._-]{1,128} and not be ., .. or
+        .platform; at most 20). Malformed schemas are config_invalid. Needs Python execution enabled on the
+        platform, not run_python in the snapshot. Permission: edit in its own workbench; replay never.
+      properties:
+        kind: { type: string, const: tool }
+        tool_kind: { type: string, const: script }
+        version: { $ref: "#/components/schemas/LibraryVersion" }
+        name: { type: string, pattern: '^[a-z][a-z0-9_]{2,47}$' }
+        description: { type: string, minLength: 1, maxLength: 2000 }
+        code_text: { type: string, minLength: 1, maxLength: 65536, description: Python 3 source, UTF-8, at most 64 KiB (bytes). }
+        input_schema: { type: object, additionalProperties: true }
+        timeout_s: { type: integer, minimum: 1, description: "The job's wall-clock limit (at most PYTHON_MAX_JOB_TIMEOUT_S); default: the snapshot's limits.python.job_timeout_s, else the platform default." }
     LibrarySkillInput:
       type: object
       additionalProperties: false
@@ -1294,7 +1479,7 @@ components:
       allOf:
         - { $ref: "#/components/schemas/LibraryItemCommon" }
         - type: object
-          description: Builtin or custom tool metadata. Presets include immutable base_tool and fixed_arguments.
+          description: Builtin or custom tool metadata. Presets include immutable base_tool and fixed_arguments; script tools their code_text, code_sha256 and optional timeout_s.
           required: [tool_id, input_schema, output_schema, required_permission]
           properties:
             kind: { type: string, const: tool }
@@ -1305,6 +1490,9 @@ components:
             required_permission: { type: string }
             base_tool: { $ref: "#/components/schemas/PresetBaseTool" }
             fixed_arguments: { type: object, additionalProperties: true }
+            code_text: { type: string }
+            code_sha256: { type: string, pattern: '^[0-9a-f]{64}$' }
+            timeout_s: { type: integer, minimum: 1 }
     LibraryItemVersion:
       oneOf:
         - { $ref: "#/components/schemas/LibrarySkillVersion" }
@@ -1384,6 +1572,40 @@ components:
             kind: { type: string, enum: [user, agent_run, simulation_run, sandbox_execution, restore, copy] }
             ref: { type: [string, "null"] }
             user_id: { $ref: "#/components/schemas/Uuid" }
+    TrashItem:
+      type: object
+      required: [id, kind, workbench_id, name, original_path, restore_path, original_folder_in_trash, deleted_at, deleted_by, purge_at]
+      properties:
+        id: { $ref: "#/components/schemas/Uuid" }
+        kind: { type: string, enum: [file, folder] }
+        workbench_id: { $ref: "#/components/schemas/Uuid" }
+        name: { type: string }
+        original_path: { type: string, description: "Where it was when deleted (its parent folder's current path and its name)" }
+        restore_path: { type: string, description: "The folder a restore puts it in: its original folder, or `/` when that folder is in the Trash" }
+        original_folder_in_trash: { type: boolean }
+        deleted_at: { type: string, format: date-time }
+        deleted_by:
+          type: [object, "null"]
+          description: Who deleted it; null when that wasn't recorded (some items deleted before the Trash existed)
+          required: [id, display_name]
+          properties: { id: { $ref: "#/components/schemas/Uuid" }, display_name: { type: string } }
+        purge_at: { type: string, format: date-time, description: "When the job-worker purges it permanently; it can't be restored from then on" }
+        latest_version: { type: [integer, "null"], description: Files only }
+        media_type: { type: [string, "null"], description: Files only }
+        size: { type: [integer, "null"], description: "Files only: the latest version's bytes" }
+        file_count: { type: [integer, "null"], description: "Folders only: files deleted with it" }
+    TrashListing:
+      type: object
+      required: [items, retention_days, next_cursor]
+      properties:
+        items: { type: array, maxItems: 200, items: { $ref: "#/components/schemas/TrashItem" } }
+        retention_days: { type: integer, minimum: 30, description: "Days an entry deleted now stays restorable (TRASH_RETENTION_DAYS, at least 30); each entry's own deadline is its `purge_at`" }
+        next_cursor: { type: [string, "null"] }
+    TrashRestoreInput:
+      type: object
+      additionalProperties: false
+      properties:
+        name: { $ref: "#/components/schemas/Name", description: "Restore under this name instead of the original (after a 409 `conflict`)" }
     FolderListing:
       type: object
       properties:
@@ -1471,10 +1693,11 @@ components:
         type: { $ref: "#/components/schemas/JobType" }
         status: { $ref: "#/components/schemas/JobStatus" }
         progress: { type: [number, "null"] }
-        failure_code: { type: [string, "null"], description: "For a failed simulation, the error category (for example `timeout`, `simulator_failure`, `infrastructure`)" }
+        failure_code: { type: [string, "null"], description: "For a failed simulation, the error category (for example `timeout`, `simulator_failure`, `infrastructure`); for a failed Python execution its failure code (`nonzero_exit`, `timeout`, `oom`, …)" }
         error: { oneOf: [ { type: "null" }, { $ref: "#/components/schemas/JobError" } ] }
         agent_run_id: { type: [string, "null"] }
         simulation_id: { type: [string, "null"] }
+        python_execution_id: { type: [string, "null"], description: "0.4.18: the `python_execution` job's execution" }
         cancel_requested: { type: boolean }
         cancel_status: { type: [string, "null"], enum: [null, pending, accepted, rejected], description: "pending: recorded, not yet answered by the executor" }
         attempt: { type: integer }
@@ -1486,7 +1709,7 @@ components:
       description: Structured job error (AR-6.3). Simulator errors keep the Simulator Service category and code.
       required: [category, code, message]
       properties:
-        category: { type: string, enum: [input_validation, simulator_failure, timeout, cancelled, infrastructure, authentication, conflict, not_found, access_revoked] }
+        category: { type: string, enum: [input_validation, simulator_failure, timeout, cancelled, infrastructure, authentication, conflict, not_found, access_revoked, execution_failure], description: "`execution_failure` (0.4.18): a Python execution's own failure (`nonzero_exit`, `oom`, `output_quota_exceeded`); `code` is the execution's failure code" }
         code: { type: string, description: "For example `solver_diverged`, `timeout`, `worker_lost`, `job_lost`, `checksum_mismatch`, `not_cancellable`" }
         message: { type: string }
         retryable: { type: boolean }
@@ -1501,7 +1724,10 @@ components:
         progress: { type: [number, "null"] }
         simulator_version: { type: [string, "null"] }
         parameters: { type: object, additionalProperties: true }
-        inputs: { type: array, items: { type: object, properties: { name: { type: string }, version_id: { $ref: "#/components/schemas/Uuid" }, sha256: { type: string } } } }
+        inputs:
+          type: array
+          description: "Pinned inputs. An input from another workbench that no active grant reaches from this simulation's workbench or the caller (for example after revocation) keeps only its `name`; `version_id` and `sha256` are null (0.4.16)."
+          items: { type: object, properties: { name: { type: string }, version_id: { type: [string, "null"], format: uuid }, sha256: { type: [string, "null"] } } }
         output_folder: { $ref: "#/components/schemas/Path" }
         label: { type: [string, "null"] }
         agent_run_id: { type: [string, "null"] }
@@ -1534,20 +1760,32 @@ components:
                     description: "kept_running: `cancel_simulations` was false; not_cancellable: the simulator can't stop it, so it will finish"
     PythonExecution:
       type: object
+      required: [id, job_id, workbench_id, status, code_text, code_sha256, inputs, outputs]
       properties:
         id: { $ref: "#/components/schemas/Uuid" }
         job_id: { $ref: "#/components/schemas/Uuid" }
+        workbench_id: { $ref: "#/components/schemas/Uuid" }
+        tool_id: { type: string, description: "`run_python`, or the `script` tool that supplied the code" }
+        tool_version: { type: string }
+        tool_execution_id: { type: [string, "null"], description: Only for the run's own user }
+        agent_run_id: { type: [string, "null"], description: Only for the run's own user }
         status: { $ref: "#/components/schemas/JobStatus" }
-        failure_code: { type: [string, "null"] }
+        failure_code: { type: [string, "null"], description: "nonzero_exit, timeout, oom, output_quota_exceeded, cancelled, sandbox_lost, worker_lost, access_revoked, queue_timeout, staging_capacity_exceeded or internal" }
         exit_code: { type: [integer, "null"] }
         code_text: { type: string }
         code_sha256: { type: string }
-        environment: { type: object, properties: { image_digest: { type: string }, python_version: { type: string }, package_manifest_sha256: { type: string } } }
+        environment: { type: object, properties: { image_digest: { type: [string, "null"] }, python_version: { type: [string, "null"] }, package_manifest_sha256: { type: [string, "null"] } } }
         limits: { type: object, additionalProperties: true }
-        inputs: { type: array, items: { type: object, properties: { mount_name: { type: string }, version_id: { $ref: "#/components/schemas/Uuid" }, sha256: { type: string } } } }
-        outputs: { type: array, items: { $ref: "#/components/schemas/FileVersion" } }
+        output_folder: { type: string, description: The logical folder the outputs and the log are committed to }
+        inputs: { type: array, items: { type: object, properties: { mount_name: { type: string }, version_id: { type: [string, "null"] }, sha256: { type: [string, "null"] } } } }
+        outputs: { type: array, items: { allOf: [ { $ref: "#/components/schemas/FileVersion" }, { type: object, properties: { path: { type: string } } } ] } }
         log_version_id: { type: [string, "null"] }
         rejected_outputs: { type: array, items: { type: object, additionalProperties: true } }
+        stdout_bytes: { type: [integer, "null"] }
+        stderr_bytes: { type: [integer, "null"] }
+        created_at: { type: string, format: date-time }
+        started_at: { type: [string, "null"], format: date-time }
+        ended_at: { type: [string, "null"], format: date-time }
 
     LineageGraph:
       type: object

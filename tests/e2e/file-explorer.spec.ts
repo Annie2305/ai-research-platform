@@ -1,5 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
-import { clearPreferencesEachTest, item, openWorkbench, runAction, seedFile, tree, unique } from "./helpers";
+import { apiUpload, clearPreferencesEachTest, item, openWorkbench, runAction, seedFile, tree, unique } from "./helpers";
 
 /**
  * Phase 1 slice 3, ticket 01: File Explorer browse, upload and create folder (PR-5.1, PR-5.2, PR-5.6),
@@ -184,7 +184,26 @@ test.describe("moving items (ticket 02, PR-5.3)", () => {
     await page.keyboard.press("Enter");
     await panel.getByRole("button", { name: "Move here" }).click();
     await expect(panel).toHaveCount(0);
-    await expect(item(page, dst).getByRole("treeitem", { name: file, exact: true })).toBeVisible();
+    const moved = item(page, dst).getByRole("treeitem", { name: file, exact: true });
+    await expect(moved).toBeVisible();
+    // Focus follows the item to its new place (HC-10), once the listings have refreshed.
+    await expect(moved).toBeFocused();
+    await expect(item(page, src).getByRole("treeitem", { name: file, exact: true })).toHaveCount(0);
+  });
+
+  test("cancelling a move while search results cover the tree puts focus in the search field, not on the page", async ({ page }) => {
+    const { src, file } = await seedMoveCase(page);
+    await item(page, src).click();
+    await item(page, file).click();
+    await runAction(page, "Move…");
+    const panel = page.getByRole("region", { name: "Move item" });
+    await expect(panel).toBeFocused();
+    const searchbox = page.getByRole("combobox", { name: "Search by name or path", exact: true });
+    await searchbox.fill(file);
+    await expect(page.getByRole("listbox", { name: "Search results" })).toBeVisible();
+    await panel.getByRole("button", { name: "Cancel" }).click();
+    await expect(panel).toHaveCount(0);
+    await expect(searchbox).toBeFocused();
   });
 
   test("won't move a folder into itself, and Escape cancels a move", async ({ page }) => {
@@ -198,11 +217,12 @@ test.describe("moving items (ticket 02, PR-5.3)", () => {
     await expect(panel).toHaveCount(0);
   });
 
-  test("a viewer can't move: no Move button and nothing is draggable", async ({ page }) => {
+  test("a viewer can't move: no Move action and nothing is draggable", async ({ page }) => {
     await openWorkbench(page, "Shared Methods");
-    await item(page, "protocols").click();
-    await expect(page.getByRole("button", { name: "Actions for protocols" })).toBeDisabled();
     await expect(tree(page).locator("[draggable=true]")).toHaveCount(0);
+    await item(page, "protocols").locator("> div").click({ button: "right" });
+    await expect(page.getByRole("menu").getByRole("menuitem")).toHaveText(["No actions for this folder"]);
+    await expect(page.getByRole("menu").getByRole("menuitem")).toBeDisabled();
   });
 });
 
@@ -322,8 +342,9 @@ test.describe("managing files (ticket 02)", () => {
 
     await shared.getByRole("treeitem", { name: "material-properties.csv", exact: true }).click();
     await expect(page.getByTestId("explorer-target")).toHaveText("Shared: material-properties.csv (read-only)");
-    await page.getByRole("button", { name: "Actions for material-properties.csv" }).click();
-    await expect(page.getByRole("menuitem")).toHaveText([/Open/, /Version history/]);
+    await shared.getByRole("treeitem", { name: "material-properties.csv", exact: true }).click({ button: "right" });
+    // Its source first (ticket 49), then read actions only.
+    await expect(page.getByRole("menuitem")).toHaveText([/^Shared from /, /Open/, /Version history/]);
     await page.getByRole("menuitem", { name: "Version history" }).click();
     await page.getByTestId("version-option").first().click();
     await expect(page.getByTestId("panel-viewer").getByRole("button", { name: "Edit", exact: true })).toHaveCount(0);
@@ -333,8 +354,7 @@ test.describe("managing files (ticket 02)", () => {
   test("a viewer gets version history only: no rename, move, copy, delete or restore", async ({ page }) => {
     await openWorkbench(page, "Shared Methods");
     await item(page, "protocols").click();
-    await item(page, "reflow-profile.md").click();
-    await page.getByRole("button", { name: "Actions for reflow-profile.md" }).click();
+    await item(page, "reflow-profile.md").click({ button: "right" });
     await expect(page.getByRole("menuitem")).toHaveText([/Open/, /Version history/]);
     await page.keyboard.press("Escape");
     await item(page, "reflow-profile.md").focus();
@@ -417,3 +437,341 @@ test.describe("right-click menus and the shared split (ticket 37)", () => {
     await expect.poll(async () => Math.abs((await shared.boundingBox())!.y - moved)).toBeLessThan(3);
   });
 });
+
+test.describe("the item menu is the only entry point for item actions (HC-10)", () => {
+  const menu = (page: Page) => page.getByRole("menu");
+  /** Items of the open menu, by text. */
+  const menuTexts = (page: Page) => menu(page).getByRole("menuitem").allTextContents();
+
+  for (const size of [{ width: 1440, height: 900 }, { width: 390, height: 844 }]) {
+    test(`no File type filter or toolbar Actions at ${size.width} px; search, scope, Upload file and New folder stay in reach`, async ({ page }) => {
+      await page.setViewportSize(size);
+      await openWorkbench(page, "CoWoS-AP6");
+      if (size.width < 900) await page.getByRole("tablist", { name: "Workspace panes", exact: true }).getByRole("tab", { name: "Files", exact: true }).click();
+      const explorer = page.getByRole("region", { name: "File Explorer", exact: true });
+      await expect(explorer.getByRole("combobox", { name: "File type" })).toHaveCount(0);
+      await expect(explorer.getByRole("button", { name: /^Actions/ })).toHaveCount(0);
+      for (const control of [
+        explorer.getByRole("combobox", { name: "Search by name or path", exact: true }),
+        explorer.getByRole("radio", { name: "This workbench", exact: true }),
+        explorer.getByRole("radio", { name: "Shared with it", exact: true }),
+        explorer.getByRole("button", { name: "Upload file", exact: true }),
+        explorer.getByRole("button", { name: "New folder", exact: true }),
+      ]) {
+        await expect(control).toBeInViewport();
+      }
+      // The menu is the only place for item actions, so both trees say how to open it.
+      await expect(tree(page)).toHaveAccessibleDescription(/Shift\+F10.*right-click.*touch and hold/);
+      await expect(page.getByRole("tree", { name: "Shared with this workbench" })).toHaveAccessibleDescription(/Shift\+F10.*right-click.*touch and hold/);
+      for (const dark of [false, true]) {
+        await page.evaluate((d) => document.documentElement.classList.toggle("dark", d), dark);
+        expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(size.width);
+      }
+    });
+  }
+
+  test("right-click, Shift+F10 and the context-menu key open the same menu for the intended item; closing it returns focus there", async ({ page }) => {
+    const dir = unique("hc10");
+    await seedFile(page, `/${dir}/a.txt`, "a");
+    await item(page, dir).click();
+    await expect(item(page, "a.txt")).toBeVisible();
+    const fileMenu = [/Open/, /Version history/, /Rename…/, /Move…/, /Make a copy…/, /Delete…/];
+
+    // Focus starts on the folder; right-clicking the file targets the file, and Escape puts focus on the file.
+    await item(page, dir).focus();
+    await item(page, "a.txt").click({ button: "right" });
+    await expect(menu(page).getByRole("menuitem")).toHaveText(fileMenu);
+    const viaPointer = await menuTexts(page);
+    await page.keyboard.press("Escape");
+    await expect(menu(page)).toHaveCount(0);
+    await expect(item(page, "a.txt")).toBeFocused();
+    await expect(item(page, "a.txt")).toHaveAttribute("aria-selected", "true");
+
+    // Shift+F10 on the folder: the folder's menu; Escape returns to the folder.
+    await item(page, dir).focus();
+    await page.keyboard.press("Shift+F10");
+    await expect(menu(page).getByRole("menuitem", { name: "New folder here…" })).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(item(page, dir)).toBeFocused();
+
+    // Shift+F10 and the context-menu key on the file: the same menu as the right-click.
+    for (const key of ["Shift+F10", "ContextMenu"]) {
+      await item(page, "a.txt").focus();
+      await page.keyboard.press(key);
+      await expect(menu(page).getByRole("menuitem")).toHaveText(fileMenu);
+      expect(await menuTexts(page)).toEqual(viaPointer);
+      await page.keyboard.press("Escape");
+      await expect(item(page, "a.txt")).toBeFocused();
+    }
+
+    // A command that moves focus on keeps it there: Move… focuses its instructions, not the item.
+    await item(page, "a.txt").press("Shift+F10");
+    await menu(page).getByRole("menuitem", { name: /^Move…/ }).click();
+    const movePanel = page.getByRole("region", { name: "Move item" });
+    await expect(movePanel).toBeFocused();
+    await page.waitForTimeout(300); // past the menu's exit animation and its close-focus step
+    await expect(movePanel).toBeFocused();
+    // Leaving move mode (Escape, or the panel's Cancel) puts focus back on the item that was being moved.
+    await page.keyboard.press("Escape");
+    await expect(movePanel).toHaveCount(0);
+    await expect(item(page, "a.txt")).toBeFocused();
+    await page.keyboard.press("Shift+F10");
+    await menu(page).getByRole("menuitem", { name: /^Move…/ }).click();
+    await expect(movePanel).toBeFocused();
+    await movePanel.getByRole("button", { name: "Cancel" }).click();
+    await expect(movePanel).toHaveCount(0);
+    await expect(item(page, "a.txt")).toBeFocused();
+
+    // Commands keep their confirmations: Delete… asks first, and Cancel keeps the file.
+    await item(page, "a.txt").press("Shift+F10");
+    await menu(page).getByRole("menuitem", { name: /^Delete…/ }).click();
+    const confirm = page.getByRole("dialog", { name: "Delete file?" });
+    await expect(confirm).toBeVisible();
+    await page.waitForTimeout(300); // the closing menu doesn't take focus back from the dialog
+    expect(await confirm.evaluate((el) => el.contains(document.activeElement))).toBe(true);
+    await confirm.getByRole("button", { name: "Cancel" }).click();
+    await expect(item(page, "a.txt")).toBeVisible();
+  });
+
+  test("an item dialog returns focus to its item when it closes, or to a neighbour once the item is gone", async ({ page }) => {
+    const dir = unique("hc10dlg");
+    await seedFile(page, `/${dir}/a.txt`, "a");
+    for (const n of ["b.txt", "c.txt"]) await apiUpload(page, `/${dir}/${n}`, n);
+    await page.reload();
+    await item(page, dir).click();
+    await expect(item(page, "c.txt")).toBeVisible();
+
+    // Delete… then Cancel: back on the file, and the tree's arrow keys carry on from it.
+    await item(page, "b.txt").focus();
+    await page.keyboard.press("Shift+F10");
+    await page.getByRole("menu").getByRole("menuitem", { name: /^Delete…/ }).click();
+    await page.getByRole("dialog", { name: "Delete file?" }).getByRole("button", { name: "Cancel" }).click();
+    await expect(item(page, "b.txt")).toBeFocused();
+    await page.keyboard.press("ArrowDown");
+    await expect(item(page, "c.txt")).toBeFocused();
+
+    // Rename… then Escape, and F2 then Escape: back on the file.
+    await item(page, "b.txt").focus();
+    await page.keyboard.press("Shift+F10");
+    await page.getByRole("menu").getByRole("menuitem", { name: /^Rename…/ }).click();
+    await expect(page.getByRole("dialog", { name: "Rename file" })).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(item(page, "b.txt")).toBeFocused();
+    await page.keyboard.press("ArrowUp");
+    await expect(item(page, "a.txt")).toBeFocused();
+    await item(page, "b.txt").focus();
+    await page.keyboard.press("F2");
+    await page.getByRole("dialog", { name: "Rename file" }).getByRole("button", { name: "Cancel" }).click();
+    await expect(item(page, "b.txt")).toBeFocused();
+
+    // Make a copy… then Cancel; then a rename that succeeds keeps focus on the (renamed) item.
+    await page.keyboard.press("Shift+F10");
+    await page.getByRole("menu").getByRole("menuitem", { name: /^Make a copy…/ }).click();
+    await page.getByRole("dialog", { name: "Make a copy" }).getByRole("button", { name: "Cancel" }).click();
+    await expect(item(page, "b.txt")).toBeFocused();
+    await page.keyboard.press("Shift+F10");
+    await page.getByRole("menu").getByRole("menuitem", { name: /^Rename…/ }).click();
+    await page.getByLabel("File name", { exact: true }).fill("b2.txt");
+    await page.getByRole("button", { name: "Rename", exact: true }).click();
+    await expect(item(page, "b2.txt")).toBeFocused();
+
+    // A delete that succeeds: the item is gone, so focus goes to the next one.
+    await page.keyboard.press("Shift+F10");
+    await page.getByRole("menu").getByRole("menuitem", { name: /^Delete…/ }).click();
+    await page.getByRole("dialog", { name: "Delete file?" }).getByRole("button", { name: "Delete file" }).click();
+    await expect(item(page, "b2.txt")).toHaveCount(0);
+    await expect(item(page, "c.txt")).toBeFocused();
+  });
+
+  test("the empty-space menu's New folder… and Upload file… go to the workbench root, not the selected folder", async ({ page }) => {
+    const dir = unique("hc10sel");
+    await seedFile(page, `/${dir}/inside.txt`, "x");
+    await item(page, dir).click();
+    await expect(page.getByTestId("explorer-target")).toHaveText(`Into: /${dir}`);
+
+    const blank = async () => {
+      const body = page.getByTestId("explorer-root-drop");
+      await body.evaluate((el) => (el.parentElement!.scrollTop = el.parentElement!.scrollHeight));
+      const box = (await body.boundingBox())!;
+      await body.click({ button: "right", position: { x: 20, y: box.height - 6 } });
+      await expect(page.getByRole("menu").getByRole("menuitem")).toHaveText([/Upload file…/, /New folder…/]);
+    };
+    await blank();
+    await page.getByRole("menu").getByRole("menuitem", { name: /New folder…/ }).click();
+    const dialog = page.getByRole("dialog", { name: "New folder" });
+    await expect(dialog).toContainText("Create a folder in /.");
+    const folder = unique("hc10root");
+    await dialog.getByLabel("Folder name", { exact: true }).fill(folder);
+    await dialog.getByRole("button", { name: "Create folder" }).click();
+    await expect(page.getByRole("status").filter({ hasText: /^Created folder / })).toHaveText(`Created folder /${folder}.`);
+    await expect(item(page, folder)).toHaveAttribute("aria-level", "1");
+    await expect(item(page, dir).getByRole("treeitem", { name: folder, exact: true })).toHaveCount(0);
+
+    await item(page, dir).locator("> div").click(); // the folder is selected (and closed) again
+    await item(page, dir).locator("> div").click();
+    await expect(page.getByTestId("explorer-target")).toHaveText(`Into: /${dir}`);
+    await blank();
+    const chooser = page.waitForEvent("filechooser");
+    await page.getByRole("menu").getByRole("menuitem", { name: /Upload file…/ }).click();
+    const name = `${unique("hc10up")}.txt`;
+    await (await chooser).setFiles({ name, mimeType: "text/plain", buffer: Buffer.from("root") });
+    await expect(page.getByRole("status").filter({ hasText: /^Uploaded / })).toHaveText(`Uploaded ${name} (v1) to / in CoWoS-AP6.`);
+    await expect(item(page, name)).toHaveAttribute("aria-level", "1");
+  });
+
+  test("the toolbar's New folder dialog returns focus to the button when it closes", async ({ page }) => {
+    await openWorkbench(page, "CoWoS-AP6");
+    const upload = page.getByRole("button", { name: "Upload file", exact: true });
+    const newFolder = page.getByRole("button", { name: "New folder", exact: true });
+    await upload.focus();
+    await page.keyboard.press("Tab");
+    await expect(newFolder).toBeFocused();
+    await page.keyboard.press("Enter");
+    const dialog = page.getByRole("dialog", { name: "New folder" });
+    await expect(dialog).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(dialog).toHaveCount(0);
+    await expect(newFolder).toBeFocused();
+
+    await page.keyboard.press("Enter");
+    await dialog.getByRole("button", { name: "Cancel" }).click();
+    await expect(newFolder).toBeFocused();
+
+    await page.keyboard.press("Enter");
+    await dialog.getByLabel("Folder name", { exact: true }).fill(unique("hc10btn"));
+    await dialog.getByRole("button", { name: "Create folder" }).click();
+    await expect(dialog).toHaveCount(0);
+    await expect(newFolder).toBeFocused();
+  });
+
+  test("when the last item is deleted, or a dialog closes over an empty tree, focus rests on the tree itself", async ({ page }) => {
+    await page.goto("/");
+    const created = await page.request.post("/api/v1/workbenches", { data: { name: unique("hc10empty") } });
+    expect(created.status()).toBe(201);
+    const workbench = (await created.json()) as { id: string };
+    try {
+      await page.goto(`/w/${workbench.id}`);
+      await apiUpload(page, "/only.txt", "only");
+      await page.reload();
+      await item(page, "only.txt").focus();
+      await page.keyboard.press("Shift+F10");
+      await page.getByRole("menu").getByRole("menuitem", { name: /^Delete…/ }).click();
+      await page.getByRole("dialog", { name: "Delete file?" }).getByRole("button", { name: "Delete file" }).click();
+      await expect(item(page, "only.txt")).toHaveCount(0);
+      await expect(tree(page)).toBeFocused();
+      await expect(tree(page)).toContainText("No files yet");
+
+      // New folder… from the empty tree's blank space, cancelled: focus is back on the tree.
+      await page.getByTestId("explorer-root-drop").click({ button: "right", position: { x: 20, y: 40 } });
+      await page.getByRole("menu").getByRole("menuitem", { name: /New folder…/ }).click();
+      const dialog = page.getByRole("dialog", { name: "New folder" });
+      await expect(dialog).toContainText("Create a folder in /.");
+      await dialog.getByRole("button", { name: "Cancel" }).click();
+      await expect(dialog).toHaveCount(0);
+      await expect(tree(page)).toBeFocused();
+    } finally {
+      await page.request.delete(`/api/v1/workbenches/${workbench.id}`);
+    }
+  });
+
+  test.describe("compact layout, keyboard", () => {
+    test.use({ viewport: { width: 390, height: 844 } });
+
+    test("a right-click menu stays fully on screen wherever the pointer is, shortcuts included", async ({ page }) => {
+      const dir = unique("hc10edge");
+      const name = `${dir}.txt`;
+      await seedFile(page, `/${dir}/${name}`, "edge");
+      await page.getByRole("tablist", { name: "Workspace panes", exact: true }).getByRole("tab", { name: "Files", exact: true }).click();
+      await item(page, dir).click();
+      const row = item(page, name).locator("> div");
+      for (const x of [20, 195, 370]) {
+        await row.scrollIntoViewIfNeeded();
+        const box = (await row.boundingBox())!;
+        await page.mouse.click(x, box.y + box.height / 2, { button: "right" });
+        const menu = page.getByRole("menu");
+        await expect(menu.getByRole("menuitem")).toHaveText([/Open/, /Version history/, /Rename…/, /Move…/, /Make a copy…/, /Delete…/]);
+        await page.waitForTimeout(200); // past the open animation's zoom
+        const m = (await menu.boundingBox())!;
+        expect(m.x, `menu left edge, pointer at ${x}`).toBeGreaterThanOrEqual(0);
+        expect(m.x + m.width, `menu right edge, pointer at ${x}`).toBeLessThanOrEqual(390);
+        for (const shortcut of ["Enter", "F2", "Del"]) {
+          const s = menu.getByText(shortcut, { exact: true });
+          const b = (await s.boundingBox())!;
+          expect(b.x + b.width, `${shortcut}, pointer at ${x}`).toBeLessThanOrEqual(m.x + m.width);
+          expect(await s.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true);
+        }
+        await page.keyboard.press("Escape");
+        await expect(menu).toHaveCount(0);
+      }
+    });
+
+    for (const command of ["Open", "Version history"]) {
+      test(`${command} from the item menu shows Results with focus on the opened file's tab`, async ({ page }) => {
+        const dir = unique("hc10open");
+        const name = `${dir}.txt`;
+        await seedFile(page, `/${dir}/${name}`, "opened");
+        const panes = page.getByRole("tablist", { name: "Workspace panes", exact: true });
+        await panes.getByRole("tab", { name: "Files", exact: true }).click();
+        await item(page, dir).click();
+        await item(page, name).focus();
+        await page.keyboard.press("Shift+F10");
+        await page.getByRole("menu").getByRole("menuitem", { name: new RegExp(`^${command}`) }).press("Enter");
+        if (command === "Version history") {
+          // Version history opens the viewer's version picker, which has focus (it hides the rest from the
+          // accessibility tree while open); Escape closes it onto the viewer.
+          const picker = page.getByRole("menu", { name: /^Version: / });
+          await expect(picker).toBeVisible();
+          await page.waitForTimeout(300); // past the item menu's exit: focus stays in the picker
+          expect(await picker.evaluate((el) => el.contains(document.activeElement))).toBe(true);
+          await page.keyboard.press("Escape");
+          await expect(page.getByRole("menu")).toHaveCount(0);
+          expect(await page.getByTestId("panel-viewer").evaluate((el) => el.contains(document.activeElement))).toBe(true);
+          await expect(panes.getByRole("tab", { name: "Results", exact: true })).toHaveAttribute("aria-selected", "true");
+          return;
+        }
+        await expect(panes.getByRole("tab", { name: "Results", exact: true })).toHaveAttribute("aria-selected", "true");
+        const tab = page.getByRole("tablist", { name: "Open files", exact: true }).getByRole("tab", { name, exact: true });
+        await expect(tab).toBeFocused();
+        await expect(page.getByRole("menu")).toHaveCount(0);
+        await page.waitForTimeout(300); // nothing takes it back once the menu has gone
+        await expect(tab).toBeFocused();
+      });
+    }
+  });
+
+  test.describe("touch, compact layout", () => {
+    test.use({ hasTouch: true, viewport: { width: 390, height: 844 } });
+
+    test("a long-press opens the pressed item's menu, inside the screen; closing it returns focus to the item", async ({ page }) => {
+      const dir = unique("hc10touch");
+      await seedFile(page, `/${dir}/pressed.txt`, "p");
+      await page.getByRole("tablist", { name: "Workspace panes", exact: true }).getByRole("tab", { name: "Files", exact: true }).click();
+      await page.touchscreen.tap(...(await centre(item(page, dir).locator("> div"))));
+      await expect(item(page, "pressed.txt")).toBeVisible();
+      // Another item has focus first, so the menu's own return focus would go to the wrong place.
+      await item(page, dir).focus();
+
+      const [x, y] = await centre(item(page, "pressed.txt").locator("> div"));
+      const cdp = await page.context().newCDPSession(page);
+      await cdp.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x, y }] });
+      await expect(menu(page).getByRole("menuitem")).toHaveText([/Open/, /Version history/, /Rename…/, /Move…/, /Make a copy…/, /Delete…/]);
+      await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+      await expect(menu(page)).toBeVisible();
+      await expect(page.locator(`[data-entry-id][aria-label="pressed.txt"]`)).toHaveAttribute("aria-selected", "true");
+      const box = (await menu(page).boundingBox())!;
+      expect(box.x).toBeGreaterThanOrEqual(0);
+      expect(box.x + box.width).toBeLessThanOrEqual(390);
+      expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
+
+      await page.keyboard.press("Escape");
+      await expect(menu(page)).toHaveCount(0);
+      await expect(item(page, "pressed.txt")).toBeFocused();
+    });
+  });
+});
+
+async function centre(locator: ReturnType<Page["locator"]>): Promise<[number, number]> {
+  await locator.scrollIntoViewIfNeeded();
+  const box = (await locator.boundingBox())!;
+  return [box.x + Math.min(40, box.width / 2), box.y + box.height / 2];
+}

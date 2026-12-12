@@ -297,7 +297,7 @@ Use these terms consistently in code, APIs, documentation and UI.
 - **PR-5.2** [C] Logical folders in PostgreSQL are authoritative. S3 prefixes never define structure.
 - **PR-5.3** [P] Rename and move are metadata-only and keep the same file ID.
 - **PR-5.4** [P] Copy creates a new file with a `copied_from` edge. A cross-workbench copy rewrites the bytes into the destination workbench (ADR-004).
-- **PR-5.5** [P] Delete is a soft delete. Versions and lineage are kept.
+- **PR-5.5** [P] Delete moves the file or folder to its workbench's Trash, where it can be restored with its versions and lineage for 30 days. After that it is purged automatically and permanently, with every version and its stored bytes (Product Owner, 2026-12-12; HC-06). Lineage edges and audit events keep their IDs.
 - **PR-5.6** [P] Names are unique among non-deleted siblings.
 - **PR-5.7** [P] The explorer updates through the per-workbench event stream.
 - **PR-5.8** [P] Search matches name and path only.
@@ -660,7 +660,7 @@ The platform HTTP contract implemented by the mock is defined in [simulator-serv
 - Real Underfill Simulator integration, GPU execution, numerical validation (Phase 6 or a separate track).
 - Kubernetes deployment, and the production sandbox runtime and staging mechanism (Phase 6).
 - PDF editing. Image editing.
-- Hard deletion, retention or purge, and pack compaction (F-07 open).
+- Hard deletion on demand, and retention rules other than the Trash. *(The Product Owner's 2026-12-12 decision (HC-06) brought the Trash into the MVP: a 30-day retention, then an automatic permanent purge with pack compaction. F-07 stays open for everything else.)*
 - Deleting or archiving workbenches.
 - Cross-workbench write. Grants on sessions, jobs or configuration.
 - Full-text search.
@@ -685,9 +685,9 @@ The platform HTTP contract implemented by the mock is defined in [simulator-serv
 |---|---|---|---|
 | **D-01** | Provider attribution header policy (`AGENT_PROVIDER_ATTRIBUTION`: `none` or `pi-default`) | No default. `none` in Compose and CI. | Production LLM use (Phase 6). Not the MVP. |
 | **D-02** | RA-01: named individual risk owner, and confirmation of the 2027-05-13 expiry date | **Decided 2026-11-13:** the Product Owner who signed off v0.4 is the named risk owner. Expiry 2027-05-13 confirmed. | — (closed) |
-| **D-03** | Python limits and timeouts (120 s default / 600 s max job timeout, 2 vCPU, 4 GiB, 512 MiB output, 50 files, 2 concurrent per workbench) | As listed [P] | Phase 5 |
-| **D-04** | Python sandbox image package set (for example numpy, pandas, scipy, matplotlib, …) and the Python version | To be proposed in Phase 5 | Phase 5 |
-| **D-05** | Python output allowlist (`csv tsv txt md json png jpg jpeg svg html pdf`) and committing valid outputs on a non-zero exit | As listed [P] | Phase 5 |
+| **D-03** | Python limits and timeouts (120 s default / 600 s max job timeout, 2 vCPU, 4 GiB, 512 MiB output, 50 files, 2 concurrent per workbench) | **Decided 2026-12-02:** the listed defaults. They are deployment configuration, so they may be retuned for the company cluster without a code change. | — (closed) |
+| **D-04** | Python sandbox image package set (for example numpy, pandas, scipy, matplotlib, …) and the Python version | **Decided 2026-12-02:** Python 3.13 with numpy, pandas, scipy, matplotlib, openpyxl and scikit-learn (versions pinned in the image manifest, PR-8.5). | — (closed) |
+| **D-05** | Python output allowlist (`csv tsv txt md json png jpg jpeg svg html pdf`) and committing valid outputs on a non-zero exit | **Decided 2026-12-02:** the listed allowlist; on a non-zero exit the run is `failed` and valid outputs are still committed ([agent-tools.md](../api/agent-tools.md#run_python)). | — (closed) |
 | **D-06** | Whether cancelling an agent run cancels the simulations it submitted | **Decided 2026-11-18:** the user chooses. When the run has submitted simulations that are still active, cancelling asks whether to stop them too; the default is to keep them running. Simulations can still be cancelled on their own later. | — (closed) |
 | **D-07** | Skill caps (32 KiB per skill, 96 KiB total) and text-only resources | **Decided 2026-11-14:** the Product Owner confirmed the proposed caps and the text-only rule unchanged. | — (closed) |
 | **D-08** | Content origin in production as a separate registrable domain (IT and Security) | Required [P] | Phase 6 |

@@ -14,6 +14,18 @@ export class ApiProblem extends Error {
   }
 }
 
+/**
+ * A refusal by the central authorisation module (`authorize`): 404 for a non-member, 403 for a member whose role
+ * doesn't allow the action. Audited as an authorisation denial (AR-13.4), like every `forbidden`.
+ */
+export class AccessDenied extends ApiProblem {
+  constructor(status: 403 | 404, readonly workbenchId: string, readonly action: string, message?: string, details?: Record<string, unknown>) {
+    super(status, status === 404 ? "not_found" : "forbidden", message ?? (status === 404 ? "Not found" : "Not allowed"), details);
+  }
+}
+/** Whether a failure is an authorisation denial: one from `authorize`, or any `forbidden`. */
+export const isDenial = (e: unknown): e is ApiProblem => e instanceof AccessDenied || (e instanceof ApiProblem && e.code === "forbidden");
+
 /** Inaccessible and non-existent resources are indistinguishable (AR-11.3). */
 export const notFound = () => new ApiProblem(404, "not_found", "Not found");
 /** The caller can read the resource, but the action is denied. */

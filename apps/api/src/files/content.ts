@@ -2,7 +2,8 @@ import { createHash, randomBytes } from "node:crypto";
 import type pg from "pg";
 import type { ServerResponse } from "node:http";
 import { CONTENT_ORIGIN_PREVIEW_TYPES, contentOriginHeaders, hasSignatureOf, signatureLength } from "@arp/shared-types/file-serving";
-import { ApiProblem, notFound } from "../errors.ts";
+import { AccessDenied, ApiProblem, isDenial, notFound } from "../errors.ts";
+import { recordAudit } from "../audit/audit.ts";
 import type { Files } from "./files.ts";
 
 /**
@@ -57,28 +58,49 @@ export class ContentTokens {
   }
 
   private async owner(tokenHash: string) {
-    return (await this.pool.query<{ user_id: string; file_id: string; file_version_id: string }>(
-      "SELECT t.user_id, v.file_id, t.file_version_id FROM access_tokens t JOIN file_versions v ON v.id=t.file_version_id WHERE t.token_sha256=$1", [tokenHash])).rows[0];
+    return (await this.pool.query<{ user_id: string; file_id: string; file_version_id: string; workbench_id: string; purpose: string }>(
+      "SELECT t.user_id, v.file_id, t.file_version_id, t.workbench_id, t.purpose FROM access_tokens t JOIN file_versions v ON v.id=t.file_version_id WHERE t.token_sha256=$1", [tokenHash])).rows[0];
+  }
+
+  /**
+   * Reads the token's version as its owner. A refusal because the owner lost access since issue (removed, disabled)
+   * is an authorisation denial, recorded for the token's owner (AR-13.4); the caller gets 404 whatever the reason
+   * (removed, demoted, disabled).
+   */
+  private async readAsOwner(t: NonNullable<Awaited<ReturnType<ContentTokens["owner"]>>>, requestId: string | undefined) {
+    try {
+      return await this.files.read(t.user_id, t.file_id, t.file_version_id);
+    } catch (e) {
+      if (isDenial(e)) {
+        await recordAudit(this.pool, {
+          actorUserId: t.user_id, actorKind: "user", action: "authorization.denied", outcome: "denied", workbenchId: t.workbench_id,
+          resourceType: "file_version", resourceId: t.file_version_id, requestId: requestId ?? null,
+          details: { route: t.purpose === "preview" ? "GET /p/:token" : "GET /api/v1/downloads/:token", code: e.code, ...(e instanceof AccessDenied ? { denied_action: e.action } : {}) },
+        }).catch((err: Error) => console.error(JSON.stringify({ msg: "audit event not recorded", request_id: requestId ?? null, error: err.message })));
+        throw notFound(); // a token whose owner is no longer authorised is simply not found (contract), never 403
+      }
+      throw e;
+    }
   }
 
   /** Download redemption: consumed atomically first (single use even under concurrency), then re-authorised. */
-  async redeemDownload(token: string) {
+  async redeemDownload(token: string, requestId?: string) {
     if (!TOKEN.test(token)) throw notFound();
     const h = hash(token);
     const used = await this.pool.query("UPDATE access_tokens SET used_at=now() WHERE token_sha256=$1 AND purpose='download' AND used_at IS NULL AND expires_at > now()", [h]);
     if (!used.rowCount) throw notFound();
     const t = (await this.owner(h))!;
-    return this.files.read(t.user_id, t.file_id, t.file_version_id); // 404 if access was lost since issue
+    return this.readAsOwner(t, requestId); // 404 if access was lost since issue
   }
 
   /** Content-origin fetch: re-authorised every time; never reads cookies or any other credential. */
-  async servePreview(token: string, res: ServerResponse): Promise<void> {
+  async servePreview(token: string, res: ServerResponse, requestId?: string): Promise<void> {
     if (!TOKEN.test(token)) throw notFound();
     const h = hash(token);
     const live = await this.pool.query("SELECT 1 FROM access_tokens WHERE token_sha256=$1 AND purpose='preview' AND expires_at > now()", [h]);
     if (!live.rowCount) throw notFound();
     const t = (await this.owner(h))!;
-    const read = await this.files.read(t.user_id, t.file_id, t.file_version_id);
+    const read = await this.readAsOwner(t, requestId);
     if (!previewable(read.version.media_type!, read.bytes)) throw notFound();
     res.writeHead(200, { ...contentOriginHeaders(read.version.media_type!, this.config.appOrigin), "content-length": String(read.bytes.length) });
     res.end(read.bytes);

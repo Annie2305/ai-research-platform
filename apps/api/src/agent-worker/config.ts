@@ -1,6 +1,7 @@
 import { loadModelPolicy, type ModelPolicy } from "../catalog/model-policy.ts";
 import { AgentRuntimeConfigError, parseProviderAttribution, type ProviderAttribution } from "@arp/agent-runtime";
 import { ConfigError } from "../config.ts";
+import { loadPythonConfig, type PythonConfig } from "../python/config.ts";
 
 /**
  * agent-worker configuration, read once at startup. Invalid configuration stops the process (exit 78) before it
@@ -27,6 +28,8 @@ export interface WorkerConfig {
   /** Optional blocking mock-tool delay for cancellation and worker-loss integration tests. */
   devToolDelayMs: number;
   modelPolicy: ModelPolicy;
+  /** `run_python` settings (PYTHON_*, shared with the job-worker), checked at startup (ticket 27). */
+  python: PythonConfig;
 }
 
 function positiveInt(env: NodeJS.ProcessEnv, name: string, fallback: number, min = 1): number {
@@ -64,5 +67,6 @@ export function loadWorkerConfig(env: NodeJS.ProcessEnv = process.env): WorkerCo
     devStreamDelayMs: positiveInt(env, "AGENT_DEV_STREAM_DELAY_MS", 25, 0),
     devToolDelayMs: positiveInt(env, "AGENT_DEV_TOOL_DELAY_MS", 0, 0),
     modelPolicy,
+    python: loadPythonConfig(env),
   };
 }

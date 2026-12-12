@@ -16,6 +16,12 @@ export const itemInput = {
       base_tool: { type: "object", additionalProperties: false, required: ["tool_id", "version"], properties: { tool_id: { type: "string" }, version } },
       fixed_arguments: { type: "object", additionalProperties: true }, input_schema: { type: "object", additionalProperties: true },
     } },
+    // Script tools (ADR-023, ticket 36): Python code (≤ 64 KiB) plus a closed input schema; `"x-platform-file": true`
+    // marks a top-level string property that takes a file version ID. Checked further by `validateScriptDefinition`.
+    { type: "object", additionalProperties: false, required: ["kind", "tool_kind", "name", "description", "version", "code_text", "input_schema"], properties: {
+      ...common, kind: { const: "tool" }, tool_kind: { const: "script" }, name: { type: "string", pattern: "^[a-z][a-z0-9_]{2,47}$" },
+      code_text: { type: "string", minLength: 1, maxLength: 65536 }, input_schema: { type: "object", additionalProperties: true }, timeout_s: { type: "integer", minimum: 1 },
+    } },
     { type: "object", additionalProperties: false, required: ["kind", "name", "description", "version", "domain", "manifest"], properties: {
       ...common, kind: { const: "bundle" }, domain: { type: "string", minLength: 1, maxLength: 120 }, manifest: manifestSchema,
     } },

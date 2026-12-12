@@ -6,7 +6,7 @@ import { itemEnabled, itemInput, libraryError, snapshotInput, toggleItem, type L
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { clearDraft, draftKey, readDraft, writeDraft } from "@/lib/drafts";
-import { LibraryAuthor, authorDraftKey, libraryControl } from "./library-author";
+import { LibraryAuthor, authorDraftKey, authorKind, libraryControl } from "./library-author";
 
 type Config = LibraryConfig;
 type Author = { input: Schemas["LibraryItemInput"]; itemId?: string };
@@ -14,6 +14,16 @@ type Review = { before: SnapshotInput; after: SnapshotInput; name: string };
 /** An unsaved snapshot draft with the configuration it was based on, so a save still sends that version's If-Match. */
 type LibraryDraft = { items: LibraryItem[]; config: Config | null; models: Schemas["CatalogModel"][]; updates: Schemas["BundleUpdates"]["items"]; draft: SnapshotInput; review: Review | null; dirty: boolean; error: string; problems: string[]; conflict: boolean };
 const savedNotice = "Configuration saved.";
+/** The starting point of a new script tool (ticket 36): one file parameter, its arguments read from args.json. */
+const SCRIPT_SCHEMA_TEMPLATE = { type: "object", additionalProperties: false, required: ["data"], properties: { data: { type: "string", "x-platform-file": true, description: "The CSV file to summarise." } } };
+const SCRIPT_TEMPLATE = `import json
+import pandas as pd
+
+args = json.load(open("/input/.platform/args.json"))
+df = pd.read_csv("/input/data")
+df.describe().to_csv("/output/summary.csv")
+print("summarised", len(df), "rows")
+`;
 const sections = [{ kind: "bundle", name: "Bundles" }, { kind: "skill", name: "Skills" }, { kind: "tool", name: "Tools" }, { kind: "prompt", name: "Prompts" }] as const;
 
 /** Opened from the shell's Library action; `onCloseAutoFocus` returns focus to whatever opened it (there is no DialogTrigger). */
@@ -108,11 +118,12 @@ export function LibraryDialog({ workbenchId, role, onSaved, open, onOpenChange, 
     } catch (e) { setItemError({ key: `${item.item_id}:${item.version}`, text: libraryError(e) }); }
     finally { setBusy(false); }
   }
-  function create(kind: "skill" | "prompt" | "tool") {
+  function create(kind: "skill" | "prompt" | "tool" | "script") {
     const common = { name: "", description: "", version: "1.0.0" };
     const base = items.find(i => i.kind === "tool" && i.tool_kind === "builtin" && i.status === "approved");
     openAuthor({ input: kind === "skill" ? { ...common, kind, body_md: "", allowed_tools: [], text_resources: {} }
       : kind === "prompt" ? { ...common, kind, prompt_kind: "message", body: "", variables: [] }
+      : kind === "script" ? { ...common, kind: "tool", tool_kind: "script", code_text: SCRIPT_TEMPLATE, input_schema: SCRIPT_SCHEMA_TEMPLATE }
       : { ...common, kind, tool_kind: "preset", base_tool: { tool_id: base?.item_id ?? "", version: base?.version ?? "1.0.0" }, fixed_arguments: {}, input_schema: base?.kind === "tool" ? base.input_schema : { type: "object", additionalProperties: false, properties: {} } } });
   }
   return <Dialog open={open} onOpenChange={onOpenChange}>
@@ -129,33 +140,33 @@ export function LibraryDialog({ workbenchId, role, onSaved, open, onOpenChange, 
           {!models.some(m => m.status === "approved" && m.id === draft.model.catalog_entry_id) && <option value={draft.model.catalog_entry_id}>Choose an approved model</option>}
           {models.filter(m => m.status === "approved").map(m => <option key={m.id} value={m.id}>{m.provider_id} / {m.model_id}</option>)}
         </select></label>}
-        {!!config?.snapshot?.bundles?.length && <section aria-label="Saved bundle provenance" className="rounded-lg border p-3"><h3 className="font-semibold">Saved bundle provenance</h3>{config.snapshot.bundles.map(ref => {
+        {!!config?.snapshot?.bundles?.length && <section aria-label="Saved bundle provenance" className="rounded-lg border p-3"><h3 className="text-base font-semibold">Saved bundle provenance</h3>{config.snapshot.bundles.map(ref => {
           const item = items.find(i => i.item_id === ref.bundle_id && i.version === ref.version);
           const update = updates.find(u => u.bundle_id === ref.bundle_id);
           return <p key={ref.bundle_id}>{item?.name ?? ref.bundle_id} · {ref.version}{ref.customised && " · customised"}{update?.update_available && ` · update available (${update.latest_version})`}</p>;
         })}</section>}
-        {canAuthor && <div className="flex flex-wrap gap-2">{(["skill", "prompt", "tool"] as const).map(kind => <Button key={kind} variant="outline" disabled={busy || !!review} onClick={() => create(kind)}>Create {kind === "tool" ? "preset tool" : kind}</Button>)}</div>}
-        {author && <LibraryAuthor key={authorDraftKey(workbenchId, author.input.kind, author.itemId)} workbenchId={workbenchId} initial={author.input} itemId={author.itemId} onClose={kept => {
+        {canAuthor && <div className="flex flex-wrap gap-2">{(["skill", "prompt", "tool", "script"] as const).map(kind => <Button key={kind} variant="outline" disabled={busy || !!review} onClick={() => create(kind)}>Create {kind === "tool" ? "preset tool" : kind === "script" ? "script tool" : kind}</Button>)}</div>}
+        {author && <LibraryAuthor key={authorDraftKey(workbenchId, authorKind(author.input), author.itemId)} workbenchId={workbenchId} initial={author.input} itemId={author.itemId} onClose={kept => {
           openAuthor(null); setNotice(kept ? "Item draft kept. Choose the same action again to continue it." : "");
         }} onSaved={item => {
           setItems(previous => [...previous.filter(i => !(i.item_id === item.item_id && i.version === item.version)), item]); openAuthor(null); setNotice(`Published ${item.name} · ${item.version}. Configuration unchanged.`);
         }} />}
         {review && <section aria-label="Review bundle changes" className="space-y-3 rounded-lg border p-4">
-          <h3 className="font-semibold">Review {review.name}</h3><p>Review these changes before adding them to the unsaved draft.</p>
+          <h3 className="text-base font-semibold">Review {review.name}</h3><p>Review these changes before adding them to the unsaved draft.</p>
           <DraftChanges before={review.before} after={review.after} items={items} />
           <div className="flex gap-2"><Button disabled={busy} onClick={() => { setDraft(review.after); setReview(null); setDirty(true); setNotice("Bundle added to draft. Review enabled items, then save the configuration."); }}>Use bundle draft</Button><Button variant="outline" onClick={() => setReview(null)}>Cancel bundle changes</Button></div>
         </section>}
         {sections.map(section => <section key={section.kind} id={`library-${section.kind}`} aria-label={section.name} className="scroll-mt-2 space-y-2">
-          <h3 className="font-semibold">{section.name}</h3>
+          <h3 className="text-base font-semibold">{section.name}</h3>
           {!items.some(i => i.kind === section.kind) && <p className="text-muted-foreground">No {section.name.toLowerCase()} available.</p>}
           {items.filter(i => i.kind === section.kind && `${i.name} ${i.description} ${i.version} ${i.scope}`.toLowerCase().includes(query.toLowerCase().trim())).map(item => {
             const key = `${item.item_id}:${item.version}`;
             const editable = itemInput(item);
             const enabled = itemEnabled(draft, item);
             return <article key={key} aria-label={`${item.name} ${item.version}`} className="space-y-2 rounded-lg border p-3">
-              <h4 className="font-medium">{item.name} · {item.version}</h4>
-              <p className="text-xs text-muted-foreground">{item.scope === "platform" ? "Platform" : "Workbench"} · {item.status} · {enabled ? "Enabled" : "Disabled"}{item.kind === "prompt" && ` · ${item.prompt_kind}`}</p>
-              <p>{item.description}</p>
+              <h4 className="text-sm font-semibold">{item.name} · {item.version}</h4>
+              <p className="text-xs text-muted-foreground">{item.scope === "platform" ? "Platform" : "Workbench"} · {item.status} · {enabled ? "Enabled" : "Disabled"}{item.kind === "prompt" && ` · ${item.prompt_kind}`}{item.kind === "tool" && item.tool_kind === "script" && " · script"}</p>
+              <p className="text-muted-foreground">{item.description}</p>
               {item.forked_from && <p className="text-xs">Forked from {item.forked_from.item_id} · {item.forked_from.version}</p>}
               <div className="flex flex-wrap items-center gap-2">
                 {item.kind === "bundle" ? owner && <Button variant="outline" disabled={busy || conflict || !!review || item.status !== "approved"} onClick={() => void apply(item)}>Review bundle</Button>
@@ -170,7 +181,7 @@ export function LibraryDialog({ workbenchId, role, onSaved, open, onOpenChange, 
             </article>;
           })}
         </section>)}
-        <section aria-label="Configuration review" className="space-y-2 border-t pt-3"><h3 className="font-semibold">Configuration review</h3>
+        <section aria-label="Configuration review" className="space-y-2 border-t pt-3"><h3 className="text-base font-semibold">Configuration review</h3>
           <DraftChanges before={config?.snapshot ? snapshotInput(config.snapshot) : { ...draft, tools: [], skills: [], prompts: [], bundles: [] }} after={draft} items={items} />
         </section>
       </>}

@@ -48,5 +48,6 @@ export function itemInput(item: LibraryItem): Schemas["LibraryItemInput"] | null
   if (item.kind === "skill") return { ...common, kind: "skill", body_md: item.body_md, text_resources: item.text_resources, allowed_tools: item.allowed_tools };
   if (item.kind === "prompt") return { ...common, kind: "prompt", prompt_kind: item.prompt_kind, body: item.body, variables: item.variables };
   if (item.kind === "tool" && item.tool_kind === "preset" && item.base_tool) return { ...common, kind: "tool", tool_kind: "preset", base_tool: item.base_tool, fixed_arguments: item.fixed_arguments ?? {}, input_schema: item.input_schema };
+  if (item.kind === "tool" && item.tool_kind === "script" && typeof item.code_text === "string") return { ...common, kind: "tool", tool_kind: "script", code_text: item.code_text, input_schema: item.input_schema, ...(item.timeout_s !== undefined ? { timeout_s: item.timeout_s } : {}) };
   return null;
 }

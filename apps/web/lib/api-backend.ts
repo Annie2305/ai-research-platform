@@ -16,8 +16,9 @@ export const REAL_API_ROUTES = [
   "/api/v1/workbenches/:workbenchId/files",
   "/api/v1/workbenches/:workbenchId/shared",
   "/api/v1/workbenches/:workbenchId/search",
-  "/api/v1/folders", "/api/v1/folders/:folderId",
-  "/api/v1/files/:fileId", "/api/v1/files/:fileId/content",
+  "/api/v1/workbenches/:workbenchId/trash", // HC-06: the Trash and its restores stay with the file routes
+  "/api/v1/folders", "/api/v1/folders/:folderId", "/api/v1/folders/:folderId/restore",
+  "/api/v1/files/:fileId", "/api/v1/files/:fileId/content", "/api/v1/files/:fileId/restore",
   "/api/v1/files/:fileId/copy", "/api/v1/files/:fileId/versions",
   "/api/v1/files/:fileId/versions/:versionId/content",
   "/api/v1/files/:fileId/versions/:versionId/restore",
@@ -55,6 +56,12 @@ export const REAL_API_ROUTES = [
   "/api/v1/workbenches/:workbenchId/jobs", "/api/v1/jobs/:jobId", "/api/v1/jobs/:jobId/cancel",
   "/api/v1/lineage/simulations/:runId",
   "/api/v1/workbenches/:workbenchId/events",
+  // Ticket 24: workbench membership.
+  "/api/v1/workbenches/:workbenchId/members", "/api/v1/workbenches/:workbenchId/members/:userId",
+  // Ticket 25: read-only resource grants.
+  "/api/v1/resource-grants", "/api/v1/resource-grants/:grantId",
+  // Ticket 27: Python execution records (with their code) and their lineage.
+  "/api/v1/python-executions/:executionId", "/api/v1/lineage/python-executions/:executionId",
 ] as const;
 
 const REAL_API_PATTERNS = REAL_API_ROUTES.map(

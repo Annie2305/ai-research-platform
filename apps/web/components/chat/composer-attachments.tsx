@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type Ref } from "react";
 import { createPortal } from "react-dom";
 import type { File as ApiFile } from "@arp/shared-types";
 import { CircleAlert, Clock, FileText, LoaderCircle, Paperclip, RotateCcw, X } from "lucide-react";
@@ -33,57 +33,75 @@ const folderOf = (path: string) => path.slice(0, path.lastIndexOf("/")) || "/";
  */
 export function AttachmentChips({
   chips,
+  listRef,
+  onScroll,
   onRemove,
   onRetry,
   onDecide,
 }: {
   chips: readonly Chip[];
+  /** The composer caps the list's height at a chip boundary (`fitComposer`); it scrolls past that. */
+  listRef?: Ref<HTMLUListElement>;
+  onScroll?: () => void;
   onRemove: (chip: Chip) => void;
   onRetry: (chip: Chip) => void;
   onDecide: (chip: Chip) => void;
 }) {
   if (chips.length === 0) return null;
   return (
-    <ul aria-label="Referenced files" className="mb-2 flex flex-wrap gap-1.5">
-      {chips.map((c) => (
-        <li
-          key={c.key}
-          data-testid="file-chip"
-          className={cn(
-            "flex max-w-full min-w-0 items-start gap-1.5 rounded-lg border bg-background px-2 py-1 text-xs",
-            c.status === "failed" && "border-destructive/60",
-            c.status === "collision" && "border-amber-500/70",
-          )}
-        >
-          <ChipIcon status={c.status} />
-          <span className="min-w-0 break-words">
-            <span className="font-medium text-foreground">{c.name}</span>
-            <span className="text-muted-foreground"> in {folderOf(c.path)}</span>
-            <span className={cn("block", c.status === "failed" ? "text-destructive" : "text-muted-foreground")} data-chip-state>
-              {chipStateText(c)}
+    // The padding sits outside the scrolling list, so its visible height is whole chips only.
+    <div className="shrink-0 px-2.5 pt-2.5">
+      <ul ref={listRef} onScroll={onScroll} aria-label="Referenced files" className="flex snap-y snap-proximity flex-wrap gap-1.5 overflow-y-auto">
+        {chips.map((c) => (
+          <li
+            key={c.key}
+            data-testid="file-chip"
+            // A chip reached with Tab scrolls fully into view, not just its button.
+            onFocus={(e) => e.currentTarget.scrollIntoView({ block: "nearest" })}
+            className={cn(
+              "flex max-w-full min-w-0 snap-start items-start gap-1.5 rounded-lg border bg-muted/40 px-2 py-1 text-xs",
+              c.status === "failed" && "border-destructive/60",
+              c.status === "collision" && "border-amber-500/70",
+            )}
+          >
+            <ChipIcon status={c.status} />
+            <span className="min-w-0 break-words">
+              <span className="font-semibold text-foreground">{c.name}</span>
+              <span className="text-muted-foreground"> in {folderOf(c.path)}</span>
+              {/* The state follows on the same line; a failure reason gets its own lines so it can wrap in full. */}
+              {c.status === "failed" ? (
+                <span className="block text-destructive" data-chip-state>
+                  {chipStateText(c)}
+                </span>
+              ) : (
+                <span className="text-muted-foreground" data-chip-state>
+                  {" · "}
+                  {chipStateText(c)}
+                </span>
+              )}
             </span>
-          </span>
-          {c.status === "uploading" && (
-            <span role="progressbar" aria-label={`Uploading ${c.name}`} className="mt-1.5 h-1 w-10 shrink-0 overflow-hidden rounded-full bg-muted">
-              <span className="upload-indeterminate block h-full rounded-full bg-primary/70" />
-            </span>
-          )}
-          {c.status === "collision" && (
-            <Button type="button" size="xs" variant="outline" onClick={() => onDecide(c)}>
-              Choose…
+            {c.status === "uploading" && (
+              <span role="progressbar" aria-label={`Uploading ${c.name}`} className="mt-1.5 h-1 w-10 shrink-0 overflow-hidden rounded-full bg-muted">
+                <span className="upload-indeterminate block h-full rounded-full bg-primary/70" />
+              </span>
+            )}
+            {c.status === "collision" && (
+              <Button type="button" size="xs" variant="outline" onClick={() => onDecide(c)}>
+                Choose…
+              </Button>
+            )}
+            {c.status === "failed" && c.retryable && (
+              <Button type="button" size="xs" variant="outline" aria-label={`Retry ${c.name}`} onClick={() => onRetry(c)}>
+                <RotateCcw aria-hidden /> Retry
+              </Button>
+            )}
+            <Button type="button" variant="ghost" size="icon-xs" aria-label={`Remove ${c.path}`} onClick={() => onRemove(c)}>
+              <X aria-hidden />
             </Button>
-          )}
-          {c.status === "failed" && c.retryable && (
-            <Button type="button" size="xs" variant="outline" aria-label={`Retry ${c.name}`} onClick={() => onRetry(c)}>
-              <RotateCcw aria-hidden /> Retry
-            </Button>
-          )}
-          <Button type="button" variant="ghost" size="icon-xs" aria-label={`Remove ${c.path}`} onClick={() => onRemove(c)}>
-            <X aria-hidden />
-          </Button>
-        </li>
-      ))}
-    </ul>
+          </li>
+        ))}
+      </ul>
+    </div>
   );
 }
 
@@ -180,13 +198,13 @@ export function CollisionDialog({
             )}
             <ul className="flex flex-col gap-1 text-xs text-muted-foreground">
               <li>
-                <span className="font-medium text-foreground">Upload as a new version</span>: {existing.path} gets version {existing.version + 1}; if it changes first, you&apos;ll be asked again.
+                <span className="font-semibold text-foreground">Upload as a new version</span>: {existing.path} gets version {existing.version + 1}; if it changes first, you&apos;ll be asked again.
               </li>
               <li>
-                <span className="font-medium text-foreground">Keep both</span>: your file is saved in {UPLOADS_FOLDER} under the next free name, such as {numberedName(chip.name, 2)}.
+                <span className="font-semibold text-foreground">Keep both</span>: your file is saved in {UPLOADS_FOLDER} under the next free name, such as {numberedName(chip.name, 2)}.
               </li>
               <li>
-                <span className="font-medium text-foreground">Cancel upload</span>: nothing is uploaded and the file is removed from this message.
+                <span className="font-semibold text-foreground">Cancel upload</span>: nothing is uploaded and the file is removed from this message.
               </li>
             </ul>
             <DialogFooter>
@@ -252,16 +270,18 @@ export function MentionList({
             onMouseDown={(e) => e.preventDefault()}
             onClick={() => onPick(f)}
             onMouseMove={() => i !== active && onHover(i)}
+            title={f.path}
             className={cn("flex min-w-0 cursor-default items-center gap-2 rounded-md px-2 py-1 text-xs", i === active && "bg-accent text-accent-foreground")}
           >
             <FileText aria-hidden className="size-3.5 shrink-0 text-muted-foreground" />
-            <span className="shrink-0 font-medium">{f.name}</span>
-            <span className="min-w-0 truncate text-muted-foreground">{f.path}</span>
+            {/* A long name truncates at most to half the row, so the path (and its folder) stays visible. */}
+            <span className="max-w-[55%] min-w-0 shrink-0 truncate font-semibold">{f.name}</span>
+            <span className="min-w-0 flex-1 truncate text-muted-foreground">{f.path}</span>
           </li>
         ))}
       </ul>
       <p className="sr-only" role="status" aria-label="File search results">
-        {query && state !== "loading" ? (results.length === 1 ? "1 file matches." : `${results.length} files match.`) : ""}
+        {!query || state === "loading" ? "" : state === "error" ? hint : results.length === 1 ? "1 file matches." : `${results.length} files match.`}
       </p>
     </div>
   );
@@ -284,7 +304,7 @@ export function SentAttachments({ attachments }: { attachments: readonly SentAtt
         <li key={a.version_id} data-testid="sent-attachment" data-version-id={a.version_id} className="flex min-w-0 items-center gap-1.5 rounded-md border bg-muted/40 px-2 py-0.5 text-xs">
           <Paperclip aria-hidden className="size-3 shrink-0 text-muted-foreground" />
           <span className="min-w-0 break-words">
-            <span className="font-medium">{a.name}</span>
+            <span className="font-semibold">{a.name}</span>
             <span className="text-muted-foreground">
               {" "}
               v{a.version} · {a.path}

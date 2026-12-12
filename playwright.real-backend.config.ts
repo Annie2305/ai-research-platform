@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { defineConfig } from "@playwright/test";
@@ -36,13 +37,18 @@ const STORAGE = {
   STORAGE_OBJECT_MARGIN_BYTES: "0",
 };
 
+// Ticket 27: the Python specs (and ticket 36's script tool spec) need a container engine for the sandbox; without one it skips with this reason (the same
+// checks as apps/sandbox-manager/test/harness.ts, which the job-worker script uses; this config loads as CommonJS).
+const engine = (...args: string[]) => spawnSync("docker", args, { encoding: "utf8", timeout: 20_000 }).status === 0;
+process.env.E2E_SANDBOX_SKIP_REASON ??= !engine("info", "--format", "{{.ServerVersion}}") ? "no container runtime (docker info failed)" : !engine("compose", "version") ? "docker compose v2 is not available" : "";
+
 type WebServer = Exclude<NonNullable<typeof base.webServer>, unknown[]>;
 const [mock, web] = base.webServer as WebServer[];
 
 export default defineConfig({
   ...base,
   testIgnore: undefined,
-  testMatch: process.argv.some((a) => a.endsWith(".spec.ts")) ? undefined : ["shell.spec.ts", "chat-real.spec.ts", "settings.spec.ts", "library-real.spec.ts", "library-ui-real.spec.ts", "workbench-removal.spec.ts", "storage-real.spec.ts", "previews.spec.ts", "upload-feedback.spec.ts", "chat-attachments.spec.ts", "file-search.spec.ts"],
+  testMatch: process.argv.some((a) => a.endsWith(".spec.ts")) ? undefined : ["shell.spec.ts", "chat-real.spec.ts", "settings.spec.ts", "library-real.spec.ts", "library-ui-real.spec.ts", "workbench-removal.spec.ts", "typography.spec.ts", "storage-real.spec.ts", "previews.spec.ts", "upload-feedback.spec.ts", "chat-attachments.spec.ts", "file-search.spec.ts", "shared-source.spec.ts", "trash.spec.ts", "python-real.spec.ts", "script-tools-real.spec.ts"],
   webServer: [
     {
       command: "npm run e2e:serve -w @arp/api",
@@ -73,11 +79,17 @@ export default defineConfig({
       timeout: 60_000,
     },
     {
-      command: "npm run job-worker -w @arp/api",
+      // With a container engine, also a Sandbox Manager for run_python (ticket 27), removed again on SIGTERM. Redis
+      // carries the workbench events (outputs in the open Explorer) and the job-done notification the tool waits for.
+      // Not through npx: the signal must reach the script itself, which removes the manager.
+      command: "node --import tsx scripts/e2e-job-worker.ts",
+      cwd: "apps/api",
       wait: { stdout: /job-worker started/ },
-      env: { DATABASE_URL, DEPLOYMENT_ENV: "ci", STORAGE_PACK_INTERVAL_MS: "1000", ...STORAGE },
+      env: { DATABASE_URL, REDIS_URL, DEPLOYMENT_ENV: "ci", STORAGE_PACK_INTERVAL_MS: "1000", ...STORAGE },
       reuseExistingServer: false,
-      timeout: 60_000,
+      // The first run builds the sandbox and manager images (several minutes).
+      timeout: 1_200_000,
+      gracefulShutdown: { signal: "SIGTERM", timeout: 20_000 },
     },
     mock!,
     { ...web!, env: { ...web!.env, PLATFORM_API_URL: `http://127.0.0.1:${REAL_API_PORT}`, NEXT_PUBLIC_CONTENT_ORIGIN: REAL_CONTENT_ORIGIN } },

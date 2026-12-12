@@ -135,6 +135,12 @@ describe("migrations (AR-9.1)", () => {
         { version: "0013", name: "0013_file_query_scale.sql" },
         { version: "0014", name: "0014_idempotency_keys.sql" },
         { version: "0015", name: "0015_simulation_jobs.sql" },
+        { version: "0016", name: "0016_audit_events.sql" },
+        { version: "0017", name: "0017_resource_grants.sql" },
+        { version: "0018", name: "0018_python_executions.sql" },
+        { version: "0019", name: "0019_python_interruption.sql" },
+        { version: "0020", name: "0020_script_tools.sql" },
+        { version: "0021", name: "0021_trash.sql" },
       ]);
     } finally {
       await pool.end();

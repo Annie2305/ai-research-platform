@@ -2,10 +2,12 @@ import { randomUUID } from "node:crypto";
 import type pg from "pg";
 import type { JobError } from "@arp/shared-types";
 import { inTransaction } from "../db/pool.ts";
-import { ApiProblem } from "../errors.ts";
+import { AccessDenied, ApiProblem, isDenial } from "../errors.ts";
+import { recordAudit } from "../audit/audit.ts";
 import { MAX_FILE_BYTES, type Files } from "../files/files.ts";
 import type { WorkbenchEvents } from "../events/workbench-events.ts";
 import { authorize } from "../workbench/authorization.ts";
+import { grantReachesFile } from "../workbench/grants.ts";
 import { finishJob, loadCapabilities, storeCapabilities } from "./simulations.ts";
 import { SimulatorError, type Simulator, type SimulatorCapabilities, type SimulatorRun } from "./simulator.ts";
 
@@ -74,6 +76,8 @@ async function activeUser(db: Pick<pg.Pool, "query">, userId: string): Promise<b
 interface JobRow {
   job_id: string; simulation_id: string; workbench_id: string; status: string; progress: number | null; attempt: number; submitted_attempt: number | null; max_attempts: number;
   cancel_requested_at: Date | null; cancel_status: string | null; timeout_at: Date | null; request_id: string | null; transient_failures: number;
+  /** The database's clock when the row was read, and this process's monotonic clock then (`dbNow`; ticket 50). */
+  db_now: Date; loaded_mono: number;
   simulator_run_id: string | null; simulator_version: string | null; parameters: Record<string, unknown>; output_folder: string; initiated_by_user: string;
 }
 interface Lease { jobId: string; token: string }
@@ -88,7 +92,8 @@ const transient = (e: unknown): e is SimulatorError => e instanceof SimulatorErr
 
 export class SimulationWorker {
   private capabilities: SimulatorCapabilities | undefined;
-  private capabilitiesAt = 0;
+  /** When this process last read them, on its monotonic clock (ticket 50: a wall-clock step must not stretch the cache). */
+  private capabilitiesAt: number | undefined;
   private readonly log: Log;
   constructor(private readonly o: SimulationWorkerOptions) {
     this.log = o.log ?? (() => undefined);
@@ -99,17 +104,17 @@ export class SimulationWorker {
    * previous deployment or another endpoint left in `simulator_capabilities`). Built-in bundle seeding waits for it.
    */
   get capabilitiesReported(): boolean {
-    return this.capabilitiesAt > 0;
+    return this.capabilitiesAt !== undefined;
   }
 
   /** Asks the simulator for its capabilities and records them for the API's submission checks. */
   async refreshCapabilities(force = false): Promise<SimulatorCapabilities | undefined> {
-    if (!force && this.capabilities && Date.now() - this.capabilitiesAt < (this.o.capabilitiesTtlMs ?? 60_000)) return this.capabilities;
+    if (!force && this.capabilities && this.capabilitiesAt !== undefined && performance.now() - this.capabilitiesAt < (this.o.capabilitiesTtlMs ?? 60_000)) return this.capabilities;
     try {
       const capabilities = await this.o.simulator.capabilities();
       await storeCapabilities(this.o.pool, capabilities);
       this.capabilities = capabilities;
-      this.capabilitiesAt = Date.now();
+      this.capabilitiesAt = performance.now();
     } catch (e) {
       this.log("warn", "simulator capabilities unavailable", { error: (e as Error).message });
       this.capabilities ??= await loadCapabilities(this.o.pool);
@@ -147,7 +152,7 @@ export class SimulationWorker {
   private async work(lease: Lease, capabilities: SimulatorCapabilities | undefined) {
     const seconds = this.o.leaseSeconds ?? 120;
     const renew = setInterval(() => {
-      this.o.pool.query("UPDATE jobs SET lease_until = now() + make_interval(secs => $3) WHERE id = $1 AND lease_owner = $2", [lease.jobId, lease.token, seconds])
+      this.o.pool.query("UPDATE jobs SET lease_until = clock_timestamp() + make_interval(secs => $3) WHERE id = $1 AND lease_owner = $2", [lease.jobId, lease.token, seconds])
         .catch((e: Error) => this.log("warn", "simulation lease renewal failed", { job_id: lease.jobId, error: e.message }));
     }, (seconds * 1000) / 3);
     try {
@@ -174,13 +179,29 @@ export class SimulationWorker {
   private async load(jobId: string): Promise<JobRow | undefined> {
     return (await this.o.pool.query<JobRow>(
       `SELECT j.id AS job_id, s.id AS simulation_id, j.workbench_id, j.status, j.progress, j.attempt, j.submitted_attempt, j.max_attempts, j.cancel_requested_at, j.cancel_status,
-              j.timeout_at, j.request_id, j.transient_failures, s.simulator_run_id, s.simulator_version, s.parameters, s.output_folder, s.initiated_by_user
-       FROM jobs j JOIN simulation_runs s ON s.job_id = j.id WHERE j.id = $1`, [jobId])).rows[0];
+              j.timeout_at, clock_timestamp() AS db_now, j.request_id, j.transient_failures, s.simulator_run_id, s.simulator_version, s.parameters, s.output_folder, s.initiated_by_user
+       FROM jobs j JOIN simulation_runs s ON s.job_id = j.id WHERE j.id = $1`, [jobId])).rows.map(r => ({ ...r, loaded_mono: performance.now() }))[0];
+  }
+
+  /**
+   * The database's clock now, from the row's read plus this process's monotonic time since (ticket 50: deadlines are
+   * judged on the clock that wrote `timeout_at`, never this process's wall clock, and at the moment they're acted on,
+   * not when the row was read: a simulator call in between can take its whole timeout).
+   */
+  private dbNow(job: JobRow): number {
+    return job.db_now.getTime() + (performance.now() - job.loaded_mono);
+  }
+
+  private pastDeadline(job: JobRow): boolean {
+    return job.timeout_at !== null && job.timeout_at.getTime() < this.dbNow(job);
   }
 
   private async step(lease: Lease, capabilities: SimulatorCapabilities | undefined) {
     const job = await this.load(lease.jobId);
     if (!job || !["queued", "running"].includes(job.status)) return;
+    // A run past its deadline that the simulator can't be asked about fails with `timeout` (AR-6.3), even during an
+    // outage; its remote data is kept (never released), since it may still hold outputs.
+    const timedOut = () => this.finish(lease, job, "failed", { category: "timeout", code: "timeout", message: "The simulation passed its platform deadline.", retryable: false });
     try {
       if (job.simulator_run_id === null) {
         // Never sent: nothing to stop. Sent before with an unknown outcome (attempt > 0): resubmit with the same key to
@@ -191,17 +212,14 @@ export class SimulationWorker {
         return await this.submit(lease, job);
       }
       const runId = job.simulator_run_id;
-      const pastDeadline = job.timeout_at !== null && job.timeout_at.getTime() < Date.now();
-      // A run past its deadline that the simulator can't be asked about fails with `timeout` (AR-6.3), even during an
-      // outage; its remote data is kept (never released), since it may still hold outputs.
-      const timedOut = () => this.finish(lease, job, "failed", { category: "timeout", code: "timeout", message: "The simulation passed its platform deadline.", retryable: false });
-      if (job.cancel_requested_at && job.cancel_status === null && !pastDeadline) await this.forwardCancel(lease, job, runId, capabilities);
+      if (job.cancel_requested_at && job.cancel_status === null && !this.pastDeadline(job)) await this.forwardCancel(lease, job, runId, capabilities);
       let run: SimulatorRun;
       try {
         run = await this.o.simulator.status(runId);
       } catch (e) {
         if (e instanceof SimulatorError && e.status === 404) return await this.finish(lease, job, "failed", lost);
-        if (pastDeadline) return await timedOut();
+        // Judged after the call, which may have taken its whole timeout and crossed the deadline.
+        if (this.pastDeadline(job)) return await timedOut();
         throw e;
       }
       // The remote state first: a run that finished (even past the deadline, while the worker was down) is committed.
@@ -211,7 +229,7 @@ export class SimulationWorker {
         await this.finish(lease, job, "cancelled", run.error ? { ...run.error } : { category: "cancelled", code: "cancelled", message: "The run was cancelled." });
         return await this.releaseRun(runId);
       }
-      if (pastDeadline) {
+      if (this.pastDeadline(job)) {
         if (capabilities?.supports_cancel) await this.o.simulator.cancel(runId).catch(() => undefined);
         return await timedOut();
       }
@@ -228,6 +246,9 @@ export class SimulationWorker {
       });
       if (status !== job.status || progress !== job.progress) await this.publishStatus(job, status, progress);
     } catch (e) {
+      // A sent run whose call (a forwarded cancel, say) failed transiently past its deadline: `timeout`, judged after
+      // the call like the status path, never `simulator_unavailable` (ticket 50, round 3).
+      if (transient(e) && job.simulator_run_id !== null && this.pastDeadline(job)) return timedOut();
       if (transient(e)) return this.backoff(lease, job, e);
       // Any other simulator failure (an authentication change, a 4xx) is terminal, with its own structured cause.
       if (e instanceof SimulatorError) return this.finish(lease, job, "failed", asJobError(e));
@@ -270,6 +291,7 @@ export class SimulationWorker {
       if (!await activeUser(this.o.pool, job.initiated_by_user)) throw new ApiProblem(403, "forbidden", "The account is disabled");
       await authorize(this.o.pool, job.initiated_by_user, job.workbench_id, "simulation.submit");
     } catch (e) {
+      if (e instanceof ApiProblem) await this.auditDenial(job, "submit", e);
       if (e instanceof ApiProblem) return this.finish(lease, job, "failed", { category: "access_revoked", code: "submit_not_authorized", message: "The user who submitted this simulation can no longer submit simulations in this workbench.", retryable: false });
       throw e;
     }
@@ -278,18 +300,26 @@ export class SimulationWorker {
     if (job.attempt === 0) await this.fenced(lease, tx => tx.query("UPDATE jobs SET attempt = 1 WHERE id = $1 AND attempt = 0", [job.job_id]));
     let inputs;
     try {
-      const pinned = (await this.o.pool.query<{ name: string; version_id: string; file_id: string; sha256: string }>(
-        `SELECT i.input_name AS name, i.file_version_id AS version_id, v.file_id, i.sha256 FROM simulation_run_inputs i JOIN file_versions v ON v.id = i.file_version_id
+      const pinned = (await this.o.pool.query<{ name: string; version_id: string; file_id: string; workbench_id: string; sha256: string }>(
+        `SELECT i.input_name AS name, i.file_version_id AS version_id, v.file_id, v.workbench_id, i.sha256 FROM simulation_run_inputs i LEFT JOIN file_versions v ON v.id = i.file_version_id
          WHERE i.simulation_run_id = $1 ORDER BY i.input_name`, [job.simulation_id])).rows;
       inputs = [];
       for (const p of pinned) {
-        // Re-authorised for the submitting user, and verified against the SHA-256 pinned at submission.
-        const read = await this.o.files.read(job.initiated_by_user, p.file_id, p.version_id);
+        // The purge (HC-06) waits for queued and running jobs, so this only guards that rule.
+        if (!p.version_id) throw new ApiProblem(404, "not_found", `Input ${p.name} was permanently deleted`);
+        // Re-authorised for the submitting user exactly as submission authorised it (PR-9.7): this workbench's version,
+        // or a grant reaching it from this job's workbench (or to the user). Another route to the same file (a grant to
+        // another workbench, membership of the source) doesn't count. Then read, and verified against the pinned SHA-256.
+        if (p.workbench_id !== job.workbench_id && !await grantReachesFile(this.o.pool, job.initiated_by_user, p.file_id, job.workbench_id)) {
+          throw new AccessDenied(404, p.workbench_id, "workbench.read", `Input ${p.name} is no longer shared with this workbench`);
+        }
+        const read = await this.o.files.read(job.initiated_by_user, p.file_id, p.version_id, job.workbench_id); // same scope again for the bytes
         if (read.version.sha256 !== p.sha256) throw new ApiProblem(409, "conflict", `Input ${p.name} no longer matches its pinned SHA-256`);
         inputs.push({ name: p.name, sha256: p.sha256, size: read.bytes.length, media_type: read.version.media_type!, bytes: read.bytes });
       }
     } catch (e) {
       if (e instanceof ApiProblem && e.status < 500) {
+        if (isDenial(e)) await this.auditDenial(job, "input_read", e);
         return this.finish(lease, job, "failed", { category: e.status === 404 || e.status === 403 ? "access_revoked" : "input_validation", code: "input_unavailable", message: `A pinned input can't be read: ${e.message}`, retryable: false });
       }
       throw e;
@@ -298,7 +328,8 @@ export class SimulationWorker {
     // Still ours, checked and renewed immediately before the POST: a worker that paused past its lease (another one
     // has the job now) sends nothing. Known limit: a pause between this check and the POST itself remains.
     // The same transaction marks this attempt as sent: from here its outcome is unknown until the simulator answers.
-    await this.fenced(lease, tx => tx.query("UPDATE jobs SET lease_until = now() + make_interval(secs => $2), submitted_attempt = $3 WHERE id = $1", [job.job_id, this.o.leaseSeconds ?? 120, attempt]));
+    // clock_timestamp(), not now(): the fenced row lock may have been waited on, and now() is the transaction's start.
+    await this.fenced(lease, tx => tx.query("UPDATE jobs SET lease_until = clock_timestamp() + make_interval(secs => $2), submitted_attempt = $3 WHERE id = $1", [job.job_id, this.o.leaseSeconds ?? 120, attempt]));
     let run: SimulatorRun;
     try {
       run = await this.o.simulator.submit({
@@ -312,7 +343,7 @@ export class SimulationWorker {
     const status = run.status === "running" ? "running" : "queued";
     await this.fenced(lease, async (tx) => {
       await tx.query("UPDATE simulation_runs SET simulator_run_id = $2, simulator_version = $3, status = $4 WHERE job_id = $1", [job.job_id, run.run_id, run.simulator_version, status]);
-      await tx.query(`UPDATE jobs SET status = $2, progress = $3, transient_failures = 0, next_attempt_at = NULL, timeout_at = now() + make_interval(secs => $4),
+      await tx.query(`UPDATE jobs SET status = $2, progress = $3, transient_failures = 0, next_attempt_at = NULL, timeout_at = clock_timestamp() + make_interval(secs => $4),
           started_at = CASE WHEN $2 = 'running' THEN COALESCE(started_at, now()) ELSE started_at END WHERE id = $1`,
       [job.job_id, status, run.progress ?? 0, timeoutS + (this.o.deadlineGraceSeconds ?? 120)]);
     });
@@ -374,6 +405,7 @@ export class SimulationWorker {
       });
     } catch (e) {
       if (e instanceof ApiProblem && e.status < 500) {
+        if (isDenial(e)) await this.auditDenial(job, "output_commit", e);
         return this.finish(lease, job, "failed", { category: e.status === 404 || e.status === 403 ? "access_revoked" : "input_validation", code: e.code, message: `The outputs couldn't be saved: ${e.message}`, retryable: false });
       }
       if (e instanceof LeaseLost) throw e;
@@ -389,6 +421,18 @@ export class SimulationWorker {
     }
     await this.publishStatus(job, "succeeded", 1);
     await this.releaseRun(runId);
+  }
+
+  /**
+   * AR-13.4: the job-worker refusing a submitter who lost access (demoted, removed, disabled) is an authorisation
+   * denial, recorded for the submitter with the submit's request ID. Never fails the job step.
+   */
+  private async auditDenial(job: JobRow, stage: string, e: ApiProblem) {
+    await recordAudit(this.o.pool, {
+      actorUserId: job.initiated_by_user, actorKind: "user", action: "authorization.denied", outcome: "denied", workbenchId: job.workbench_id,
+      resourceType: "simulation", resourceId: job.simulation_id, requestId: job.request_id,
+      details: { stage, job_id: job.job_id, code: e.code, ...(e instanceof AccessDenied ? { denied_action: e.action } : {}) },
+    }).catch((err: Error) => this.log("warn", "audit event not recorded", { job_id: job.job_id, error: err.message }));
   }
 
   private async finish(lease: Lease, job: JobRow, status: "succeeded" | "failed" | "cancelled", error: JobError | null) {

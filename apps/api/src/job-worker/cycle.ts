@@ -29,6 +29,8 @@ export async function runStorageCycle(storage: Storage, log: Log, shouldStop: ()
     if (shouldStop()) break;
   }
   const cleaned = await storage.cleanupStagedBytes();
+  // Packs still holding bytes of versions the Trash purge removed are rewritten without them (HC-06).
+  const compacted = shouldStop() ? 0 : await storage.compactPacks();
   const scrubbed = await storage.scrubStaged();
   const orphaned = await storage.detectOrphans();
   const collected = await storage.collectGarbage();
@@ -38,6 +40,6 @@ export async function runStorageCycle(storage: Storage, log: Log, shouldStop: ()
   // A drifted staging counter is alerted in this pass's metrics line, then recomputed (ticket 48).
   const repaired = metrics.staging_counter_mismatches ? await storage.repairStagingCounters() : 0;
   // Structured metrics for the log pipeline (AR-14.1); alerts are warn-level so they can page (story 69).
-  log(metrics.alerts.length ? "warn" : "info", "storage metrics", { ...metrics, packs, cleaned_staged_blobs: cleaned, staged_versions_scrubbed: scrubbed, orphans_detected: orphaned.length, objects_collected: collected, staging_reservations_released: released, staging_counters_repaired: repaired, ...(reconciled ? { late_objects_removed: reconciled.removed.length, unknown_object_keys: reconciled.unknown } : {}) });
-  return { packs, cleaned, orphaned: orphaned.length, collected, metrics };
+  log(metrics.alerts.length ? "warn" : "info", "storage metrics", { ...metrics, packs, packs_compacted: compacted, cleaned_staged_blobs: cleaned, staged_versions_scrubbed: scrubbed, orphans_detected: orphaned.length, objects_collected: collected, staging_reservations_released: released, staging_counters_repaired: repaired, ...(reconciled ? { late_objects_removed: reconciled.removed.length, unknown_object_keys: reconciled.unknown } : {}) });
+  return { packs, compacted, cleaned, orphaned: orphaned.length, collected, metrics };
 }

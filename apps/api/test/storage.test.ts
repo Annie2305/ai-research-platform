@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { randomBytes } from "node:crypto";
 import { Files } from "../src/files/files.ts";
 import { ApiProblem } from "../src/errors.ts";
@@ -362,5 +362,20 @@ describe("staging capacity and backlog monitoring (AR-8.7–8.9)", () => {
     expect(aged.oldest_staged_age_seconds).toBeGreaterThanOrEqual(25 * 3600 - 60);
     expect(aged.workbenches_over_retention_sla).toBeGreaterThanOrEqual(1);
     expect(aged.alerts).toEqual(expect.arrayContaining(["retention_sla_breached", "staging_capacity_high"]));
+  });
+
+  it("measures backlog age on the database's clock: this process's wall clock a day ahead raises no retention alert (ticket 50)", async () => {
+    const w = await workbench();
+    const files = new Files(s.pool, new Storage(s.pool, store, DEFAULT_STORAGE_POLICY));
+    await files.write(w.userId, w.id, "/clock.csv", csvOf(8 * 1024, "clock"));
+    vi.useFakeTimers({ toFake: ["Date"], shouldAdvanceTime: true });
+    vi.setSystemTime(Date.now() + 25 * 3600 * 1000);
+    try {
+      const m = await new Storage(s.pool, store, DEFAULT_STORAGE_POLICY).metrics();
+      expect(m.oldest_staged_age_seconds).toBeLessThan(3600); // this run's staged files are minutes old
+      expect(m.alerts).not.toContain("retention_sla_breached");
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

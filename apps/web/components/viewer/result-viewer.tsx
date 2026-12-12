@@ -109,7 +109,7 @@ export function ResultViewer({ workbenchId, canWrite, tabs: t, onSaved }: Props)
     return (
       <div className="grid h-full place-content-center justify-items-center gap-2 p-6 text-center text-sm text-muted-foreground">
         <FileText className="size-5" aria-hidden />
-        <p className="font-medium text-foreground">No file open</p>
+        <p className="font-semibold text-foreground">No file open</p>
         <p className="max-w-72 text-pretty">Double-click a file in the File Explorer, or select it and press Enter, to open it here.</p>
       </div>
     );

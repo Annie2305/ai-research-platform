@@ -289,7 +289,7 @@ export function FilePanel({ fileId, workbenchId, canWrite, active, versionsSigna
     <div className="flex h-full flex-col">
       <div className="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-1 border-b px-3 py-1.5">
         <div className="min-w-0 flex-1">
-          <p className="truncate text-sm font-medium" title={file.path}>
+          <p className="truncate text-sm font-semibold" title={file.path}>
             {file.path}
           </p>
           <p className="truncate text-xs text-muted-foreground" data-testid="version-info">
@@ -322,7 +322,7 @@ export function FilePanel({ fileId, workbenchId, canWrite, active, versionsSigna
                       v{v.version}
                       {v.id === latest.id && <span className="ml-1.5 text-xs text-muted-foreground">latest</span>}
                     </span>
-                    <span className="text-xs text-muted-foreground">
+                    <span className="text-xs text-muted-foreground tabular-nums">
                       {provenanceLabel(v, history)}
                       {v.created_at ? `, ${formatDateTime(v.created_at)}` : ""}, {formatBytes(v.size ?? 0)}
                     </span>

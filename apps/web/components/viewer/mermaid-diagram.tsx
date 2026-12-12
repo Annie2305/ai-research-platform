@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
+import { mapSvgMarkupWeights, mermaidFontConfig } from "@/lib/mermaid-fonts";
 
 /**
  * Mermaid diagrams in Markdown (ticket 37). Untrusted input, so two layers:
@@ -23,7 +24,8 @@ function loadMermaid() {
       htmlLabels: false,
       flowchart: { htmlLabels: false },
       theme: "neutral",
-      fontFamily: "ui-sans-serif, system-ui, sans-serif",
+      // The interface font stack as authored (HC-11), Traditional Chinese included; weights are mapped after render.
+      ...mermaidFontConfig(),
     });
     return mermaid;
   });
@@ -40,7 +42,7 @@ export function MermaidDiagram({ source }: { source: string }) {
     (async () => {
       try {
         const mermaid = await loadMermaid();
-        const { svg } = await mermaid.render(id, source);
+        const svg = mapSvgMarkupWeights((await mermaid.render(id, source)).svg);
         if (cancelled) return;
         const width = Number(/viewBox="[\d.-]+ [\d.-]+ ([\d.]+)/.exec(svg)?.[1] ?? 0);
         setState({ kind: "ready", src: `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`, width });

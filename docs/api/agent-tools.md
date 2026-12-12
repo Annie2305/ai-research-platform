@@ -14,7 +14,7 @@ The MVP has **exactly 8 builtin tools**, plus `preset` and `script` tools define
 
 - Every tool becomes a pi-agent-core `AgentTool` ([pi-integration.md §5](../architecture/pi-integration.md#5-tools)). Input schemas are JSON Schema 2020-12. Unknown properties are rejected (`additionalProperties: false`).
 - Every invocation:
-  1. passes Pi's `beforeToolCall` check against the central authorisation module,
+  1. passes Pi's `beforeToolCall` check against the central authorisation module, which holds the call to the run's user's role at that moment: `agent.run` (owner or editor, PR-1.4) plus the tool's permission, so a user demoted or removed after the run was admitted gets `forbidden` or `not_found` on the next call (ADR-007; ticket 24). Denials, and every `run_simulation` and `run_python` call, are audit events (AR-13.4),
   2. authorises every resource it touches,
   3. writes a `tool_executions` row, and
   4. honours the `AbortSignal`.
@@ -43,11 +43,11 @@ The MVP has **exactly 8 builtin tools**, plus `preset` and `script` tools define
 
 - **Input:** `{ path?: string = "/", include_shared?: boolean = false, cursor?: string, limit?: 1..200 = 100 }`
 - **Output:** `{ entries: [{ kind: "file"|"folder", path, file_id?, folder_id?, latest_version?, size?, media_type?, shared_from?: "redacted"|null }], next_cursor? }`
-- Shared entries come only from active grants (PR-5.9). Deleted entries are excluded.
+- Shared entries come only from active grants (PR-5.9): with `include_shared`, the folders and files granted to this workbench or the user follow this workbench's entries, with their path in the owning workbench and `shared_from: "redacted"` (the source workbench is never named), at `path` "/" only. A shared workbench root folder is advertised as `/shared/<grant id>` (it can't be "/", which is this workbench's root). With `include_shared`, a `path` at or below a shared folder's advertised path lists what every grant covering it gives there, merged (overlapping grants, for example `/data` from one workbench and `/data/sub` from another, never hide each other's children), plus any shared folder advertised directly below it, all marked the same way and at advertised paths, never this workbench's folder of the same name; list without `include_shared` for that one. Read shared files by `file_id`. Deleted entries are excluded.
 
 ## read_file
 
-- **Input:** `{ file_id?: uuid, path?: string, version?: integer, offset?: integer >= 0, max_bytes?: 1..65536 }`. Exactly one of `file_id` or `path` is required. If `version` is omitted, the latest version is used.
+- **Input:** `{ file_id?: uuid, path?: string, version?: integer, offset?: integer >= 0, max_bytes?: 1..65536 }`. Exactly one of `file_id` or `path` is required. If `version` is omitted, the latest version is used. A path is always in this workbench; a shared file (an active grant to this workbench or the user) is read by `file_id`, otherwise another workbench's file is `not_found`.
 - **Output:** `{ file_id, version_id, version, media_type, size, sha256, offset, content (UTF-8 text, or for binaries a summary such as "PNG 800×600"), truncated: boolean, next_offset? }`
 - **Lineage:** agent_run `used` file_version.
 
@@ -61,7 +61,7 @@ The MVP has **exactly 8 builtin tools**, plus `preset` and `script` tools define
 ## search_files
 
 - **Input:** `{ query: string (1..200), include_shared?: boolean = false, limit?: 1..100 = 20 }`
-- **Output:** `{ matches: [{ path, file_id, latest_version, media_type }] }`. Matches name and path only (PR-5.8).
+- **Output:** `{ matches: [{ path, file_id, latest_version, media_type, shared_from?: "redacted" }] }`. Matches name and path only (PR-5.8). With `include_shared`, also up to `limit` of the files shared with this workbench or the user (granted files and everything below a granted folder), matched on their path in the owning workbench; each scope is capped on its own.
 
 ## run_python
 
@@ -156,7 +156,7 @@ The sandbox execution node carries `code_sha256`, `image_digest`, `python_versio
 ## run_simulation
 
 - **Input:** `{ inputs: [{ version_id: uuid, name: string }], parameters: object (validated against the simulator's parameter schema from GET /v1/capabilities), label?: string }`
-- **Behaviour:** Creates a `simulation` job and returns immediately. Asynchronous by design (owner decision E). Inputs are exact versions of this workbench's files, pinned with their SHA-256 (another workbench's version is `not_found`). The schema and accepted input names come from the capabilities the job-worker last reported (`simulator_unavailable` until it has; ticket 22). Outputs go to `/simulations/<simulation_id>/`. A run whose cancellation was requested submits nothing (`run_terminal`).
+- **Behaviour:** Creates a `simulation` job and returns immediately. Asynchronous by design (owner decision E). Inputs are exact versions of this workbench's files, or of files shared with it or the user through an active grant (PR-9.4), pinned with their SHA-256 (any other workbench's version is `not_found`). The job-worker re-authorises each input when the job starts; one whose grant was revoked fails the job with category `access_revoked` (PR-9.7). The schema and accepted input names come from the capabilities the job-worker last reported (`simulator_unavailable` until it has; ticket 22). Outputs go to `/simulations/<simulation_id>/`. A run whose cancellation was requested submits nothing (`run_terminal`).
 - **Output:** `{ simulation_id, job_id, status: "queued" }`
 - **Lineage:** tool_execution `invoked` simulation_run; simulation_run `used` inputs.
 
@@ -190,10 +190,14 @@ These are data, not code. Each one becomes a pi-agent-core `AgentTool` whose `na
 ### `script` tools
 
 - **Definition:** `{ code_text (UTF-8, <= 64 KiB), input_schema, timeout_s? }`. In `input_schema`, a property marked `"x-platform-file": true` takes a file **version ID**.
+  - `input_schema` is a closed object (`additionalProperties: false`) in JSON Schema 2020-12; the file marker is allowed only on a top-level `type: "string"` property whose name is a valid mount name (`[A-Za-z0-9._-]{1,128}`, not `.`, `..` or `.platform`), at most 20. Anything else is `config_invalid` at registration (ticket 36).
+  - `timeout_s` is the job's wall-clock limit (at most `PYTHON_MAX_JOB_TIMEOUT_S`); without it, the snapshot's `limits.python.job_timeout_s`, else the default. The output folder is always the default one.
+  - `pattern`, `patternProperties`, `contains`, `minContains`, `maxContains`, `$async`, `$ref`/`$dynamicRef`, anchors, `$defs` and `definitions` are refused (no author regular expression is evaluated, validation is synchronous, and subschemas are written in place); `$id` and `$schema` are ignored. Only an argument object's own properties count.
+  - The model sees the schema with the marker replaced by a description note. The arguments are validated by the dispatcher after the access check, without coercion, and must be at most 64 KiB as JSON.
 - **Call:** runs as a `python_execution` job through the same steps as [`run_python`](#run_python):
-  - the validated arguments are staged as `/input/.platform/args.json`;
+  - the validated arguments are staged as `/input/.platform/args.json` (read-only, next to the code; `.platform` is reserved, so no input can take that name);
   - each file property is authorised (read) and staged as `/input/<property name>`;
-  - the code is the definition's `code_text`, never text from the model;
+  - the executed `main.py` is always the definition's `code_text`; the model's arguments reach only `args.json` and the file inputs they name. What the script's own code does with an argument is the author's choice: if it interprets an argument as code, enabling the script lets the model supply that code, so an owner should review a script before enabling it;
   - limits, queue budget, concurrency caps, cancellation, output validation and commit are `run_python`'s.
 - **Output:** the `run_python` output shape.
 - **Lineage:** as for `run_python`. The `sandbox_executions` row records the script tool's `tool_id` and `tool_version`, and `code_sha256` equals the definition's.

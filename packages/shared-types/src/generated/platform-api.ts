@@ -81,9 +81,10 @@ export interface paths {
             };
             cookie?: never;
         };
+        /** @description Any member. Owners first, then editors, then viewers. */
         get: operations["listMembers"];
         put?: never;
-        /** @description Owner only. [C] route. */
+        /** @description Owner only. [C] route. Audited (`member.add`). `user_id` must name an active user (else 422 `validation_failed`); an existing member is 409 `conflict` (change their role instead). */
         post: operations["addMember"];
         delete?: never;
         options?: never;
@@ -104,9 +105,11 @@ export interface paths {
         get?: never;
         put?: never;
         post?: never;
+        /** @description Owner only, including an owner leaving. Audited (`member.remove`). Removing the last owner is 409 `last_owner` (PR-1.5). */
         delete: operations["removeMember"];
         options?: never;
         head?: never;
+        /** @description Owner only, including an owner changing their own role. Audited (`member.role_change`). Demoting the last owner is 409 `last_owner` (PR-1.5). Takes effect at once, also for agent runs the member already started. */
         patch: operations["changeMemberRole"];
         trace?: never;
     };
@@ -117,9 +120,19 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
+        /**
+         * @description Grants of workbenches the caller is a member of (any role), and grants to the caller or to a workbench they are a
+         *     member of; at most 1,000, oldest first. A filter naming a workbench the caller can't read is 404. Revoked grants
+         *     only with `include_revoked`. Each grant that reaches the caller now carries its `source` (0.4.17).
+         */
         get: operations["listGrants"];
         put?: never;
-        /** @description [C] route. Owner of the resource's workbench only. Only `file` or `folder`, and only `read`. */
+        /**
+         * @description [C] route. Owner of the resource's workbench only (403 for its other members and for a grantee of the resource; 404
+         *     for anyone else, or a missing or deleted resource). Only `file` or `folder`, and only `read` (anything else is 422).
+         *     The grantee must be an active user, or a live workbench other than the resource's own (else 422). One active grant
+         *     per resource and grantee (409 `conflict`, `details.grant_id`). Audited (`grant.create`).
+         */
         post: operations["createGrant"];
         delete?: never;
         options?: never;
@@ -139,7 +152,11 @@ export interface paths {
         get?: never;
         put?: never;
         post?: never;
-        /** @description Revoke. Takes effect at the next access check. Nothing is deleted. */
+        /**
+         * @description Revoke. Takes effect at the next access check. Nothing is deleted. Owner of the grant's workbench only (403 for its
+         *     other members and for the grantee; 404 for anyone else). Revoking a revoked grant is a 204 that changes nothing.
+         *     Audited (`grant.revoke`).
+         */
         delete: operations["revokeGrant"];
         options?: never;
         head?: never;
@@ -302,7 +319,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** @description Owner/editor copies an authorised skill, prompt or preset tool version into a new workbench identity at version 1.0.0, recording forked_from. Builtin tools cannot be forked. No source version is changed. */
+        /** @description Owner/editor copies an authorised skill, prompt, preset or script tool version into a new workbench identity at version 1.0.0, recording forked_from. Builtin tools cannot be forked. No source version is changed. */
         post: operations["forkLibraryItem"];
         delete?: never;
         options?: never;
@@ -487,6 +504,28 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/workbenches/{workbenchId}/trash": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                workbenchId: components["parameters"]["WorkbenchId"];
+            };
+            cookie?: never;
+        };
+        /**
+         * @description The workbench's Trash entries not yet past `purge_at`, most recently deleted first (HC-06). Every member may list
+         *     it; only owners and editors restore. A folder entry stands for everything deleted with it (`file_count`).
+         */
+        get: operations["listTrash"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/folders": {
         parameters: {
             query?: never;
@@ -516,11 +555,35 @@ export interface paths {
         get?: never;
         put?: never;
         post?: never;
-        /** @description Soft delete of the folder and its descendants (PR-5.5). */
+        /** @description Moves the folder and everything live in it to the Trash (PR-5.5; HC-06): one Trash entry, restorable until its `purge_at`. Grants on the folder and on everything in it are revoked. */
         delete: operations["deleteFolder"];
         options?: never;
         head?: never;
         patch: operations["updateFolder"];
+        trace?: never;
+    };
+    "/api/v1/folders/{folderId}/restore": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                folderId: components["schemas"]["Uuid"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * @description Restores a folder Trash entry (HC-06) with everything deleted with it: the same folder and file IDs, every version and
+         *     its provenance. Owners and editors. It goes back into its original parent folder, or into the workbench root when
+         *     that folder is itself in the Trash. Items deleted on their own earlier, inside it, stay in the Trash. Grants revoked
+         *     by the delete stay revoked.
+         */
+        post: operations["restoreDeletedFolder"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
         trace?: never;
     };
     "/api/v1/files/{fileId}": {
@@ -536,12 +599,35 @@ export interface paths {
         get: operations["getFile"];
         put?: never;
         post?: never;
-        /** @description Soft delete. Versions and lineage are kept. */
+        /** @description Moves the file to the Trash (HC-06): restorable until its `purge_at`; versions and lineage are kept until then. Grants on the file are revoked. */
         delete: operations["deleteFile"];
         options?: never;
         head?: never;
         /** @description Metadata-only. Same file ID, no new version (PR-5.3). */
         patch: operations["renameOrMoveFile"];
+        trace?: never;
+    };
+    "/api/v1/files/{fileId}/restore": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                fileId: components["parameters"]["FileId"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * @description Restores a file Trash entry (HC-06): the same file ID with every version and its provenance (no new version; restoring
+         *     an older version of a live file is `restoreVersion`). Owners and editors. It goes back into its original folder, or
+         *     into the workbench root when that folder is in the Trash. Grants revoked by the delete stay revoked.
+         */
+        post: operations["restoreDeletedFile"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
         trace?: never;
     };
     "/api/v1/files/{fileId}/content": {
@@ -780,13 +866,13 @@ export interface paths {
         put?: never;
         post?: never;
         /**
-         * @description Creator only. Soft delete: the session leaves the session list and can't be continued, but its transcript and
-         *     agent runs are kept for lineage and audit. Refused with `run_active` while a run is active. Added in 0.4.2 (ticket 37).
+         * @description Creator only, with the owner or editor role (0.4.15). Soft delete: the session leaves the session list and can't be continued, but its transcript and
+         *     agent runs are kept for lineage and audit. Refused with `run_active` while a run is active. Audited (`session.delete`). Added in 0.4.2 (ticket 37).
          */
         delete: operations["deleteSession"];
         options?: never;
         head?: never;
-        /** @description Creator only (sessions are private, PR-3.2). Added in 0.4.2 (ticket 37). */
+        /** @description Creator only (sessions are private, PR-3.2), with the owner or editor role (a viewer reads their history only; 0.4.15). Added in 0.4.2 (ticket 37). */
         patch: operations["renameSession"];
         trace?: never;
     };
@@ -896,7 +982,8 @@ export interface paths {
          *     unless `cancel_simulations` is true (D-06, decided 2026-11-18; 0.4.14): then each of the run's active simulation jobs is
          *     cancelled through the job cancel path (`cancelJob`), subject to the simulator's capability (ADR-024). `simulations` lists
          *     every active simulation of the run with what happened to it, so the client can say which keep running. Simulations kept
-         *     running can still be cancelled on their own later (`cancelSimulation`).
+         *     running can still be cancelled on their own later (`cancelSimulation`). The run's own user only, with the owner or editor
+         *     role (PR-1.4; 0.4.15).
          */
         post: operations["cancelAgentRun"];
         delete?: never;
@@ -1056,7 +1143,13 @@ export interface paths {
             };
             cookie?: never;
         };
-        /** @description Execution record, including `code_text` for authorised readers (owner decision, 2026-11-13). */
+        /**
+         * @description Execution record, including `code_text` for authorised readers (owner decision, 2026-11-13): members of the
+         *     execution's workbench, like its job (0.4.18). The tool execution and agent run that started it are shown only to
+         *     the run's user (runs are private). An input from another workbench that no active grant reaches from the
+         *     execution's workbench or the caller shows only its `mount_name` (`version_id` and `sha256` null), as simulation
+         *     inputs do.
+         */
         get: operations["getPythonExecution"];
         put?: never;
         post?: never;
@@ -1070,6 +1163,8 @@ export interface paths {
         parameters: {
             query?: {
                 depth?: components["parameters"]["Depth"];
+                /** @description The workbench the caller views lineage from; it scopes redacted keys (ADR-020). Default: the root's workbench, when the caller is a member there; otherwise required (422). */
+                workbench_id?: components["parameters"]["ViewerWorkbench"];
             };
             header?: never;
             path: {
@@ -1081,8 +1176,13 @@ export interface paths {
          * @description Causes of a file version, breadth first to `depth` hops along effect → cause edges (data-model §7). A simulation run's
          *     invoking tool execution (`tool_execution invoked simulation_run`) is part of the simulation run's hop, so a simulation
          *     output reaches its run, inputs, tool execution, agent run and snapshot within the default depth (0.4.14). Visible node keys are
-         *     `<entity_type>:<id>`; nodes in workbenches the caller can't read are redacted references, never expanded (ADR-020; grants
-         *     extend visibility in ticket 25). Agent runs and tool executions are visible only to the run's user (chat sessions are private).
+         *     `<entity_type>:<id>`; nodes the caller can't read are redacted references, never expanded (ADR-020). A file version is
+         *     readable through membership of its workbench or an active grant on its live file (0.4.16); after revocation it is a
+         *     redacted reference again. Agent runs and tool executions are visible only to the run's user (chat sessions are private).
+         *     Redacted keys are per viewer workbench: `workbench_id` (one the caller can read, else 404). It defaults to the root's
+         *     workbench only when the caller is a member there; for a root the caller reads through a grant it is required (422
+         *     `validation_failed`, `details.field` `workbench_id`). A visible simulation run's inputs that the caller can't read
+         *     show the redacted key as `version_id` and a null `sha256`.
          *     An unreadable root is 404. At most 500 nodes (`truncated`).
          */
         get: operations["getFileVersionLineage"];
@@ -1098,6 +1198,8 @@ export interface paths {
         parameters: {
             query?: {
                 depth?: components["parameters"]["Depth"];
+                /** @description The workbench the caller views lineage from; it scopes redacted keys (ADR-020). Default: the root's workbench, when the caller is a member there; otherwise required (422). */
+                workbench_id?: components["parameters"]["ViewerWorkbench"];
             };
             header?: never;
             path: {
@@ -1119,6 +1221,8 @@ export interface paths {
         parameters: {
             query?: {
                 depth?: components["parameters"]["Depth"];
+                /** @description The workbench the caller views lineage from; it scopes redacted keys (ADR-020). Default: the root's workbench, when the caller is a member there; otherwise required (422). */
+                workbench_id?: components["parameters"]["ViewerWorkbench"];
             };
             header?: never;
             path: {
@@ -1140,6 +1244,8 @@ export interface paths {
         parameters: {
             query?: {
                 depth?: components["parameters"]["Depth"];
+                /** @description The workbench the caller views lineage from; it scopes redacted keys (ADR-020). Default: the root's workbench, when the caller is a member there; otherwise required (422). */
+                workbench_id?: components["parameters"]["ViewerWorkbench"];
             };
             header?: never;
             path: {
@@ -1147,6 +1253,12 @@ export interface paths {
             };
             cookie?: never;
         };
+        /**
+         * @description Like file lineage from the Python execution (its inputs, the tool execution that invoked it, the agent run and the
+         *     configuration snapshot), plus its outputs and log (`generated_by`) pointing at the root (0.4.18). The
+         *     `sandbox_execution` node carries `code_sha256`, `image_digest`, `python_version`, `package_manifest_sha256`, `limits`,
+         *     `job_id` and its inputs with their SHA-256 (AR-10.4); the code text itself is only in `getPythonExecution`.
+         */
         get: operations["getPythonExecutionLineage"];
         put?: never;
         post?: never;
@@ -1248,6 +1360,13 @@ export interface components {
             created_at?: string;
             /** Format: date-time */
             revoked_at?: string | null;
+            /** @description listGrants only (0.4.17): where a shared resource comes from, for a grant that reaches the caller now (granted to them or to a workbench they are a member of, active, its resource and owner workbench live); otherwise null. The grant date is `created_at`. */
+            source?: null | {
+                /** @description The owner workbench's name */
+                workbench_name: string;
+                /** @description Display name of the user who granted it */
+                granted_by_name: string;
+            };
         };
         /** @description secret_ref is never returned. */
         CatalogModel: {
@@ -1291,19 +1410,20 @@ export interface components {
         LibraryItemId: string;
         /** @description Immutable semantic version; forks start at 1.0.0. */
         LibraryVersion: string;
-        LibraryItemInput: components["schemas"]["LibrarySkillInput"] | components["schemas"]["LibraryPromptInput"] | components["schemas"]["LibraryBundleInput"] | components["schemas"]["LibraryPresetInput"];
+        LibraryItemInput: components["schemas"]["LibrarySkillInput"] | components["schemas"]["LibraryPromptInput"] | components["schemas"]["LibraryBundleInput"] | components["schemas"]["LibraryToolInput"];
+        LibraryToolInput: components["schemas"]["LibraryPresetInput"] | components["schemas"]["LibraryScriptInput"];
         PresetBaseTool: {
             tool_id: string;
             version: components["schemas"]["LibraryVersion"];
         };
         /** @description Preset over one approved builtin. Fixed arguments must satisfy the base schema and are excluded from the exposed input schema. Schemas must be closed objects and retain all unfixed required fields. Narrowing supports recursive objects and arrays, matching types, tighter numeric/length/item bounds, enum/const restrictions, and unchanged pattern/uniqueItems constraints. Unsupported schema keywords are rejected conservatively. Runtime calls reject unknown properties; fixed values win on merge. */
         LibraryPresetInput: {
+            /** @constant */
+            kind: "tool";
             /**
              * @description discriminator enum property added by openapi-typescript
              * @enum {string}
              */
-            kind: "tool";
-            /** @constant */
             tool_kind: "preset";
             version: components["schemas"]["LibraryVersion"];
             name: string;
@@ -1315,6 +1435,26 @@ export interface components {
             input_schema: {
                 [key: string]: unknown;
             };
+        };
+        /** @description Script tool (ADR-023, AR-4.7; 0.4.19). A call runs code_text as a python_execution job through the run_python path (same limits, queue budget, caps, output validation and commit); the model supplies only arguments, validated against input_schema and staged read-only at /input/.platform/args.json. input_schema must be a closed object (additionalProperties false) using standard JSON Schema keywords; a top-level string property marked "x-platform-file": true takes a file version ID, authorised for read at call time and at job start and staged as /input/<property name> (the name must match [A-Za-z0-9._-]{1,128} and not be ., .. or .platform; at most 20). Malformed schemas are config_invalid. Needs Python execution enabled on the platform, not run_python in the snapshot. Permission: edit in its own workbench; replay never. */
+        LibraryScriptInput: {
+            /** @constant */
+            kind: "tool";
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            tool_kind: "script";
+            version: components["schemas"]["LibraryVersion"];
+            name: string;
+            description: string;
+            /** @description Python 3 source */
+            code_text: string;
+            input_schema: {
+                [key: string]: unknown;
+            };
+            /** @description The job's wall-clock limit (at most PYTHON_MAX_JOB_TIMEOUT_S); default: the snapshot's limits.python.job_timeout_s, else the platform default. */
+            timeout_s?: number;
         };
         LibrarySkillInput: {
             /**
@@ -1493,6 +1633,9 @@ export interface components {
             fixed_arguments?: {
                 [key: string]: unknown;
             };
+            code_text?: string;
+            code_sha256?: string;
+            timeout_s?: number;
         } & {
             /**
              * @description discriminator enum property added by openapi-typescript
@@ -1586,6 +1729,48 @@ export interface components {
         } & {
             [key: string]: unknown;
         };
+        TrashItem: {
+            id: components["schemas"]["Uuid"];
+            /** @enum {string} */
+            kind: "file" | "folder";
+            workbench_id: components["schemas"]["Uuid"];
+            name: string;
+            /** @description Where it was when deleted (its parent folder's current path and its name) */
+            original_path: string;
+            /** @description The folder a restore puts it in: its original folder, or `/` when that folder is in the Trash */
+            restore_path: string;
+            original_folder_in_trash: boolean;
+            /** Format: date-time */
+            deleted_at: string;
+            /** @description Who deleted it; null when that wasn't recorded (some items deleted before the Trash existed) */
+            deleted_by: {
+                id: components["schemas"]["Uuid"];
+                display_name: string;
+            } | null;
+            /**
+             * Format: date-time
+             * @description When the job-worker purges it permanently; it can't be restored from then on
+             */
+            purge_at: string;
+            /** @description Files only */
+            latest_version?: number | null;
+            /** @description Files only */
+            media_type?: string | null;
+            /** @description Files only: the latest version's bytes */
+            size?: number | null;
+            /** @description Folders only: files deleted with it */
+            file_count?: number | null;
+        };
+        TrashListing: {
+            items: components["schemas"]["TrashItem"][];
+            /** @description Days an entry deleted now stays restorable (TRASH_RETENTION_DAYS, at least 30); each entry's own deadline is its `purge_at` */
+            retention_days: number;
+            next_cursor: string | null;
+        };
+        TrashRestoreInput: {
+            /** @description Restore under this name instead of the original (after a 409 `conflict`) */
+            name?: components["schemas"]["Name"];
+        };
         FolderListing: {
             folders?: components["schemas"]["Folder"][];
             files?: components["schemas"]["File"][];
@@ -1678,11 +1863,13 @@ export interface components {
             type?: components["schemas"]["JobType"];
             status?: components["schemas"]["JobStatus"];
             progress?: number | null;
-            /** @description For a failed simulation, the error category (for example `timeout`, `simulator_failure`, `infrastructure`) */
+            /** @description For a failed simulation, the error category (for example `timeout`, `simulator_failure`, `infrastructure`); for a failed Python execution its failure code (`nonzero_exit`, `timeout`, `oom`, …) */
             failure_code?: string | null;
             error?: null | components["schemas"]["JobError"];
             agent_run_id?: string | null;
             simulation_id?: string | null;
+            /** @description 0.4.18: the `python_execution` job's execution */
+            python_execution_id?: string | null;
             cancel_requested?: boolean;
             /**
              * @description pending: recorded, not yet answered by the executor
@@ -1699,8 +1886,11 @@ export interface components {
         };
         /** @description Structured job error (AR-6.3). Simulator errors keep the Simulator Service category and code. */
         JobError: {
-            /** @enum {string} */
-            category: "input_validation" | "simulator_failure" | "timeout" | "cancelled" | "infrastructure" | "authentication" | "conflict" | "not_found" | "access_revoked";
+            /**
+             * @description `execution_failure` (0.4.18): a Python execution's own failure (`nonzero_exit`, `oom`, `output_quota_exceeded`); `code` is the execution's failure code
+             * @enum {string}
+             */
+            category: "input_validation" | "simulator_failure" | "timeout" | "cancelled" | "infrastructure" | "authentication" | "conflict" | "not_found" | "access_revoked" | "execution_failure";
             /** @description For example `solver_diverged`, `timeout`, `worker_lost`, `job_lost`, `checksum_mismatch`, `not_cancellable` */
             code: string;
             message: string;
@@ -1719,10 +1909,12 @@ export interface components {
             parameters?: {
                 [key: string]: unknown;
             };
+            /** @description Pinned inputs. An input from another workbench that no active grant reaches from this simulation's workbench or the caller (for example after revocation) keeps only its `name`; `version_id` and `sha256` are null (0.4.16). */
             inputs?: {
                 name?: string;
-                version_id?: components["schemas"]["Uuid"];
-                sha256?: string;
+                /** Format: uuid */
+                version_id?: string | null;
+                sha256?: string | null;
             }[];
             output_folder?: components["schemas"]["Path"];
             label?: string | null;
@@ -1753,31 +1945,52 @@ export interface components {
             }[];
         };
         PythonExecution: {
-            id?: components["schemas"]["Uuid"];
-            job_id?: components["schemas"]["Uuid"];
-            status?: components["schemas"]["JobStatus"];
+            id: components["schemas"]["Uuid"];
+            job_id: components["schemas"]["Uuid"];
+            workbench_id: components["schemas"]["Uuid"];
+            /** @description `run_python`, or the `script` tool that supplied the code */
+            tool_id?: string;
+            tool_version?: string;
+            /** @description Only for the run's own user */
+            tool_execution_id?: string | null;
+            /** @description Only for the run's own user */
+            agent_run_id?: string | null;
+            status: components["schemas"]["JobStatus"];
+            /** @description nonzero_exit, timeout, oom, output_quota_exceeded, cancelled, sandbox_lost, worker_lost, access_revoked, queue_timeout, staging_capacity_exceeded or internal */
             failure_code?: string | null;
             exit_code?: number | null;
-            code_text?: string;
-            code_sha256?: string;
+            code_text: string;
+            code_sha256: string;
             environment?: {
-                image_digest?: string;
-                python_version?: string;
-                package_manifest_sha256?: string;
+                image_digest?: string | null;
+                python_version?: string | null;
+                package_manifest_sha256?: string | null;
             };
             limits?: {
                 [key: string]: unknown;
             };
-            inputs?: {
+            /** @description The logical folder the outputs and the log are committed to */
+            output_folder?: string;
+            inputs: {
                 mount_name?: string;
-                version_id?: components["schemas"]["Uuid"];
-                sha256?: string;
+                version_id?: string | null;
+                sha256?: string | null;
             }[];
-            outputs?: components["schemas"]["FileVersion"][];
+            outputs: (components["schemas"]["FileVersion"] & {
+                path?: string;
+            })[];
             log_version_id?: string | null;
             rejected_outputs?: {
                 [key: string]: unknown;
             }[];
+            stdout_bytes?: number | null;
+            stderr_bytes?: number | null;
+            /** Format: date-time */
+            created_at?: string;
+            /** Format: date-time */
+            started_at?: string | null;
+            /** Format: date-time */
+            ended_at?: string | null;
         };
         LineageGraph: {
             root: string;
@@ -1873,6 +2086,8 @@ export interface components {
         Cursor: string;
         Limit: number;
         Depth: number;
+        /** @description The workbench the caller views lineage from; it scopes redacted keys (ADR-020). Default: the root's workbench, when the caller is a member there; otherwise required (422). */
+        ViewerWorkbench: components["schemas"]["Uuid"];
         /** @description Retry safety (AR-11.4): see the conventions in `info.description`. One key per logical request; reuse it only to retry that request. */
         IdempotencyKey: string;
     };
@@ -2082,6 +2297,7 @@ export interface operations {
                     "application/json": components["schemas"]["Member"][];
                 };
             };
+            404: components["responses"]["Error"];
         };
     };
     addMember: {
@@ -2112,7 +2328,17 @@ export interface operations {
                 };
             };
             403: components["responses"]["Error"];
-            409: components["responses"]["Error"];
+            404: components["responses"]["Error"];
+            /** @description `conflict`: already a member */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            422: components["responses"]["Error"];
         };
     };
     removeMember: {
@@ -2134,7 +2360,17 @@ export interface operations {
                 };
                 content?: never;
             };
-            409: components["responses"]["Error"];
+            403: components["responses"]["Error"];
+            404: components["responses"]["Error"];
+            /** @description `last_owner`: would leave the workbench without an owner */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
         };
     };
     changeMemberRole: {
@@ -2164,6 +2400,16 @@ export interface operations {
                     "application/json": components["schemas"]["Member"];
                 };
             };
+            403: components["responses"]["Error"];
+            /** @description `not_found`: no such workbench for the caller, or the user isn't a member */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
             /** @description `last_owner`: would leave the workbench without an owner */
             409: {
                 headers: {
@@ -2173,6 +2419,7 @@ export interface operations {
                     "application/json": components["schemas"]["Error"];
                 };
             };
+            422: components["responses"]["Error"];
         };
     };
     listGrants: {
@@ -2180,6 +2427,10 @@ export interface operations {
             query?: {
                 owner_workbench_id?: components["schemas"]["Uuid"];
                 grantee_workbench_id?: components["schemas"]["Uuid"];
+                /** @description Only the active grants on live resources from other workbenches that reach the caller from this workbench: granted to it or to the caller (the grants behind `listSharedWithWorkbench`; 0.4.17). */
+                reaching_workbench_id?: components["schemas"]["Uuid"];
+                /** @description With `reaching_workbench_id` (else 422): only the grants that cover this live file or folder now, on the item itself or on a folder above it, resolved at this request (0.4.17). Empty for an item nothing reaching the caller covers, including a deleted or moved-out one. */
+                covering?: components["schemas"]["Uuid"];
                 include_revoked?: boolean;
             };
             header?: never;
@@ -2234,8 +2485,17 @@ export interface operations {
                 };
             };
             403: components["responses"]["Error"];
-            409: components["responses"]["IdempotencyInProgress"];
-            /** @description `validation_failed`, or `idempotency_key_reused` */
+            404: components["responses"]["Error"];
+            /** @description `conflict` (already shared with this grantee) or `idempotency_request_in_progress` */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description `validation_failed`, or `idempotency_key_reused` (compared fields: `resource_type`, `resource_id`, `grantee_type`, `grantee_id`, `permission`) */
             422: {
                 headers: {
                     [name: string]: unknown;
@@ -2265,6 +2525,7 @@ export interface operations {
                 content?: never;
             };
             403: components["responses"]["Error"];
+            404: components["responses"]["Error"];
         };
     };
     listCatalogModels: {
@@ -2919,7 +3180,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Read-only resources granted to this workbench or the caller (PR-5.9) */
+            /** @description Read-only resources granted to this workbench or the caller from other workbenches (PR-5.9), active grants only. Files are `shared: true`; paths and `workbench_id` are the owning workbench's (PR-9.1). */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -2934,6 +3195,7 @@ export interface operations {
         parameters: {
             query: {
                 q: string;
+                /** @description Also the live files `listSharedWithWorkbench` reaches (granted files and everything below a granted folder), `shared: true`, matched on their path in the owning workbench. */
                 include_shared?: boolean;
             };
             header?: never;
@@ -2944,7 +3206,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Name and path matches, ordered by path; at most 200. */
+            /** @description Name and path matches, ordered by path; at most 200 of this workbench's and, with `include_shared`, at most 200 shared ones (each scope capped on its own, 0.4.16). */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -2953,6 +3215,33 @@ export interface operations {
                     "application/json": components["schemas"]["File"][];
                 };
             };
+        };
+    };
+    listTrash: {
+        parameters: {
+            query?: {
+                cursor?: components["parameters"]["Cursor"];
+                limit?: components["parameters"]["Limit"];
+            };
+            header?: never;
+            path: {
+                workbenchId: components["parameters"]["WorkbenchId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Trash entries */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TrashListing"];
+                };
+            };
+            404: components["responses"]["Error"];
+            422: components["responses"]["Error"];
         };
     };
     createFolder: {
@@ -2995,7 +3284,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Deleted */
+            /** @description Moved to the Trash */
             204: {
                 headers: {
                     [name: string]: unknown;
@@ -3035,6 +3324,52 @@ export interface operations {
             403: components["responses"]["Error"];
         };
     };
+    restoreDeletedFolder: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                folderId: components["schemas"]["Uuid"];
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["TrashRestoreInput"];
+            };
+        };
+        responses: {
+            /** @description The restored folder at its new path */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Folder"];
+                };
+            };
+            403: components["responses"]["Error"];
+            /** @description `not_found`: not a Trash entry in a workbench the caller belongs to, already restored, or past its `purge_at` */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description `conflict`: a live item already has that name in the destination; `details.suggested_name` is a free name and `details.destination_path` the folder */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            422: components["responses"]["Error"];
+        };
+    };
     getFile: {
         parameters: {
             query?: never;
@@ -3069,7 +3404,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Deleted */
+            /** @description Moved to the Trash */
             204: {
                 headers: {
                     [name: string]: unknown;
@@ -3108,6 +3443,52 @@ export interface operations {
             };
             403: components["responses"]["Error"];
             409: components["responses"]["Error"];
+        };
+    };
+    restoreDeletedFile: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                fileId: components["parameters"]["FileId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["TrashRestoreInput"];
+            };
+        };
+        responses: {
+            /** @description The restored file at its new path */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["File"];
+                };
+            };
+            403: components["responses"]["Error"];
+            /** @description `not_found`: not a Trash entry in a workbench the caller belongs to, already restored, deleted with a folder (restore the folder), or past its `purge_at` */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description `conflict`: a live item already has that name in the destination; `details.suggested_name` is a free name and `details.destination_path` the folder */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            422: components["responses"]["Error"];
         };
     };
     downloadLatestContent: {
@@ -3543,6 +3924,7 @@ export interface operations {
                 };
                 content?: never;
             };
+            403: components["responses"]["Error"];
             404: components["responses"]["Error"];
             /** @description `run_active` */
             409: {
@@ -3581,6 +3963,7 @@ export interface operations {
                     "application/json": components["schemas"]["Session"];
                 };
             };
+            403: components["responses"]["Error"];
             404: components["responses"]["Error"];
             422: components["responses"]["Error"];
         };
@@ -3740,6 +4123,8 @@ export interface operations {
                     "application/json": components["schemas"]["AgentRunCancellation"];
                 };
             };
+            403: components["responses"]["Error"];
+            404: components["responses"]["Error"];
             /** @description `run_terminal` */
             409: {
                 headers: {
@@ -4004,6 +4389,8 @@ export interface operations {
         parameters: {
             query?: {
                 depth?: components["parameters"]["Depth"];
+                /** @description The workbench the caller views lineage from; it scopes redacted keys (ADR-020). Default: the root's workbench, when the caller is a member there; otherwise required (422). */
+                workbench_id?: components["parameters"]["ViewerWorkbench"];
             };
             header?: never;
             path: {
@@ -4023,12 +4410,23 @@ export interface operations {
                 };
             };
             404: components["responses"]["Error"];
+            /** @description `validation_failed`: `workbench_id` is required for a root shared with the caller */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
         };
     };
     getSimulationLineage: {
         parameters: {
             query?: {
                 depth?: components["parameters"]["Depth"];
+                /** @description The workbench the caller views lineage from; it scopes redacted keys (ADR-020). Default: the root's workbench, when the caller is a member there; otherwise required (422). */
+                workbench_id?: components["parameters"]["ViewerWorkbench"];
             };
             header?: never;
             path: {
@@ -4048,12 +4446,23 @@ export interface operations {
                 };
             };
             404: components["responses"]["Error"];
+            /** @description `validation_failed`: `workbench_id` is required for a root shared with the caller */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
         };
     };
     getAgentRunLineage: {
         parameters: {
             query?: {
                 depth?: components["parameters"]["Depth"];
+                /** @description The workbench the caller views lineage from; it scopes redacted keys (ADR-020). Default: the root's workbench, when the caller is a member there; otherwise required (422). */
+                workbench_id?: components["parameters"]["ViewerWorkbench"];
             };
             header?: never;
             path: {
@@ -4072,12 +4481,24 @@ export interface operations {
                     "application/json": components["schemas"]["LineageGraph"];
                 };
             };
+            404: components["responses"]["Error"];
+            /** @description `validation_failed`: `workbench_id` is required for a root shared with the caller */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
         };
     };
     getPythonExecutionLineage: {
         parameters: {
             query?: {
                 depth?: components["parameters"]["Depth"];
+                /** @description The workbench the caller views lineage from; it scopes redacted keys (ADR-020). Default: the root's workbench, when the caller is a member there; otherwise required (422). */
+                workbench_id?: components["parameters"]["ViewerWorkbench"];
             };
             header?: never;
             path: {
@@ -4094,6 +4515,16 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["LineageGraph"];
+                };
+            };
+            404: components["responses"]["Error"];
+            /** @description `validation_failed`: `workbench_id` is required for a root shared with the caller */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
                 };
             };
         };

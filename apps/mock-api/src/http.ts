@@ -150,7 +150,7 @@ function wrap(router: Router, store: Store, config: MockConfig) {
       if (e instanceof NotFound) return sendError(res, 404, "not_found", "Not found", requestId);
       if (e instanceof Forbidden) return sendError(res, 403, "forbidden", "Not allowed", requestId);
       if (res.headersSent) return void res.end();
-      if (e instanceof Conflict) return sendError(res, 409, e.code, e.message, requestId);
+      if (e instanceof Conflict) return sendError(res, 409, e.code, e.message, requestId, e.details);
       if (e instanceof IdempotencyInProgress) return sendJson(res, 409, { code: "idempotency_request_in_progress", message: e.message, request_id: requestId, retryable: true });
       if (e instanceof IdempotencyKeyReused) return sendError(res, 422, "idempotency_key_reused", e.message, requestId, { fields: e.fields });
       if (e instanceof PayloadTooLarge) return sendError(res, 413, "payload_too_large", "File is too large", requestId);
@@ -319,6 +319,25 @@ export function createApiServer(store: Store, config: MockConfig): Server {
     store.deleteFile(userId, params.fileId!);
     res.writeHead(204).end();
   });
+  // Trash (HC-06): listTrash, restoreDeletedFile, restoreDeletedFolder. The body is optional ({} or { name }).
+  r.on("GET", "/api/v1/workbenches/{workbenchId}/trash", ({ res, params, url, userId }) => {
+    const limit = url.searchParams.get("limit");
+    if (limit !== null && !/^[0-9]{1,3}$/.test(limit)) throw new ValidationFailed("limit must be an integer");
+    sendJson(res, 200, store.listTrash(userId, params.workbenchId!, url.searchParams.get("cursor") ?? undefined, limit === null ? undefined : Number(limit)));
+  });
+  const restoreName = async (req: IncomingMessage): Promise<string | undefined> => {
+    const body = await readJson(req); // an empty body reads as {}; an explicit `null` is not a TrashRestoreInput
+    if (typeof body !== "object" || body === null || Array.isArray(body) || Object.keys(body).some((k) => k !== "name")) throw new ValidationFailed("The body may only contain name");
+    const name = (body as { name?: unknown }).name;
+    if (name !== undefined && typeof name !== "string") throw new ValidationFailed("name must be a string");
+    return name;
+  };
+  r.on("POST", "/api/v1/files/{fileId}/restore", async ({ req, res, params, userId }) => {
+    sendJson(res, 200, store.restoreDeletedFile(userId, params.fileId!, await restoreName(req)));
+  });
+  r.on("POST", "/api/v1/folders/{folderId}/restore", async ({ req, res, params, userId }) => {
+    sendJson(res, 200, store.restoreDeletedFolder(userId, params.folderId!, await restoreName(req)));
+  });
   r.on("POST", "/api/v1/files/{fileId}/copy", async ({ req, res, params, userId }) => {
     const fileId = params.fileId!;
     const read = async () => {
@@ -484,6 +503,49 @@ export function createApiServer(store: Store, config: MockConfig): Server {
     sendJson(res, 200, store.listShared(userId, params.workbenchId!)),
   );
 
+  // Read-only grants (contract tag `grants`; ticket 25, sources 0.4.17), so E2E can share and revoke on this backend too.
+  // Like the real route's schema (no extra properties, no type coercion): unknown fields are 422.
+  const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+  const GRANT_QUERY = ["owner_workbench_id", "grantee_workbench_id", "reaching_workbench_id", "covering", "include_revoked"];
+  r.on("GET", "/api/v1/resource-grants", ({ res, url, userId }) => {
+    const unknown = [...url.searchParams.keys()].find((k) => !GRANT_QUERY.includes(k));
+    if (unknown !== undefined) throw new ValidationFailed(`unknown query parameter ${unknown}`, { field: unknown });
+    const repeated = GRANT_QUERY.find((k) => url.searchParams.getAll(k).length > 1);
+    if (repeated) throw new ValidationFailed(`${repeated} must be given once`, { field: repeated });
+    const id = (name: string) => url.searchParams.get(name) ?? undefined;
+    const revoked = url.searchParams.get("include_revoked") ?? "false";
+    if (revoked !== "true" && revoked !== "false") throw new ValidationFailed("include_revoked must be true or false");
+    sendJson(res, 200, store.listGrants(userId, {
+      owner_workbench_id: id("owner_workbench_id"), grantee_workbench_id: id("grantee_workbench_id"),
+      reaching_workbench_id: id("reaching_workbench_id"), covering: id("covering"), include_revoked: revoked === "true",
+    }));
+  });
+  r.on("POST", "/api/v1/resource-grants", async ({ req, res, userId }) => {
+    const read = async () => {
+      const raw = await readJson(req);
+      if (raw === null || typeof raw !== "object" || Array.isArray(raw)) throw new ValidationFailed("body must be a JSON object");
+      const body = raw as Record<string, unknown>;
+      const unknown = Object.keys(body).find((k) => !["resource_type", "resource_id", "grantee_type", "grantee_id", "permission"].includes(k));
+      if (unknown !== undefined) throw new ValidationFailed(`unknown field ${unknown}`, { field: unknown });
+      if (body.resource_type !== "file" && body.resource_type !== "folder") throw new ValidationFailed("resource_type must be file or folder", { field: "resource_type" });
+      if (body.grantee_type !== "user" && body.grantee_type !== "workbench") throw new ValidationFailed("grantee_type must be user or workbench", { field: "grantee_type" });
+      if (body.permission !== "read") throw new ValidationFailed("permission must be read", { field: "permission" });
+      for (const field of ["resource_id", "grantee_id"]) {
+        if (typeof body[field] !== "string" || !UUID.test(body[field])) throw new ValidationFailed("resource_id and grantee_id must be IDs", { field });
+      }
+      if (typeof body.resource_id !== "string" || typeof body.grantee_id !== "string") throw new ValidationFailed("resource_id and grantee_id are required");
+      const resource_type: "file" | "folder" = body.resource_type, grantee_type: "user" | "workbench" = body.grantee_type;
+      return { resource_type, resource_id: body.resource_id, grantee_type, grantee_id: body.grantee_id, permission: "read" as const };
+    };
+    sendText(res, await idempotency.run(req, userId, operation("createGrant", 201, read, (b) => b, (b) => ({ resource_type: b.resource_type, resource_id: b.resource_id }),
+      (t) => store.assertGrantManage(userId, String(t.resource_type), String(t.resource_id)),
+      (b) => store.createGrant(userId, b))));
+  });
+  r.on("DELETE", "/api/v1/resource-grants/{grantId}", ({ res, params, userId }) => {
+    store.revokeGrant(userId, params.grantId!);
+    res.writeHead(204).end();
+  });
+
   r.on("GET", "/api/v1/files/{fileId}", ({ res, params, userId }) => sendJson(res, 200, store.getFile(userId, params.fileId!)));
   r.on("GET", "/api/v1/files/{fileId}/versions", ({ res, params, userId }) =>
     sendJson(res, 200, store.listVersions(userId, params.fileId!)),
@@ -517,8 +579,9 @@ export function createApiServer(store: Store, config: MockConfig): Server {
   });
 
   const handle = wrap(r, store, config);
-  // Expired Idempotency-Key results go on every request, keyed or not.
-  return createServer((req, res) => { idempotency.purge(); return handle(req, res); });
+  // Expired Idempotency-Key results go on every request, keyed or not; so do Trash entries past their purge time
+  // (HC-06: the job-worker's purge), before any route can read them.
+  return createServer((req, res) => { idempotency.purge(); store.purgeExpiredTrash(); return handle(req, res); });
 }
 
 /**
@@ -533,5 +596,6 @@ export function createContentServer(store: Store, config: MockConfig): Server {
     res.writeHead(200, { ...contentOriginHeaders(version.media_type, config.appOrigin), "content-length": String(version.bytes.length) });
     res.end(version.bytes);
   });
-  return createServer(wrap(r, store, config));
+  const handle = wrap(r, store, config);
+  return createServer((req, res) => { store.purgeExpiredTrash(); return handle(req, res); });
 }

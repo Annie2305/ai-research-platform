@@ -107,7 +107,8 @@ export function AppShell({ userId, topBar, actions = [], explorer, threads, view
 
   // Opening a file shows the viewer. In the compact layout that hides the pane the open came from; if focus was in it
   // (or is nowhere), it moves to the opened file's tab in the viewer, or its Fullscreen button. Focus on a control that
-  // is still visible (a header button, say) stays where it is.
+  // is still visible (a header button, say) stays where it is. An open chosen from a menu (the Explorer's item menu)
+  // waits until that menu has closed, since focus is still in it during its exit animation.
   const focusViewerAfterReveal = useRef(false);
   useEffect(() => {
     if (!revealViewer) return;
@@ -118,13 +119,23 @@ export function AppShell({ userId, topBar, actions = [], explorer, threads, view
   useEffect(() => {
     if (pane !== "viewer" || !focusViewerAfterReveal.current) return;
     focusViewerAfterReveal.current = false;
-    const frame = requestAnimationFrame(() => {
+    const deadline = performance.now() + 1000;
+    let frame = 0;
+    const attempt = () => {
       const viewer = viewerRef.current;
       const focused = document.activeElement as HTMLElement | null;
+      // A menu that is closing (data-state="closed" during its exit animation); an open one, such as the viewer's
+      // version picker that Version history opens, is where focus belongs.
+      const closing = focused?.closest('[role="menu"][data-state="closed"]');
+      if (closing && !viewer?.contains(closing) && performance.now() < deadline) {
+        frame = requestAnimationFrame(attempt);
+        return;
+      }
       const lost = !focused || focused === document.body || !focused.checkVisibility();
       if (!viewer || viewer.contains(focused) || !lost) return;
       (viewer.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]') ?? fullscreenButtonRef.current)?.focus();
-    });
+    };
+    frame = requestAnimationFrame(attempt);
     return () => cancelAnimationFrame(frame);
   }, [pane, revealViewer]);
 
@@ -316,7 +327,8 @@ export function AppShell({ userId, topBar, actions = [], explorer, threads, view
                 onClick={() => selectPane(p.id)}
                 className={cn(
                   "flex-1 border-b-2 px-3 py-2 text-sm outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset",
-                  pane === p.id ? "border-primary font-medium text-foreground" : "border-transparent text-muted-foreground hover:text-foreground",
+                  // HC-11: the active pane is a surface and underline, not a heavier weight.
+                  pane === p.id ? "border-primary bg-secondary text-secondary-foreground" : "border-transparent text-muted-foreground hover:bg-muted hover:text-foreground",
                 )}
               >
                 {p.label}
@@ -421,7 +433,7 @@ export function AppShell({ userId, topBar, actions = [], explorer, threads, view
 function PanelHeader({ title, children }: { title: string; children?: ReactNode }) {
   return (
     <div className="flex h-9 shrink-0 items-center justify-between border-b bg-muted/50 px-3">
-      <h2 className="text-xs font-medium uppercase tracking-wide text-muted-foreground">{title}</h2>
+      <h2 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">{title}</h2>
       <div className="flex items-center gap-1">{children}</div>
     </div>
   );

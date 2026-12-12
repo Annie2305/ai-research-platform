@@ -41,6 +41,12 @@ export interface PlatformTool {
   parameters: Record<string, unknown>;
   /** Recovery policy when intent is durable but the outcome is unknown (pi-integration §5). */
   replay: "safe" | "never";
+  /**
+   * The tool validates its own arguments inside `execute` (script tools, ticket 36). The model is still declared
+   * `parameters`, but the agent loop doesn't validate or coerce the arguments first, so a malformed call reaches the
+   * tool's access check and audit, and the tool sees exactly what the model sent.
+   */
+  validatesArguments?: boolean;
   /** Runs the tool. Must honour `signal`. Throwing or returning `isError: true` gives the model an error result. */
   execute(args: Record<string, unknown>, context: { toolCallId: string; signal: AbortSignal | undefined }): Promise<PlatformToolResult>;
 }
@@ -96,7 +102,8 @@ export interface RunUsage {
 
 export interface RunOutcome {
   status: "succeeded" | "failed" | "cancelled";
-  failureCode?: "provider_error" | "context_exceeded" | "config_invalid" | "internal";
+  /** `identity_mismatch` is set by the platform runner (run-start authorisation), never by a turn. */
+  failureCode?: "provider_error" | "context_exceeded" | "config_invalid" | "identity_mismatch" | "internal";
   errorMessage?: string;
   usage: RunUsage;
 }
@@ -119,12 +126,23 @@ export interface RunAgentTurnInput {
   thinkingLevel?: "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
 }
 
+/**
+ * For a tool that validates its own arguments: an empty schema the agent loop validates against (it accepts any
+ * arguments, unchanged), whose JSON form is the real schema. Pi declares tools to the model through their JSON form
+ * (`toToolDeclaration`), so the model and the transcript see `schema`.
+ */
+function declaredOnly(schema: Record<string, unknown>): Record<string, unknown> {
+  const accepting: Record<string, unknown> = {};
+  Object.defineProperty(accepting, "toJSON", { value: () => schema, enumerable: false });
+  return accepting;
+}
+
 function toAgentTool(tool: PlatformTool): AgentTool<any> {
   return {
     name: tool.name,
     label: tool.label,
     description: tool.description,
-    parameters: tool.parameters as AgentTool<any>["parameters"],
+    parameters: (tool.validatesArguments ? declaredOnly(tool.parameters) : tool.parameters) as AgentTool<any>["parameters"],
     replay: tool.replay,
     execute: async (toolCallId, params, signal) => {
       const result = await tool.execute(params as Record<string, unknown>, { toolCallId, signal });

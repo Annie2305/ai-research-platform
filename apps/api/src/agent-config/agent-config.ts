@@ -21,6 +21,7 @@ import { ApiProblem, notFound } from "../errors.ts";
 import { isUuid, uuidv7 } from "../ids.ts";
 import { authorize } from "../workbench/authorization.ts";
 import { loadLibraryCaps, type LibraryCaps } from "../library/caps.ts";
+import { modelSchema } from "../python/script.ts";
 
 /**
  * Immutable agent configuration snapshots (ADR-014, PR-2.2 to PR-2.4, contract tag `agent-config`, ticket 13).
@@ -138,9 +139,10 @@ export interface ConfigurationUsage {
   contextWindow: number;
 }
 
-export function configurationUsage(systemPrompt: string, tools: Pick<ToolRow, "name" | "description" | "input_schema">[], entry: CatalogModelRow, parameters: SnapshotInput["parameters"]): ConfigurationUsage {
+export function configurationUsage(systemPrompt: string, tools: (Pick<ToolRow, "name" | "description" | "input_schema"> & { kind?: string })[], entry: CatalogModelRow, parameters: SnapshotInput["parameters"]): ConfigurationUsage {
   const systemBytes = renderedBytes(systemPrompt);
-  const toolBytes = tools.length ? renderedBytes(JSON.stringify(tools.map((tool) => ({ name: tool.name, description: tool.description, parameters: tool.input_schema })))) : 0;
+  // What the model receives: a script tool's schema as rendered for it (`modelSchema`), not as stored (ticket 36).
+  const toolBytes = tools.length ? renderedBytes(JSON.stringify(tools.map((tool) => ({ name: tool.name, description: tool.description, parameters: tool.kind === "script" ? modelSchema(tool.input_schema) : tool.input_schema })))) : 0;
   return {
     systemBytes,
     toolBytes,
@@ -188,7 +190,9 @@ export async function resolveContents(db: Queryable, workbenchId: string, refs: 
     if (row.kind === "preset") {
       try { await presetBase(db, presetDefinition(row as unknown as PresetRow)); }
       catch (e) { if (!(e instanceof ApiProblem)) throw e; problems.push(`tools: invalid preset ${row.tool_id}: ${e.message}`); }
-    } else if (row.kind !== "builtin") problems.push(`tools: unsupported handler kind ${row.kind}`);
+    } else if (row.kind !== "builtin" && row.kind !== "script") problems.push(`tools: unsupported handler kind ${row.kind}`);
+    // A script tool (ADR-023) was validated when it was registered and is immutable; it needs Python execution enabled
+    // on the platform when called, never `run_python` in the snapshot.
     tools.push(row);
   }
   const skills: RenderableSkill[] = [];
@@ -325,6 +329,8 @@ export class AgentConfigs {
     return inTransaction(this.pool, async (tx) => {
       // Lock the workbench row first, then read: a waiter re-reads the committed pointer after the lock is released.
       await tx.query("SELECT 1 FROM workbenches WHERE id = $1 FOR UPDATE", [workbenchId]);
+      // Again under the lock membership changes also take, so an owner demoted meanwhile can't save (ticket 24).
+      await authorize(tx, userId, workbenchId, "agent_config.write");
       const wb = await tx.query<{ current: number | null; latest: number | null }>(
         `SELECT (SELECT v.version FROM workbenches w JOIN agent_config_versions v ON v.id = w.current_agent_config_version_id WHERE w.id = $1) AS current,
                 (SELECT max(version) FROM agent_config_versions WHERE workbench_id = $1) AS latest`,

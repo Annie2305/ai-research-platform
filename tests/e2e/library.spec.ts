@@ -97,8 +97,10 @@ test("prompt picker uses saved message versions and fills repeated variables lit
   await expect(dialog.getByRole("button", { name: "Insert into message" })).toBeDisabled();
   await dialog.getByLabel("Variable sample", { exact: true }).fill("$& {{baseline}}");
   await dialog.getByLabel("Variable baseline", { exact: true }).fill("control");
-  await dialog.getByRole("button", { name: "Insert into message" }).click();
+  await dialog.getByRole("button", { name: "Insert into message" }).press("Enter");
   await expect(page.getByLabel("Message", { exact: true })).toHaveValue("Existing draft\nCompare $& {{baseline}} with control. Recheck $& {{baseline}}.");
+  // HC-09: the dialog has no DialogTrigger; closing it puts focus back on its opener.
+  await expect(page.getByRole("button", { name: "Insert prompt", exact: true })).toBeFocused();
 });
 
 test("Settings owns model preferences without duplicating Library, and Library search narrows items", async ({ page }) => {

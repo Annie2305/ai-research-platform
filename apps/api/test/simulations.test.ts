@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Queue } from "bullmq";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { agentModel, type AgentModel, type PlatformTool } from "@arp/agent-runtime";
 import { createScriptedStreamFn, scriptedModel, type ScriptedRequest, type ScriptedResponse } from "@arp/agent-runtime/testing";
 import type { AgentRunJob } from "../src/agent/redis.ts";
@@ -124,7 +124,7 @@ describe("simulator client (ADR-024 interface over the Simulator Service contrac
   });
 
   it("registers exactly the eight builtin handlers (four file tools, three simulation tools, the mock tool)", () => {
-    expect(BUILTIN_HANDLER_IDS).toEqual(["list_files", "read_file", "write_file", "search_files", "run_simulation", "get_simulation_status", "get_simulation_results", "mock_lookup"]);
+    expect(BUILTIN_HANDLER_IDS).toEqual(["list_files", "read_file", "write_file", "search_files", "run_simulation", "get_simulation_status", "get_simulation_results", "run_python", "mock_lookup"]);
   });
 });
 
@@ -592,9 +592,34 @@ describe("job-worker robustness (ticket 22 review)", () => {
     const editor = unique("editor");
     const editorId = (await call(s.base, "GET", "/api/v1/me", { as: editor })).json.id;
     await s.pool.query("INSERT INTO workbench_members(workbench_id, user_id, role, added_by) VALUES ($1, $2, 'editor', $3)", [w.id, editorId, w.userId]);
-    const sim = (await call(s.base, "POST", "/api/v1/simulations", { as: editor, body: { workbench_id: w.id, inputs: inp.list, parameters: {} } })).json;
+    const requestId = unique("submit-req");
+    const sim = (await call(s.base, "POST", "/api/v1/simulations", { as: editor, body: { workbench_id: w.id, inputs: inp.list, parameters: {} }, headers: { "x-request-id": requestId } })).json;
     await s.pool.query("UPDATE workbench_members SET role = 'viewer' WHERE workbench_id = $1 AND user_id = $2", [w.id, editorId]);
     expect(await drive(w, sim.id, terminal)).toMatchObject({ status: "failed", error: { category: "access_revoked", code: "submit_not_authorized" } });
+    // AR-13.4 (ticket 24): the job-worker's refusal is an authorisation denial for the submitter, with the submit's request ID.
+    const denied = (await s.pool.query("SELECT actor_user_id, outcome, workbench_id, resource_id, details FROM audit_events WHERE request_id = $1 AND action = 'authorization.denied'", [requestId])).rows;
+    expect(denied).toMatchObject([{ actor_user_id: editorId, outcome: "denied", workbench_id: w.id, resource_id: sim.id, details: { stage: "submit", code: "forbidden", denied_action: "simulation.submit" } }]);
+  });
+
+  it("re-authorises the submitter when the outputs commit, and records the refusal at that stage (ticket 24)", async () => {
+    const w = await workbench();
+    const inp = await inputs(w);
+    const editor = unique("editor");
+    const editorId = (await call(s.base, "GET", "/api/v1/me", { as: editor })).json.id;
+    await s.pool.query("INSERT INTO workbench_members(workbench_id, user_id, role, added_by) VALUES ($1, $2, 'editor', $3)", [w.id, editorId, w.userId]);
+    const requestId = unique("commit-req");
+    const sim = (await call(s.base, "POST", "/api/v1/simulations", { as: editor, body: { workbench_id: w.id, inputs: inp.list, parameters: { mock_duration_s: 0 } }, headers: { "x-request-id": requestId } })).json;
+    // The remote run has been submitted and has finished; the submitter is demoted while its outputs download.
+    let demoted = false;
+    const demoting = fake({ artifact: async (id, a) => {
+      if (!demoted) { demoted = true; await s.pool.query("UPDATE workbench_members SET role = 'viewer' WHERE workbench_id = $1 AND user_id = $2", [w.id, editorId]); }
+      return client().artifact(id, a);
+    } });
+    expect(await drive(w, sim.id, terminal, worker({ simulator: demoting }))).toMatchObject({ status: "failed", error: { category: "access_revoked" } });
+    expect(demoted).toBe(true);
+    const denied = (await s.pool.query("SELECT actor_user_id, details FROM audit_events WHERE request_id = $1 AND action = 'authorization.denied'", [requestId])).rows;
+    expect(denied).toMatchObject([{ actor_user_id: editorId, details: { stage: "output_commit", code: "forbidden", denied_action: "file.write" } }]);
+    expect((await s.pool.query("SELECT count(*)::int AS n FROM file_versions WHERE created_by_ref = $1", [sim.id])).rows[0].n).toBe(0);
   });
 
   it("refuses outputs over the file limit from the manifest, and stops reading a download past its declared size", async () => {
@@ -935,5 +960,138 @@ describe("ticket 22 review, round 4", () => {
     expect(replay.status).toBe(404);
     expect(replay.json).toMatchObject({ code: "not_found" });
     expect(replay.json.details).toBeUndefined();
+  });
+});
+
+describe("clocks (ticket 50): deadlines and leases are judged on the database's clock", () => {
+  const HOUR = 3_600_000;
+  const skewWallClock = (ms: number) => {
+    vi.useFakeTimers({ toFake: ["Date"], shouldAdvanceTime: true });
+    vi.setSystemTime(Date.now() + ms);
+  };
+  afterEach(() => { vi.useRealTimers(); });
+
+  it("a job-worker whose wall clock is three hours ahead doesn't fail a running simulation within its deadline as timeout", async () => {
+    const w = await workbench();
+    const inp = await inputs(w);
+    const sim = (await submit(w, { inputs: inp.list, parameters: { mock_duration_s: 30 } })).json;
+    await drive(w, sim.id, (x) => x.status === "running");
+    const down = fake({ status: async () => { throw unreachable(); } });
+    skewWallClock(3 * HOUR); // past the default deadline (3600 s + 120 s grace) on this clock, not the database's
+    await worker({ simulator: down, maxTransientFailures: 100 }).runCycle();
+    vi.useRealTimers();
+    expect(await jobRow(sim.job_id)).toMatchObject({ status: "running", transient_failures: 1 });
+    await s.pool.query("UPDATE jobs SET next_attempt_at = NULL WHERE id = $1", [sim.job_id]);
+    await call(s.base, "POST", `/api/v1/simulations/${sim.id}/cancel`, { as: w.as });
+    await drive(w, sim.id, terminal);
+  });
+
+  it("a job-worker whose wall clock is an hour behind fails a simulation past its deadline on the database's clock with timeout", async () => {
+    const w = await workbench();
+    const inp = await inputs(w);
+    const sim = (await submit(w, { inputs: inp.list, parameters: { mock_duration_s: 30 } })).json;
+    await drive(w, sim.id, (x) => x.status === "running");
+    await s.pool.query("UPDATE jobs SET timeout_at = clock_timestamp() - interval '1 second' WHERE id = $1", [sim.job_id]);
+    const down = fake({ status: async () => { throw unreachable(); } });
+    skewWallClock(-HOUR);
+    await worker({ simulator: down, maxTransientFailures: 100 }).runCycle();
+    vi.useRealTimers();
+    expect(await jobRow(sim.job_id)).toMatchObject({ status: "failed" });
+    expect((await simulation(w, sim.id)).json).toMatchObject({ status: "failed", error: { category: "timeout", code: "timeout" } });
+  });
+
+  it("a status call that fails just after the deadline fails the simulation with timeout, judged after the call (not simulator_unavailable later)", async () => {
+    const w = await workbench();
+    const inp = await inputs(w);
+    const sim = (await submit(w, { inputs: inp.list, parameters: { mock_duration_s: 30 } })).json;
+    await drive(w, sim.id, (x) => x.status === "running");
+    await s.pool.query("UPDATE jobs SET timeout_at = clock_timestamp() + interval '1 second' WHERE id = $1", [sim.job_id]);
+    const down = fake({ status: async () => { await new Promise((r) => setTimeout(r, 1_500)); throw unreachable(); } });
+    await worker({ simulator: down, maxTransientFailures: 100 }).runCycle();
+    expect(await jobRow(sim.job_id)).toMatchObject({ status: "failed", transient_failures: 0 });
+    expect((await simulation(w, sim.id)).json).toMatchObject({ status: "failed", error: { category: "timeout", code: "timeout" } });
+  });
+
+  it("a cancel forwarded at the deadline that gets a 503 on the last transient attempt fails the simulation with timeout, not simulator_unavailable", async () => {
+    const w = await workbench();
+    const inp = await inputs(w);
+    const sim = (await submit(w, { inputs: inp.list, parameters: { mock_duration_s: 30 } })).json;
+    await drive(w, sim.id, (x) => x.status === "running");
+    await s.pool.query("UPDATE jobs SET timeout_at = clock_timestamp() + interval '1 second', cancel_requested_at = clock_timestamp(), transient_failures = 2 WHERE id = $1", [sim.job_id]);
+    const unavailable = new SimulatorError(503, { category: "infrastructure", code: "simulator_unavailable", message: "injected 503", retryable: true });
+    const failing = fake({ cancel: async () => { await new Promise((r) => setTimeout(r, 1_500)); throw unavailable; } });
+    await worker({ simulator: failing, maxTransientFailures: 3 }).runCycle();
+    expect((await simulation(w, sim.id)).json).toMatchObject({ status: "failed", error: { category: "timeout", code: "timeout" } });
+  });
+
+  it("a slow `running` reply that arrives after the deadline fails the simulation with timeout", async () => {
+    const w = await workbench();
+    const inp = await inputs(w);
+    const sim = (await submit(w, { inputs: inp.list, parameters: { mock_duration_s: 30 } })).json;
+    await drive(w, sim.id, (x) => x.status === "running");
+    await s.pool.query("UPDATE jobs SET timeout_at = clock_timestamp() + interval '1 second' WHERE id = $1", [sim.job_id]);
+    const real = client();
+    const slow = fake({ status: async (id) => { const run = await real.status(id); await new Promise((r) => setTimeout(r, 1_500)); return run; } }, real);
+    await worker({ simulator: slow }).runCycle();
+    expect((await simulation(w, sim.id)).json).toMatchObject({ status: "failed", error: { category: "timeout", code: "timeout" } });
+  });
+
+  it("cancelling a queued simulation a job-worker holds a live lease on records the request, even with the API's wall clock an hour ahead", async () => {
+    const w = await workbench();
+    const inp = await inputs(w);
+    const sim = (await submit(w, { inputs: inp.list, parameters: { mock_duration_s: 30 } })).json;
+    await s.pool.query("UPDATE jobs SET lease_until = clock_timestamp() + interval '30 seconds', lease_owner = gen_random_uuid() WHERE id = $1", [sim.job_id]);
+    skewWallClock(HOUR);
+    const res = await call(s.base, "POST", `/api/v1/simulations/${sim.id}/cancel`, { as: w.as });
+    vi.useRealTimers();
+    expect(res.status).toBeLessThan(300);
+    const job = await jobRow(sim.job_id);
+    expect(job.status).toBe("queued"); // the lease holder may be submitting: it decides
+    expect(job.cancel_requested_at).not.toBeNull();
+    await s.pool.query("UPDATE jobs SET lease_until = NULL, lease_owner = NULL WHERE id = $1", [sim.job_id]);
+    expect((await drive(w, sim.id, terminal)).status).toBe("cancelled");
+  });
+
+  it("the submission's lease and deadline count from after the fenced row lock was granted (clock_timestamp(), not the transaction's start)", async () => {
+    const w = await workbench();
+    const inp = await inputs(w);
+    const sim = (await submit(w, { inputs: inp.list, parameters: { mock_duration_s: 30 } })).json;
+    // Twice another transaction holds the job's row lock for 2 s: while the worker reads the inputs (so its fenced
+    // pre-POST write of lease_until waits for it), and after the simulator answers (so its write of timeout_at does).
+    const holder = new pg.Client({ connectionString: inject("databaseUrl") });
+    await holder.connect();
+    const releases: Date[] = [];
+    const holdRow = async () => {
+      await holder.query("BEGIN");
+      await holder.query("SELECT 1 FROM jobs WHERE id = $1 FOR UPDATE", [sim.job_id]);
+      void new Promise((r) => setTimeout(r, 2_000)).then(async () => {
+        releases.push((await holder.query<{ t: Date }>("SELECT clock_timestamp() AS t")).rows[0]!.t);
+        await holder.query("COMMIT");
+      });
+    };
+    const files = new Files(s.pool);
+    let held = false;
+    const locking = { read: async (...args: Parameters<Files["read"]>) => { if (!held) { held = true; await holdRow(); } return files.read(...args); }, writeMany: files.writeMany.bind(files) } as unknown as Files;
+    let leaseAtPost: Date | undefined;
+    const slow = fake({
+      submit: async (req) => {
+        leaseAtPost = (await jobRow(sim.job_id)).lease_until;
+        const run = await client().submit(req);
+        await holdRow();
+        return run;
+      },
+    });
+    try {
+      await worker({ simulator: slow, files: locking, timeoutSeconds: 60, deadlineGraceSeconds: 0 }).runCycle();
+    } finally {
+      await holder.end().catch(() => undefined);
+    }
+    const job = await jobRow(sim.job_id);
+    expect(releases).toHaveLength(2);
+    // now() would date each from its transaction's start, about 2 s before the lock was granted.
+    expect(leaseAtPost!.getTime() - releases[0]!.getTime()).toBeGreaterThan(30_000 - 500); // leaseSeconds: 30
+    expect(job.timeout_at.getTime() - releases[1]!.getTime()).toBeGreaterThan(60_000 - 500);
+    await call(s.base, "POST", `/api/v1/simulations/${sim.id}/cancel`, { as: w.as });
+    await drive(w, sim.id, terminal);
   });
 });

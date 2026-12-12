@@ -17,7 +17,14 @@ it("sends implemented routes to the real API and the rest to the mock", () => {
   expect(apiBackendFor("/api/v1/files/a/b", vars)).toBe("http://mock:9000");
   expect(apiBackendFor("/api/v1/me/extra", vars)).toBe("http://mock:9000");
   expect(apiBackendFor("/api/v1/simulations/s1", vars)).toBe("http://api:8080"); // ticket 22
-  expect(apiBackendFor("/api/v1/resource-grants", vars)).toBe("http://mock:9000"); // grants: ticket 25
+  expect(apiBackendFor("/api/v1/workbenches/w1/members", vars)).toBe("http://api:8080"); // ticket 24
+  expect(apiBackendFor("/api/v1/workbenches/w1/members/u1", vars)).toBe("http://api:8080");
+  expect(apiBackendFor("/api/v1/workbenches/w1/members/u1/extra", vars)).toBe("http://mock:9000");
+  expect(apiBackendFor("/api/v1/resource-grants", vars)).toBe("http://api:8080"); // ticket 25
+  expect(apiBackendFor("/api/v1/resource-grants/g1", vars)).toBe("http://api:8080");
+  expect(apiBackendFor("/api/v1/workbenches/w1/trash", vars)).toBe("http://api:8080"); // HC-06
+  expect(apiBackendFor("/api/v1/files/f1/restore", vars)).toBe("http://api:8080");
+  expect(apiBackendFor("/api/v1/folders/d1/restore", vars)).toBe("http://api:8080");
 });
 
 it("builds the app CSP from the content origin read at runtime", () => {

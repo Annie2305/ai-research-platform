@@ -207,7 +207,8 @@ export class Chat {
   }
 
   async renameSession(userId: string, sessionId: string, title: string): Promise<Session> {
-    await this.ownSession(this.pool, userId, sessionId);
+    const s = await this.ownSession(this.pool, userId, sessionId);
+    await authorize(this.pool, userId, s.workbench_id, "session.write"); // PR-1.4: a viewer reads their history only
     const trimmed = safeText(title).trim();
     if (trimmed.length < 1 || trimmed.length > 200) throw validationFailed("title must be 1..200 characters", { field: "title" });
     await this.pool.query("UPDATE chat_sessions SET title = $2 WHERE id = $1", [sessionId, trimmed]);
@@ -217,7 +218,8 @@ export class Chat {
   /** Soft delete (contract 0.4.2): transcript and runs are kept. Refused while a run is active. */
   async deleteSession(userId: string, sessionId: string): Promise<void> {
     await inTransaction(this.pool, async (tx) => {
-      await this.ownSession(tx, userId, sessionId, true);
+      const s = await this.ownSession(tx, userId, sessionId, true);
+      await authorize(tx, userId, s.workbench_id, "session.write");
       const active = await tx.query("SELECT 1 FROM agent_runs WHERE session_id = $1 AND status IN ('queued', 'running')", [sessionId]);
       if (active.rowCount) throw new ApiProblem(409, "run_active", "Cancel the active run before deleting this chat");
       await tx.query("UPDATE chat_sessions SET archived_at = now() WHERE id = $1", [sessionId]);
@@ -380,6 +382,8 @@ export class Chat {
   async cancelRun(userId: string, runId: string, alsoInTransaction?: (tx: pg.PoolClient) => Promise<void>): Promise<AgentRun> {
     // The access check runs before the transaction, so the transaction never waits for a second pool connection.
     const run = await this.ownRun(userId, runId);
+    // PR-1.4: cancelling a run (a job) is owner/editor, like starting one; a demoted viewer's tools are refused anyway.
+    await authorize(this.pool, userId, run.workbench_id, "agent.run");
     if (TERMINAL.includes(run.status)) throw new ApiProblem(409, "run_terminal", "The run has already finished");
     const result = await inTransaction(this.pool, async (tx) => {
       const { rows } = await tx.query<RunRow>(

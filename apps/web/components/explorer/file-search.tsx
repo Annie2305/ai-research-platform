@@ -7,23 +7,21 @@ import { FileText, LoaderCircle, RotateCcw, Search, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { api } from "@/lib/api";
 import { fileErrorText } from "@/lib/file-actions";
-import { ALL_TYPES, FILE_TYPES, isSearching, resultText, runSearch, searchKey, type SearchRequest, type SearchResult, type SearchScope } from "@/lib/file-search";
+import { isSearching, resultText, runSearch, searchKey, type SearchRequest, type SearchResult, type SearchScope } from "@/lib/file-search";
 import { cn } from "@/lib/utils";
 
 /**
- * Explorer search (HC-07): a name/path search field, a scope (this workbench, or resources shared with it) and a
- * file-type filter. The server searches the whole scope, so collapsed and unloaded folders count. While a search is
- * active its results cover the tree, which stays mounted underneath: clearing the search returns to the same
- * expanded folders, selection and scroll position.
+ * Explorer search (HC-07): a name/path search field and a scope (this workbench, or resources shared with it); HC-10
+ * removed the file-type filter. The server searches the whole scope, so collapsed and unloaded folders count. While a
+ * search is active its results cover the tree, which stays mounted underneath: clearing the search returns to the
+ * same expanded folders, selection and scroll position.
  */
 export interface FileSearchState {
   query: string;
   setQuery: (q: string) => void;
   scope: SearchScope;
   setScope: (s: SearchScope) => void;
-  type: string;
-  setType: (t: string) => void;
-  /** Something to search for (text or a type filter). */
+  /** Something to search for (typed text). */
   searching: boolean;
   /** The results cover the tree: a search, or the shared scope (which has its own empty state). */
   covering: boolean;
@@ -60,7 +58,6 @@ export function useFileSearch({
 }): FileSearchState {
   const [query, setQuery] = useState("");
   const [scope, setScope] = useState<SearchScope>("workbench");
-  const [type, setType] = useState(ALL_TYPES);
   const [answer, setAnswer] = useState<SearchResult | null>(null);
   const [error, setError] = useState<{ key: string; text: string } | null>(null);
   const [active, setActive] = useState(0);
@@ -74,14 +71,13 @@ export function useFileSearch({
   // Another workbench starts with a fresh search; an answer for the previous one can't apply (its key differs).
   useEffect(() => {
     setQuery("");
-    setType(ALL_TYPES);
     setScope("workbench");
     setAnswer(null);
     setError(null);
   }, [workbenchId]);
 
   const trimmed = query.trim();
-  const request: SearchRequest = { workbenchId, scope, query: trimmed, type };
+  const request: SearchRequest = { workbenchId, scope, query: trimmed };
   const key = searchKey(request);
   const searching = isSearching(request);
   const nothingShared = scope === "shared" && sharedEmpty;
@@ -96,11 +92,11 @@ export function useFileSearch({
       return;
     }
     setPending(true);
-    const req: SearchRequest = { workbenchId, scope, query: trimmed, type };
+    const req: SearchRequest = { workbenchId, scope, query: trimmed };
     const timer = setTimeout(() => {
       runSearch(api.searchFiles, req).then(
         (result) => {
-          // Only the newest request applies: an older answer (another query, filter, scope or workbench) is dropped.
+          // Only the newest request applies: an older answer (another query, scope or workbench) is dropped.
           if (mine !== seq.current) return;
           // A refresh of the same request keeps the highlighted row where it was, as far as it still exists.
           setActive((a) => (shownKey.current === result.key ? Math.min(a, Math.max(result.files.length - 1, 0)) : 0));
@@ -120,12 +116,11 @@ export function useFileSearch({
       );
     }, DEBOUNCE_MS);
     return () => clearTimeout(timer);
-  }, [workbenchId, scope, trimmed, type, searching, nothingShared, revision, retries]);
+  }, [workbenchId, scope, trimmed, searching, nothingShared, revision, retries]);
 
   const current = !pending && answer?.key === key ? answer : null;
   const reset = () => {
     setQuery("");
-    setType(ALL_TYPES);
     setScope("workbench");
     input.current?.focus();
   };
@@ -134,8 +129,6 @@ export function useFileSearch({
     setQuery,
     scope,
     setScope,
-    type,
-    setType,
     searching,
     covering: searching || scope === "shared",
     nothingShared,
@@ -155,9 +148,9 @@ export function useFileSearch({
   };
 }
 
-/** The search field, scope and type filter, with Clear and Reset. Arrow keys move through results; Enter opens one. */
+/** The search field and scope, with Clear and Reset. Arrow keys move through results; Enter opens one. */
 export function FileSearchControls({ search, workbenchName }: { search: FileSearchState; workbenchName: string }) {
-  const { query, setQuery, scope, setScope, type, setType, answer, active, setActive, covering, input, listId } = search;
+  const { query, setQuery, scope, setScope, answer, active, setActive, covering, input, listId } = search;
   const files = answer?.files ?? [];
   const hintId = useId();
   const scopeName = useId();
@@ -239,26 +232,10 @@ export function FileSearchControls({ search, workbenchName }: { search: FileSear
             Shared with it
           </label>
         </fieldset>
-        <label className="flex min-w-0 items-center gap-1">
-          <span className="text-muted-foreground">Type:</span>
-          <select
-            aria-label="File type"
-            value={type}
-            onChange={(e) => setType(e.target.value)}
-            className="h-6 min-w-0 max-w-full rounded-md border border-input bg-background px-1 text-xs text-foreground outline-none focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/50"
-          >
-            <option value={ALL_TYPES}>All types</option>
-            {FILE_TYPES.map((t) => (
-              <option key={t.id} value={t.id}>
-                {t.label}
-              </option>
-            ))}
-          </select>
-        </label>
         {filtered && (
           <Button variant="ghost" size="xs" onClick={search.reset}>
             <RotateCcw aria-hidden />
-            Reset filters
+            Reset search
           </Button>
         )}
       </div>
@@ -287,7 +264,7 @@ export function FileSearchResults({ search, workbenchName, liveRoot }: { search:
     : nothingShared
       ? `Nothing is shared with ${workbenchName}. Files and folders other workbenches share with it appear here, read-only; choose This workbench for its own files.`
       : !searching
-        ? `Type part of a name or path, or choose a type, to search resources shared with ${workbenchName}.`
+        ? `Type part of a name or path to search resources shared with ${workbenchName}.`
         : error
           ? `Couldn't search ${where}: ${error.replace(/\.$/, "")}. Choose Try again or press Enter.`
           : answer
@@ -338,7 +315,7 @@ export function FileSearchResults({ search, workbenchName, liveRoot }: { search:
           >
             <FileText aria-hidden className="mt-0.5 size-3.5 shrink-0 text-muted-foreground" />
             <span className="min-w-0 flex-1">
-              <span className="block font-medium break-words">{f.name}</span>
+              <span className="block font-semibold break-words">{f.name}</span>
               <span className="block break-all text-muted-foreground">{f.path}</span>
               {f.shared && <span className="mt-0.5 inline-block rounded border px-1 text-[0.65rem] text-muted-foreground">Shared, read-only</span>}
             </span>

@@ -1,5 +1,5 @@
 {
-  "$comment": "PLACEHOLDER CONTENT (ticket 34). The seeded platform-scope underfill Domain Bundle, built from the Product Owner's first content for ticket 35 (2026-11-18; not confidential). Ticket 35 is still open: the final skill text, the production preset parameters (engineering), the system prompt (drafted here for Product Owner review), and the C/E calculation and observation-point conventions. Every item is version 0.x and named '(placeholder)'. Preset parameters come from the Mock Simulator's parameter schema (GET /v1/capabilities: detail = summary | detailed). Seeded by the job-worker through apps/api/src/library/seed.ts; versions are immutable, so any content change needs a new version here.",
+  "$comment": "PLACEHOLDER CONTENT (ticket 34). The seeded platform-scope underfill Domain Bundle, built from the Product Owner's first content for ticket 35 (2026-11-18; not confidential). Ticket 35 is still open: the final skill text, the production preset parameters (engineering), the system prompt (drafted here for Product Owner review), and the C/E calculation and observation-point conventions. Every item is version 0.x and named '(placeholder)'. Preset parameters come from the Mock Simulator's parameter schema (GET /v1/capabilities: detail = summary | detailed). Seeded by the job-worker through apps/api/src/library/seed.ts; versions are immutable, so any content change needs a new version here. Bundle 0.2.0 (ticket 36) adds two analysis script tools over simulation result files (scripts/*.py; synthetic, stdlib only); the C/E and observation-point conventions they rely on await engineering confirmation. 0.1.0 stays as registered where it was seeded; this directory now seeds 0.2.0.",
   "skills": [
     {
       "skill_id": "underfill-simulation-workflows",
@@ -110,14 +110,97 @@
           "label": { "type": "string", "minLength": 1, "maxLength": 200 }
         }
       }
+    },
+    {
+      "tool_id": "underfill_compare_recipes",
+      "version": "0.1.0",
+      "tool_kind": "script",
+      "name": "underfill_compare_recipes",
+      "description": "PLACEHOLDER analysis script (ticket 35: compare two recipes per pass). Compares two simulations' result.json files pass by pass at the same observation point: the simulator's reported C/E ratios, centre and edge front distances and fill percentage. Writes recipe-comparison.csv and recipe-comparison.md (the pass with the largest C/E difference; void indicators reported separately) to a new analysis folder. Give the exact result.json version IDs from get_simulation_results. C/E and observation-point conventions await engineering confirmation.",
+      "code_file": "scripts/compare-recipes.py",
+      "input_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "first_result",
+          "second_result"
+        ],
+        "properties": {
+          "first_result": {
+            "type": "string",
+            "format": "uuid",
+            "x-platform-file": true,
+            "description": "The first simulation's result.json."
+          },
+          "second_result": {
+            "type": "string",
+            "format": "uuid",
+            "x-platform-file": true,
+            "description": "The second simulation's result.json."
+          },
+          "first_label": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 80,
+            "description": "How to name the first recipe in the report, for example Test 1."
+          },
+          "second_label": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 80,
+            "description": "How to name the second recipe in the report, for example Test 2."
+          }
+        }
+      }
+    },
+    {
+      "tool_id": "underfill_compare_experiment",
+      "version": "0.1.0",
+      "tool_kind": "script",
+      "name": "underfill_compare_experiment",
+      "description": "PLACEHOLDER analysis script (ticket 35: compare a simulation with a static experiment). Compares a simulation's result.json with a static inspection file at a matched observation point (the simulator's matched_observation_point unless one is given): fill percentage as the difference in percentage points, front distances when the inspection has them. Flow speed and fill time are reported unavailable, since a static inspection has no time-resolved data. Writes experiment-comparison.csv and experiment-comparison.md, naming the experiment file version. Inspection format (synthetic, pending engineering confirmation): {\"kind\": \"static_inspection\", \"observation_points\": [{\"observation_point\", \"fill_percent\", \"front_distance_mm\"?}]}.",
+      "code_file": "scripts/compare-experiment.py",
+      "input_schema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "simulation_result",
+          "experiment"
+        ],
+        "properties": {
+          "simulation_result": {
+            "type": "string",
+            "format": "uuid",
+            "x-platform-file": true,
+            "description": "The simulation's result.json."
+          },
+          "experiment": {
+            "type": "string",
+            "format": "uuid",
+            "x-platform-file": true,
+            "description": "The static inspection file for the same recipe."
+          },
+          "observation_point": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 80,
+            "description": "The observation point to compare at, for example after_pass_2_dwell. Default: the simulation's matched observation point."
+          },
+          "pass": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "The pass to compare, when the observation point's label occurs in more than one pass (else taken from the experiment's entry)."
+          }
+        }
+      }
     }
   ],
   "bundle": {
     "bundle_id": "underfill",
-    "version": "0.1.0",
+    "version": "0.2.0",
     "domain": "underfill",
     "name": "Underfill (placeholder)",
-    "description": "PLACEHOLDER pending ticket 35. Underfill dispensing simulations: two simulation presets, a workflow skill, working rules and three message templates. All numbers in fixtures are synthetic.",
+    "description": "PLACEHOLDER pending ticket 35. Underfill dispensing simulations: two simulation presets, two analysis scripts (compare two recipes per pass; compare a simulation with a static experiment), a workflow skill, working rules and three message templates. All numbers in fixtures are synthetic.",
     "manifest": {
       "skills": [{ "skill_id": "underfill-simulation-workflows", "version": "0.1.0" }],
       "tools": [
@@ -128,7 +211,9 @@
         { "tool_id": "get_simulation_status", "version": "1.0.0" },
         { "tool_id": "get_simulation_results", "version": "1.0.0" },
         { "tool_id": "underfill_quick_preview", "version": "0.1.0" },
-        { "tool_id": "underfill_detailed_run", "version": "0.1.0" }
+        { "tool_id": "underfill_detailed_run", "version": "0.1.0" },
+        { "tool_id": "underfill_compare_recipes", "version": "0.1.0" },
+        { "tool_id": "underfill_compare_experiment", "version": "0.1.0" }
       ],
       "prompts": [
         { "prompt_id": "underfill-system", "version": "0.1.0" },

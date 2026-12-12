@@ -60,3 +60,5 @@ All numbers above are synthetic. The C/E calculation, observation-point conventi
 
 Product Owner, 2026-11-19: not confidential; the names (M1 test pair, Test 1 / Test 2) may be used as-is.
 
+
+**2026-12-07 (orchestrator, from ticket 36):** bundle 0.2.0 ships two analysis script tools built from the analyses above (`compare-recipes`, `compare-experiment`). There was no static-experiment file format, so ticket 36 defined a synthetic one (documented in the tool description and the script). It needs Product Owner / engineering sign-off along with the C/E and observation-point conventions.
