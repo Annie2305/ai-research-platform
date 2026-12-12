@@ -1,0 +1,82 @@
+{{- include "arp.validate" . -}}
+{{- include "arp.checkExtraEnv" (list "api" .Values.api.extraEnv) -}}
+{{- include "arp.checkExtraEnv" (list "agentWorker" .Values.agentWorker.extraEnv) -}}
+{{- include "arp.checkExtraEnv" (list "jobWorker" .Values.jobWorker.extraEnv) -}}
+{{- include "arp.checkExtraEnv" (list "web" .Values.web.extraEnv) -}}
+{{- $fullname := include "arp.fullname" . -}}
+# Plain configuration only. Secret values come from existing Secrets by reference (see the Deployments).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $fullname }}-api
+  labels:
+    {{- include "arp.labels" . | nindent 4 }}
+data:
+  {{- include "arp.sharedConfig" . | nindent 2 }}
+  AUTH_MODE: {{ .Values.auth.mode | quote }}
+  {{- with .Values.auth.devDefaultUser }}
+  DEV_AUTH_DEFAULT_USER: {{ . | quote }}
+  {{- end }}
+  API_HOST: "0.0.0.0"
+  API_PORT: "8080"
+  CONTENT_PORT: "8081"
+  APP_ORIGIN: {{ .Values.appOrigin | quote }}
+  CONTENT_ORIGIN: {{ .Values.contentOrigin | quote }}
+  {{- with .Values.modelEndpointAllowlist }}
+  MODEL_ENDPOINT_ALLOWLIST: {{ . | quote }}
+  {{- end }}
+  {{- range $k, $v := .Values.api.extraEnv }}
+  {{ $k | quote }}: {{ $v | toString | quote }}
+  {{- end }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $fullname }}-agent-worker
+  labels:
+    {{- include "arp.labels" . | nindent 4 }}
+data:
+  {{- include "arp.sharedConfig" . | nindent 2 }}
+  AGENT_PROVIDER_ATTRIBUTION: {{ .Values.agentWorker.providerAttribution | quote }}
+  {{- $concurrency := .Values.agentWorker.concurrency }}
+  {{- /* null (or a key removed with --set …=null) and "" mean unset: the worker's default applies */}}
+  {{- if and (not (kindIs "invalid" $concurrency)) (ne (toString $concurrency) "") }}
+  AGENT_WORKER_CONCURRENCY: {{ $concurrency | toString | quote }}
+  {{- end }}
+  {{- with .Values.modelEndpointAllowlist }}
+  MODEL_ENDPOINT_ALLOWLIST: {{ . | quote }}
+  {{- end }}
+  {{- range $k, $v := .Values.agentWorker.extraEnv }}
+  {{ $k | quote }}: {{ $v | toString | quote }}
+  {{- end }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $fullname }}-job-worker
+  labels:
+    {{- include "arp.labels" . | nindent 4 }}
+data:
+  {{- include "arp.sharedConfig" . | nindent 2 }}
+  {{- with .Values.jobWorker.simulator.url }}
+  SIMULATOR_URL: {{ . | quote }}
+  {{- end }}
+  {{- range $k, $v := .Values.jobWorker.extraEnv }}
+  {{ $k | quote }}: {{ $v | toString | quote }}
+  {{- end }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $fullname }}-web
+  labels:
+    {{- include "arp.labels" . | nindent 4 }}
+data:
+  {{- $apiUrl := default (printf "http://%s-api:8080" $fullname) .Values.web.platformApiUrl }}
+  PLATFORM_API_URL: {{ $apiUrl | quote }}
+  # Every /api route the real API doesn't implement goes here; the same API answers them with 404.
+  MOCK_API_URL: {{ $apiUrl | quote }}
+  NEXT_PUBLIC_CONTENT_ORIGIN: {{ .Values.contentOrigin | quote }}
+  {{- range $k, $v := .Values.web.extraEnv }}
+  {{ $k | quote }}: {{ $v | toString | quote }}
+  {{- end }}

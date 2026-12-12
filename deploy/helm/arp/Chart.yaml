@@ -1,0 +1,8 @@
+apiVersion: v2
+name: arp
+description: AI Research Platform (web, api with its content origin, agent-worker, job-worker and the migrate hook).
+type: application
+# The chart version. The images are set by values (images.api.tag, images.web.tag); appVersion is informational.
+version: 0.1.0
+appVersion: "0.1.0"
+kubeVersion: ">=1.27.0-0"

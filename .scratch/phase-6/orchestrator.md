@@ -19,15 +19,15 @@ Read first: `AGENTS.md`, `.scratch/mvp/handoff.md`, `docs/conventions.md`, `.scr
 
 | # | Ticket | Notes |
 |---|---|---|
-| 1 | `01-helm-chart-local-kind.md` | Start here. When it is done, stop and report; the Product Owner decides whether to go on to 02. |
-| 2 | `02-ingress-two-origins-networkpolicy.md` | After the Product Owner's go-ahead. |
+| 1 | `01-helm-chart-local-kind.md` | **Done** (2026-12-13). Three review rounds plus a micro-fix. |
+| 2 | `02-ingress-two-origins-networkpolicy.md` | Go-ahead given (Product Owner, 2026-12-13); afterwards a `/ponytail-audit` of the codebase. |
 | 3 | `03-deployment-guide.md` | |
 | 4 | `08-kimi-k3-handoff.md` | Needs 01–03 done. |
 | — | 04–07 | `needs-info`; not for this queue. |
 
 ## Before ticket 01
 
-- **Tools:** on 2026-12-13 this Mac had Docker (Colima, running) and `codex`, but no `kind`, `helm` or `kubectl`. Installing them (for example `brew install kind helm kubectl`) changes the Product Owner's machine: ask first, with your recommendation.
+- **Tools:** kind 0.33.0, helm 4.3.3 and kubectl 1.37.4 were installed with Homebrew on 2026-12-13 (Product Owner approved). Before that this Mac had Docker (Colima, running) and `codex`, but no `kind`, `helm` or `kubectl`. Installing them (for example `brew install kind helm kubectl`) changes the Product Owner's machine: ask first, with your recommendation.
 - **Colima size:** a kind cluster with PostgreSQL, Redis, an S3 store and four platform deployments may not fit in 2 CPUs / 4 GiB. If it doesn't, ask before resizing Colima, because that restarts it.
 - **The `node_modules` and some `.git/objects` in this checkout are iCloud-evicted** (handoff › Last verification): run test suites in a scratch copy with its own `npm ci`.
 - Files you didn't write (`.gitignore` edits, `docs/architecture/platform-components.*`, `.claude/`, `skills-lock.json`, `.scratch/ui-healthcheck/artifacts/`) belong to someone else. Never commit them.

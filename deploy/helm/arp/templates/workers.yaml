@@ -1,0 +1,76 @@
+{{- $fullname := include "arp.fullname" . -}}
+{{- /*
+The agent-worker and the job-worker: the api image with another command, no inbound traffic, no HTTP endpoint.
+Health is process liveness (deployment.md › Services and ports): Kubernetes restarts the container when the process
+exits, so there are no probes. Both handle SIGTERM (runs and jobs are leased; a lost worker's work fails or moves on).
+*/}}
+{{- range $w := list
+  (dict "name" "agent-worker" "values" .Values.agentWorker "main" "src/agent-worker/main.ts")
+  (dict "name" "job-worker" "values" .Values.jobWorker "main" "src/job-worker/main.ts") }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $fullname }}-{{ $w.name }}
+  labels:
+    {{- include "arp.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: {{ $w.name }}
+spec:
+  replicas: {{ $w.values.replicas }}
+  selector:
+    matchLabels:
+      {{- include "arp.selector" (list $ $w.name) | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "arp.selector" (list $ $w.name) | nindent 8 }}
+        {{- with $.Values.podLabels }}{{ toYaml . | nindent 8 }}{{ end }}
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") $ | sha256sum }}
+        # Pod identity (for example the EKS role) is injected at pod creation, so an annotation change must roll pods.
+        checksum/serviceaccount: {{ toJson $.Values.serviceAccount | sha256sum }}
+        {{- with $.Values.podAnnotations }}{{ toYaml . | nindent 8 }}{{ end }}
+    spec:
+      serviceAccountName: {{ include "arp.serviceAccountName" $ | quote }}
+      automountServiceAccountToken: false
+      securityContext:
+        {{- include "arp.podSecurityContext" $ | nindent 8 }}
+      {{- include "arp.scheduling" $ | nindent 6 }}
+      containers:
+        - name: {{ $w.name }}
+          image: {{ include "arp.apiImage" $ }}
+          imagePullPolicy: {{ $.Values.images.api.pullPolicy }}
+          command: ["/app/node_modules/.bin/tsx", {{ $w.main | quote }}]
+          envFrom:
+            - configMapRef:
+                name: {{ $fullname }}-{{ $w.name }}
+          env:
+            {{- include "arp.coreSecretEnv" $ | nindent 12 }}
+            {{- if and (eq $w.name "agent-worker") $.Values.agentWorker.modelSecrets.existingSecret }}
+            # Only the listed MODEL_SECRET_<NAME> keys, one by one (never envFrom: a stray key in the Secret could
+            # override the validated configuration). Only the agent-worker gets them.
+            {{- range $.Values.agentWorker.modelSecrets.names }}
+            - name: {{ . }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $.Values.agentWorker.modelSecrets.existingSecret | quote }}
+                  key: {{ . | quote }}
+            {{- end }}
+            {{- end }}
+            {{- if and (eq $w.name "job-worker") $.Values.jobWorker.simulator.url }}
+            - name: SIMULATOR_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $.Values.jobWorker.simulator.existingSecret | quote }}
+                  key: {{ $.Values.jobWorker.simulator.tokenKey | quote }}
+            {{- end }}
+          resources:
+            {{- toYaml $w.values.resources | nindent 12 }}
+          securityContext:
+            {{- include "arp.containerSecurityContext" $ | nindent 12 }}
+          volumeMounts:
+            - { name: tmp, mountPath: /tmp }
+      volumes:
+        - name: tmp
+          emptyDir: { sizeLimit: 512Mi }
+{{- end }}

@@ -1,0 +1,210 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "arp chart values",
+  "type": "object",
+  "required": ["images", "deploymentEnv", "auth", "appOrigin", "contentOrigin", "secrets", "storage", "agentWorker"],
+  "definitions": {
+    "nonEmpty": { "type": "string", "minLength": 1 },
+    "image": {
+      "type": "object",
+      "required": ["repository", "tag"],
+      "properties": {
+        "repository": { "type": "string", "minLength": 1 },
+        "tag": { "type": "string", "minLength": 1 },
+        "pullPolicy": { "enum": ["Always", "IfNotPresent", "Never"] }
+      }
+    },
+    "origin": { "type": "string", "pattern": "^https?://[^/]+$" },
+    "envValue": { "type": ["string", "number", "boolean"] },
+    "envMap": {
+      "type": "object",
+      "propertyNames": { "pattern": "^[A-Z][A-Z0-9_]*$" },
+      "additionalProperties": { "$ref": "#/definitions/envValue" }
+    },
+    "resources": {
+      "type": "object",
+      "required": ["requests", "limits"],
+      "properties": {
+        "requests": { "type": "object", "required": ["cpu", "memory"] },
+        "limits": { "type": "object", "required": ["memory"] }
+      }
+    },
+    "replicas": { "type": "integer", "minimum": 0 }
+  },
+  "properties": {
+    "images": {
+      "type": "object",
+      "required": ["api", "web"],
+      "properties": {
+        "api": { "$ref": "#/definitions/image" },
+        "web": { "$ref": "#/definitions/image" }
+      }
+    },
+    "imagePullSecrets": { "type": "array" },
+    "deploymentEnv": { "type": "string", "minLength": 1, "pattern": "^[a-z0-9][a-z0-9-]*$" },
+    "auth": {
+      "type": "object",
+      "required": ["mode"],
+      "properties": {
+        "mode": { "type": "string", "pattern": "^[a-z][a-z0-9-]*$", "$comment": "No whitespace: the API trims AUTH_MODE, so \"dev \" would otherwise slip past the dev-auth guards." },
+        "devDefaultUser": { "type": "string" }
+      }
+    },
+    "appOrigin": { "$ref": "#/definitions/origin" },
+    "contentOrigin": { "$ref": "#/definitions/origin" },
+    "modelEndpointAllowlist": { "type": "string" },
+    "logLevel": { "enum": ["fatal", "error", "warn", "info", "debug", "trace"] },
+    "secrets": {
+      "type": "object",
+      "required": ["existingSecret", "keys"],
+      "properties": {
+        "existingSecret": { "type": "string", "minLength": 1 },
+        "keys": {
+          "type": "object",
+          "required": ["databaseUrl", "redisUrl", "lineageRedactionKey"],
+          "properties": {
+            "databaseUrl": { "$ref": "#/definitions/nonEmpty" },
+            "redisUrl": { "$ref": "#/definitions/nonEmpty" },
+            "lineageRedactionKey": { "$ref": "#/definitions/nonEmpty" }
+          }
+        }
+      }
+    },
+    "storage": {
+      "type": "object",
+      "required": ["s3"],
+      "properties": {
+        "s3": {
+          "type": "object",
+          "required": ["bucket"],
+          "properties": {
+            "bucket": { "type": "string", "minLength": 1 },
+            "region": { "type": "string", "minLength": 1 },
+            "endpoint": { "type": "string" },
+            "forcePathStyle": { "type": "boolean" },
+            "existingSecret": { "type": "string" },
+            "keys": {
+              "type": "object",
+              "properties": {
+                "accessKeyId": { "$ref": "#/definitions/nonEmpty" },
+                "secretAccessKey": { "$ref": "#/definitions/nonEmpty" }
+              }
+            }
+          },
+          "if": { "properties": { "existingSecret": { "minLength": 1 } }, "required": ["existingSecret"] },
+          "then": {
+            "required": ["keys"],
+            "properties": { "keys": { "required": ["accessKeyId", "secretAccessKey"] } }
+          }
+        },
+        "policy": {
+          "allOf": [
+            { "$ref": "#/definitions/envMap" },
+            { "propertyNames": { "pattern": "^(STORAGE_|TRASH_RETENTION_DAYS$)" } },
+            { "not": { "required": ["STORAGE_BACKEND"] } },
+            { "not": { "required": ["STORAGE_FS_ROOT"] } },
+            { "not": { "required": ["STORAGE_TEST_FAULT"] } }
+          ]
+        }
+      }
+    },
+    "library": {
+      "allOf": [{ "$ref": "#/definitions/envMap" }, { "propertyNames": { "pattern": "^LIBRARY_" } }]
+    },
+    "python": {
+      "allOf": [{ "$ref": "#/definitions/envMap" }, { "propertyNames": { "pattern": "^PYTHON_" } }]
+    },
+    "api": {
+      "type": "object",
+      "required": ["resources"],
+      "properties": {
+        "replicas": { "$ref": "#/definitions/replicas" },
+        "resources": { "$ref": "#/definitions/resources" },
+        "extraEnv": { "$ref": "#/definitions/envMap" }
+      }
+    },
+    "agentWorker": {
+      "type": "object",
+      "required": ["providerAttribution", "resources"],
+      "properties": {
+        "replicas": { "$ref": "#/definitions/replicas" },
+        "providerAttribution": { "enum": ["none", "pi-default"] },
+        "concurrency": {
+          "oneOf": [{ "type": "integer", "minimum": 1 }, { "type": "string", "pattern": "^([1-9][0-9]*)?$" }]
+        },
+        "modelSecrets": {
+          "type": "object",
+          "properties": {
+            "existingSecret": { "type": "string" },
+            "names": {
+              "type": "array",
+              "uniqueItems": true,
+              "items": { "type": "string", "pattern": "^MODEL_SECRET_[A-Z0-9_]+$" }
+            }
+          },
+          "if": { "properties": { "existingSecret": { "minLength": 1 } }, "required": ["existingSecret"] },
+          "then": { "required": ["names"], "properties": { "names": { "minItems": 1 } } }
+        },
+        "resources": { "$ref": "#/definitions/resources" },
+        "extraEnv": { "$ref": "#/definitions/envMap" }
+      }
+    },
+    "jobWorker": {
+      "type": "object",
+      "required": ["resources"],
+      "properties": {
+        "replicas": { "$ref": "#/definitions/replicas" },
+        "simulator": {
+          "type": "object",
+          "properties": {
+            "url": { "type": "string" },
+            "existingSecret": { "type": "string" },
+            "tokenKey": { "$ref": "#/definitions/nonEmpty" }
+          },
+          "if": { "properties": { "url": { "minLength": 1 } }, "required": ["url"] },
+          "then": { "required": ["existingSecret", "tokenKey"], "properties": { "existingSecret": { "minLength": 1 } } }
+        },
+        "resources": { "$ref": "#/definitions/resources" },
+        "extraEnv": { "$ref": "#/definitions/envMap" }
+      }
+    },
+    "web": {
+      "type": "object",
+      "required": ["resources"],
+      "properties": {
+        "replicas": { "$ref": "#/definitions/replicas" },
+        "platformApiUrl": { "type": "string" },
+        "service": { "type": "object", "properties": { "type": { "enum": ["ClusterIP", "NodePort", "LoadBalancer"] } } },
+        "resources": { "$ref": "#/definitions/resources" },
+        "extraEnv": { "$ref": "#/definitions/envMap" }
+      }
+    },
+    "migrate": {
+      "type": "object",
+      "required": ["resources"],
+      "properties": {
+        "backoffLimit": { "type": "integer", "minimum": 0 },
+        "activeDeadlineSeconds": { "type": "integer", "minimum": 1 },
+        "resources": { "$ref": "#/definitions/resources" }
+      }
+    }
+  },
+  "allOf": [
+    {
+      "$comment": "Dev auth trusts any request, so it stays on loopback (port-forward): web keeps a ClusterIP Service.",
+      "if": { "properties": { "auth": { "properties": { "mode": { "const": "dev" } } } } },
+      "then": { "properties": { "web": { "properties": { "service": { "properties": { "type": { "const": "ClusterIP" } } } } } } }
+    },
+    {
+      "$comment": "Dev auth trusts any request (deployment.md › Auth): only DEPLOYMENT_ENV local or ci may use it, and only those may skip MODEL_ENDPOINT_ALLOWLIST.",
+      "if": { "not": { "properties": { "deploymentEnv": { "enum": ["local", "ci"] } } } },
+      "then": {
+        "required": ["modelEndpointAllowlist"],
+        "properties": {
+          "auth": { "properties": { "mode": { "not": { "const": "dev" } } } },
+          "modelEndpointAllowlist": { "minLength": 1 }
+        }
+      }
+    }
+  ]
+}

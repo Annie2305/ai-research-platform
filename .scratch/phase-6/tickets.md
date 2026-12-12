@@ -9,7 +9,7 @@ Product Owner, 2026-12-13:
 
 | Ticket | Scope | Gate | Status |
 | --- | --- | --- | --- |
-| [01](issues/01-helm-chart-local-kind.md) | Helm chart for web, api, workers and migrate, verified on a local `kind` cluster | G8 (in part) | ready-for-agent |
+| [01](issues/01-helm-chart-local-kind.md) | Helm chart for web, api, workers and migrate, verified on a local `kind` cluster | G8 (in part) | done |
 | [02](issues/02-ingress-two-origins-networkpolicy.md) | Ingress for the app and content origins, and NetworkPolicies | G6, G8 (in part) | ready-for-agent |
 | [03](issues/03-deployment-guide.md) | Step-by-step deployment guide for the company | G8 (in part) | ready-for-agent |
 | [04](issues/04-oidc-sso.md) | Company SSO in place of dev auth | G4 | needs-info |

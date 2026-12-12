@@ -1,0 +1,147 @@
+# AI Research Platform. The contract these values follow is docs/architecture/deployment.md.
+# REQUIRED values have no default here: values.schema.json makes `helm install`/`helm upgrade` fail without them.
+# Secret values never go in this file: the chart only references Secrets that already exist (existingSecret values).
+# The local kind overrides are deploy/kind/values-kind.yaml (the only place DEPLOYMENT_ENV=local and dev auth are set).
+
+images:
+  # One image, four commands: api (with the content origin), agent-worker, job-worker and the migrate hook.
+  # One tag feeds all four, so they always run the same build.
+  api:
+    repository: ""  # REQUIRED, for example <registry>/arp-api
+    tag: ""  # REQUIRED
+    pullPolicy: IfNotPresent
+  web:
+    repository: ""  # REQUIRED, for example <registry>/arp-web
+    tag: ""  # REQUIRED
+    pullPolicy: IfNotPresent
+imagePullSecrets: []
+
+# DEPLOYMENT_ENV: the environment name (for example staging, production). REQUIRED.
+# `local` and `ci` turn on development-only fallbacks; only values-kind.yaml may set them.
+deploymentEnv: ""
+
+auth:
+  # AUTH_MODE. REQUIRED. Only `dev` exists today and the API refuses it outside DEPLOYMENT_ENV local/ci, so a company
+  # environment can't start until OIDC is built (Phase 6 ticket 04). The schema refuses `dev` outside local/ci too.
+  mode: ""
+  # DEV_AUTH_DEFAULT_USER (dev auth only).
+  devDefaultUser: ""
+
+# Public origins (ADR-017): the app origin (web) and the content origin (api port 8081) on separate registrable domains.
+appOrigin: ""  # REQUIRED, for example https://arp.<company>
+contentOrigin: ""  # REQUIRED, for example https://arp-content.<company>
+
+# MODEL_ENDPOINT_ALLOWLIST: comma-separated origins of approved model endpoints. REQUIRED outside local/ci.
+modelEndpointAllowlist: ""
+
+logLevel: info
+
+# Secrets, by reference only. The chart never creates a Secret.
+secrets:
+  # REQUIRED: an existing Secret in the release namespace holding these keys (names configurable below).
+  existingSecret: ""
+  keys:
+    databaseUrl: DATABASE_URL  # postgres://user:password@host:5432/db (api, workers, migrate)
+    redisUrl: REDIS_URL  # redis://:password@host:6379 (api, workers)
+    lineageRedactionKey: LINEAGE_REDACTION_KEY  # at least 32 characters (api)
+
+storage:
+  # Unified File Storage (ADR-003): STORAGE_BACKEND is always s3 in the chart (filesystem is local/ci only).
+  s3:
+    bucket: ""  # REQUIRED. Pre-provision it, with the AbortIncompleteMultipartUpload lifecycle rule.
+    region: us-east-1
+    endpoint: ""  # S3_ENDPOINT, for S3-compatible stores only
+    forcePathStyle: false
+    # An existing Secret with static keys. Leave empty to use pod identity (IRSA/web identity: annotate the
+    # service account below); the AWS SDK default chain picks it up.
+    existingSecret: ""
+    keys:
+      accessKeyId: AWS_ACCESS_KEY_ID
+      secretAccessKey: AWS_SECRET_ACCESS_KEY
+  # STORAGE_* policy and TRASH_RETENTION_DAYS, as NAME: "value" (README › Object storage and packing). Empty: defaults.
+  policy: {}
+
+# LIBRARY_* caps, as NAME: "value". Given to api, agent-worker and job-worker (identical values). Empty: D-09 defaults.
+library: {}
+
+# Shared run_python settings (PYTHON_EXECUTION_ENABLED, PYTHON_*_S, PYTHON_MAX_CONCURRENT_*), as NAME: "value".
+# Given to api, agent-worker and job-worker (identical values). Empty: the documented defaults.
+python: {}
+
+api:
+  replicas: 2
+  resources:
+    requests: { cpu: 250m, memory: 256Mi }
+    limits: { cpu: "1", memory: 768Mi }
+  # Extra plain configuration (NAME: "value"), added to the api ConfigMap. Every component's extraEnv refuses names the
+  # chart sets (STORAGE_*/TRASH_RETENTION_DAYS go through storage.policy, LIBRARY_* through library, PYTHON_* through
+  # python, the region through storage.s3.region; they apply to api and both workers), secret names, values with
+  # credentials in a URL, and SANDBOX_MANAGER_URL (not supported yet: README › Known limits).
+  extraEnv: {}
+
+agentWorker:
+  replicas: 1
+  # AGENT_PROVIDER_ATTRIBUTION: `none` or `pi-default`. REQUIRED, no default (D-01).
+  providerAttribution: ""
+  # AGENT_WORKER_CONCURRENCY (runs per pod, at least 1). Empty: 4.
+  concurrency: ""
+  # Model keys (catalogue entries reference env:MODEL_SECRET_<NAME>): an existing Secret and the MODEL_SECRET_<NAME>
+  # keys to take from it, each by its own secretKeyRef; other keys in that Secret are never imported. Only the
+  # agent-worker gets them. Empty existingSecret: no model secrets.
+  modelSecrets:
+    existingSecret: ""
+    names: []  # for example [MODEL_SECRET_LITELLM]
+  resources:
+    requests: { cpu: 250m, memory: 256Mi }
+    limits: { cpu: "1", memory: 1Gi }
+  extraEnv: {}
+
+jobWorker:
+  # 1 recommended (deployment.md › Services and ports).
+  replicas: 1
+  # The Simulator Service (ADR-024). Empty url: simulation jobs stay queued and built-in Domain Bundles aren't seeded.
+  simulator:
+    url: ""
+    existingSecret: ""  # REQUIRED with url: holds the token
+    tokenKey: SIMULATOR_TOKEN
+  # The sandbox-manager is not in this chart (its production runtime is ticket 06): SANDBOX_MANAGER_URL stays unset,
+  # so Python jobs end with queue_timeout. See README › Known limits.
+  resources:
+    requests: { cpu: 100m, memory: 256Mi }
+    limits: { cpu: "1", memory: 1Gi }
+  extraEnv: {}
+
+web:
+  replicas: 2
+  # PLATFORM_API_URL and MOCK_API_URL. Empty: the chart's api Service (http://<release>-arp-api:8080).
+  platformApiUrl: ""
+  # The web Service only. The api (8080) and content (8081) Services are always ClusterIP. Must stay ClusterIP with
+  # auth.mode dev (dev auth trusts any request).
+  service:
+    type: ClusterIP
+  resources:
+    requests: { cpu: 100m, memory: 128Mi }
+    limits: { cpu: "1", memory: 512Mi }
+  extraEnv: {}
+
+# The pre-install,pre-upgrade hook Job: `migrate.ts up` with the api image of this release. Never the seed or reset.
+migrate:
+  backoffLimit: 1
+  activeDeadlineSeconds: 600
+  resources:
+    requests: { cpu: 100m, memory: 128Mi }
+    limits: { cpu: "1", memory: 512Mi }
+
+# The service account of the api, agent-worker and job-worker (the pods that use the object store). web always gets
+# its own unannotated one, so an S3 role given here never reaches it.
+serviceAccount:
+  create: true
+  name: ""
+  # For example eks.amazonaws.com/role-arn for S3 by pod identity.
+  annotations: {}
+
+podAnnotations: {}
+podLabels: {}
+nodeSelector: {}
+tolerations: []
+affinity: {}

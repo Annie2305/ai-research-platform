@@ -1,0 +1,57 @@
+# Local kind cluster only (deploy/kind/up.sh). The only values file that sets DEPLOYMENT_ENV=local and dev auth:
+# dev auth trusts any request (deployment.md › Auth), so never use these values anywhere reachable by others.
+# Synthetic data; the Secret arp-dev-secrets is created by up.sh from throwaway local-only values.
+
+# up.sh overrides both tags with the build-specific ones it loads into the cluster (kind-<image ID>).
+images:
+  api: { repository: arp-api, tag: kind, pullPolicy: Never }
+  web: { repository: arp-web, tag: kind, pullPolicy: Never }
+
+deploymentEnv: local
+auth:
+  mode: dev
+  devDefaultUser: researcher
+
+# Reached through kubectl port-forward (web on 3000, the content origin on 8081), like the Compose stack.
+appOrigin: http://localhost:3000
+contentOrigin: http://localhost:8081
+
+secrets:
+  existingSecret: arp-dev-secrets
+
+storage:
+  s3:
+    bucket: arp
+    endpoint: http://arp-s3:8333
+    forcePathStyle: true
+    existingSecret: arp-dev-secrets
+
+api:
+  replicas: 1
+  resources:
+    requests: { cpu: 25m, memory: 128Mi }
+    limits: { cpu: "1", memory: 384Mi }
+
+agentWorker:
+  replicas: 1
+  providerAttribution: none
+  resources:
+    requests: { cpu: 25m, memory: 128Mi }
+    limits: { cpu: "1", memory: 384Mi }
+
+jobWorker:
+  replicas: 1
+  resources:
+    requests: { cpu: 25m, memory: 128Mi }
+    limits: { cpu: "1", memory: 384Mi }
+
+web:
+  replicas: 1
+  resources:
+    requests: { cpu: 25m, memory: 64Mi }
+    limits: { cpu: "1", memory: 256Mi }
+
+migrate:
+  resources:
+    requests: { cpu: 25m, memory: 96Mi }
+    limits: { cpu: "1", memory: 384Mi }

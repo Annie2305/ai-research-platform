@@ -14,3 +14,5 @@
 - [ ] Verified on the kind cluster from ticket 01 with an ingress controller and a CNI that enforces NetworkPolicy: both hosts answer (through `/etc/hosts` or `curl --resolve`), a 48 MiB upload passes, a run's event stream arrives incrementally, and a pod outside the allowed set can't reach api:8080.
 
 ## Comments
+
+- **2026-12-13, Product Owner:** go-ahead to do 02 right after 01, then a `/ponytail-audit` of the codebase.
