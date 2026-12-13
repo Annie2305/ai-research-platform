@@ -151,3 +151,23 @@ test("the web proxy routes file-version and agent-run lineage to the real API (a
   expect(graph.status()).toBe(200);
   expect(await graph.json()).toMatchObject({ root: expect.any(String), nodes: expect.any(Array), edges: expect.any(Array) });
 });
+
+// Ticket 6-10: the API refuses this upload at its path field, long before the 8 MiB body has arrived. It drains the
+// rest while answering, so the browser sees the API's 422 through the web proxy, not a 502 or a reset.
+test("an upload the real API refuses early shows the API's reason, not a proxy error", async ({ page }) => {
+  await openWorkbench(page, "CoWoS-AP6");
+  const dir = unique("refused");
+  const folder = await page.request.post("/api/v1/folders", { data: { workbench_id: workbenchIdOf(page), name: dir } });
+  expect(folder.status()).toBe(201);
+  await page.reload();
+  await item(page, dir).click();
+  const name = `${"n".repeat(252)}.bin`; // 256 characters: the API allows 255
+  const answered = page.waitForResponse((r) => r.request().method() === "POST" && r.url().endsWith("/files"));
+  const picker = page.waitForEvent("filechooser");
+  await page.getByRole("button", { name: "Upload file", exact: true }).click();
+  await (await picker).setFiles({ name, mimeType: "application/octet-stream", buffer: Buffer.alloc(8 * 1024 * 1024, 0x61) });
+  expect((await answered).status()).toBe(422);
+  await expect(page.getByRole("list", { name: "Upload results", exact: true }).getByRole("listitem"))
+    .toHaveText(`${name}: Failed: The server rejected the upload: Name must be 1–255 characters, without slash, backslash, NUL, . or ..`);
+  await expect(page.getByRole("button", { name: /^Retry \d* ?failed uploads?$/ })).toHaveCount(0);
+});

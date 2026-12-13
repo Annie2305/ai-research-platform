@@ -22,7 +22,7 @@ Read first: `AGENTS.md`, `.scratch/mvp/handoff.md`, `docs/conventions.md`, `.scr
 | 1 | `01-helm-chart-local-kind.md` | **Done** (2026-12-13). Three review rounds plus a micro-fix. |
 | 2 | `02-ingress-two-origins-networkpolicy.md` | **Done** (2026-12-13). One round; Codex unavailable (usage limit), orchestrator reviewed. Then a `/ponytail-audit` of the codebase (Product Owner, 2026-12-13). |
 | 3 | `09-database-outage-503.md` | **Done** (2026-12-13). Audit finding 2. Three rounds (Codex ×2, orchestrator round 3). |
-| 4 | `10-proxy-early-upload-refusal.md` | Audit finding 1 (Product Owner, 2026-12-13). |
+| 4 | `10-proxy-early-upload-refusal.md` | **Done** (2026-12-13). Audit finding 1. Three rounds (Codex ×2, worker round 3 checked by the orchestrator). |
 | 5 | `03-deployment-guide.md` | |
 | 6 | `08-kimi-k3-handoff.md` | Needs 01–03 done. |
 | — | 04–07 | `needs-info`; not for this queue. |

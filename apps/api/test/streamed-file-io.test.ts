@@ -526,23 +526,29 @@ describe("review round 2 (ticket 47)", () => {
     }
   });
 
-  /** Sends a request head (and a few body bytes) on a raw socket and returns everything the server answers. */
+  /** Sends a request head (and a few body bytes) on a raw socket and returns the server's first complete answer. */
   const rawRequest = (head: string) => new Promise<string>((resolve, reject) => {
     const url = new URL(s.base);
     const socket = connect(Number(url.port), url.hostname, () => socket.write(head + "abc"));
     let out = "";
-    socket.on("data", d => { out += d; });
-    socket.on("end", () => resolve(out));
+    const done = () => { socket.destroy(); resolve(out); };
+    socket.on("data", d => {
+      out += d;
+      const [headers, body = ""] = out.split("\r\n\r\n");
+      const length = /\r\ncontent-length: (\d+)\r\n/i.exec(headers + "\r\n")?.[1];
+      if (length !== undefined && Buffer.byteLength(body) >= Number(length)) done();
+    });
     socket.on("close", () => resolve(out));
     socket.on("error", reject);
   });
 
-  it("#2 refuses a declared Content-Length over the cap with 413 and Connection: close before reading the body", async () => {
+  // Ticket 6-10: the answer no longer carries Connection: close; the rest of the body is drained up to the limit while
+  // it is sent (proxy-upload-refusal.test.ts), so a client still writing reads the 413 instead of a reset.
+  it("#2 refuses a declared Content-Length over the cap with 413 before reading the body", async () => {
     const w = await workbench();
     const v1 = await files.write(w.userId, w.id, "/cl.bin", Buffer.from("v1"));
     const save = await rawRequest(`PUT /api/v1/files/${v1.file_id}/content HTTP/1.1\r\nhost: x\r\nx-dev-user: ${w.as}\r\ncontent-type: application/octet-stream\r\nif-match: 1\r\ncontent-length: ${MAX_FILE_BYTES + 1}\r\n\r\n`);
     expect(save).toMatch(/^HTTP\/1\.1 413 /);
-    expect(save).toMatch(/\r\nconnection: close\r\n/i);
     expect(save).toContain('"code":"payload_too_large"');
     const upload = await rawRequest(`POST /api/v1/workbenches/${w.id}/files HTTP/1.1\r\nhost: x\r\nx-dev-user: ${w.as}\r\ncontent-type: multipart/form-data; boundary=XyZ\r\ncontent-length: ${MAX_FILE_BYTES + MAX_NON_FILE_BYTES + 1}\r\n\r\n`);
     expect(upload).toMatch(/^HTTP\/1\.1 413 /);

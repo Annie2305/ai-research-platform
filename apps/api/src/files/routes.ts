@@ -16,32 +16,78 @@ const isStream = (body: unknown): body is AsyncIterable<Uint8Array> => typeof (b
 const UPLOAD_FIELDS = ["path", "file", "expected_version"];
 
 /**
- * The raw request body for the upload parsers, as an iterable whose consumers can't close it: a Readable's iterator
- * destroys the request (and its socket) when a loop over it exits early, which would turn a 413 or 422 into a
- * connection reset. `streamedBody` closes the connection after the response instead.
+ * The raw request body for the upload parsers: one iterator over the request, counting what it has read, that its
+ * consumers can't close. A Readable's iterator destroys the request (and its socket) when a loop over it exits early,
+ * which would turn a 413 or 422 into a connection reset. `streamedBody` reads what they leave.
  */
-function requestBody(body: AsyncIterable<Uint8Array>): AsyncIterable<Uint8Array> {
-  return { [Symbol.asyncIterator]: () => { const it = body[Symbol.asyncIterator](); return { next: () => it.next() }; } };
-}
-/** A declared Content-Length over the limit is refused before the body is read, closing the connection. */
-function refuseOversized(req: FastifyRequest, reply: FastifyReply, max: number) {
-  const declared = Number(req.headers["content-length"]);
-  if (Number.isFinite(declared) && declared > max) {
-    reply.raw.setHeader("connection", "close");
-    throw new ApiProblem(413, "payload_too_large", "File is too large");
-  }
+class RequestBody implements AsyncIterable<Uint8Array> {
+  /** Body bytes read so far. */
+  received = 0;
+  private iterator?: AsyncIterator<Uint8Array>;
+  constructor(private readonly source: AsyncIterable<Uint8Array>) {}
+  readonly next = async (): Promise<IteratorResult<Uint8Array>> => {
+    this.iterator ??= this.source[Symbol.asyncIterator]();
+    const result = await this.iterator.next();
+    if (!result.done) this.received += result.value.length;
+    return result;
+  };
+  [Symbol.asyncIterator]() { return { next: this.next }; }
 }
 
-/** An upload refused mid-stream (413, an invalid field, a storage error), or a multipart body whose epilogue is never
- * read, leaves the rest of its body unread, which would stall the next request on a keep-alive connection: such a
- * response closes the connection instead. */
-async function streamedBody<T>(req: FastifyRequest, reply: FastifyReply, fn: () => Promise<T>): Promise<T> {
+/** A declared Content-Length over the limit is refused before the body is read (`streamedBody` then drains it). */
+function refuseOversized(req: FastifyRequest, max: number) {
+  const declared = Number(req.headers["content-length"]);
+  if (Number.isFinite(declared) && declared > max) throw new ApiProblem(413, "payload_too_large", "File is too large");
+}
+
+/** How long the drain of a refused upload waits for its next chunk before closing the connection. */
+export const DRAIN_IDLE_MS = 5_000;
+/** How long the drain of a refused upload may take in all, however steadily its chunks arrive. */
+export const DRAIN_DEADLINE_MS = 30_000;
+/** The drain's time limits in force; tests shorten them. */
+export const drainTiming = { idleMs: DRAIN_IDLE_MS, deadlineMs: DRAIN_DEADLINE_MS };
+
+/**
+ * Runs an upload route over its streamed body. A route that answers before reading the whole body (a refusal: 404,
+ * 409, 413, 422, 503; or a multipart body whose epilogue is never read) has the rest read and discarded while the
+ * answer is sent, so a client still writing its body reads the answer instead of a connection reset (which the web
+ * proxy turned into 502; ticket 6-10). Bounded: once the body passes `max` bytes (the upload limit plus multipart
+ * overhead), when no chunk arrives for DRAIN_IDLE_MS, or DRAIN_DEADLINE_MS after the drain began, the connection is
+ * closed after the answer instead.
+ */
+async function streamedBody<T>(req: FastifyRequest, reply: FastifyReply, body: RequestBody, max: number, fn: () => Promise<T>): Promise<T> {
   try {
     return await fn();
   } finally {
-    if (!req.raw.complete) reply.raw.setHeader("connection", "close");
-    else req.raw.resume(); // fully received: discard whatever is still buffered
+    if (req.raw.complete) req.raw.resume(); // fully received: discard whatever is still buffered
+    else void drain(req, reply, body, max);
   }
+}
+
+async function drain(req: FastifyRequest, reply: FastifyReply, body: RequestBody, max: number) {
+  let timer: NodeJS.Timeout | undefined;
+  const deadline = performance.now() + drainTiming.deadlineMs; // monotonic (conventions › Clocks)
+  try {
+    while (body.received <= max) {
+      const wait = Math.min(drainTiming.idleMs, deadline - performance.now());
+      if (wait <= 0) break;
+      const chunk = body.next();
+      chunk.catch(() => {}); // still pending when the drain gives up; it rejects when the socket closes
+      const expired = new Promise<"expired">(resolve => { timer = setTimeout(resolve, wait, "expired"); });
+      const result = await Promise.race([chunk, expired]);
+      clearTimeout(timer);
+      if (result === "expired") break;
+      if (result.done) return; // the whole body arrived: the connection stays usable
+    }
+  } catch {
+    return; // the client went away
+  } finally {
+    clearTimeout(timer);
+  }
+  const res = reply.raw, close = () => req.raw.socket?.destroy();
+  if (!res.headersSent) res.setHeader("connection", "close");
+  else if (res.writableFinished) close();
+  else res.once("finish", close).once("close", close);
 }
 
 /**
@@ -134,22 +180,27 @@ export function registerFileRoutes(v1: FastifyInstance, files: Files, tokens: Co
     scope.get<W>("/workbenches/:workbenchId/shared", async req => files.shared(req.principal!.id, req.params.workbenchId));
     scope.get<W & { Querystring: { q: string; include_shared?: string } }>("/workbenches/:workbenchId/search", { schema: { querystring: object({ q: { type: "string", minLength: 1, maxLength: 200 }, include_shared: { type: "string", enum: ["true", "false"] } }, ["q"]) } }, async req => files.search(req.principal!.id, req.params.workbenchId, req.query.q, undefined, req.query.include_shared === "true"));
     scope.post<W>("/workbenches/:workbenchId/files", { schema: { headers: idempotencyHeaders } }, async (req, reply) => {
-      if (!isStream(req.body) || !/^multipart\/form-data\b/i.test(req.headers["content-type"] ?? "")) throw validationFailed("Send multipart/form-data with path and file");
-      refuseOversized(req, reply, MAX_FILE_BYTES + MAX_NON_FILE_BYTES);
-      const body = requestBody(req.body), { workbenchId } = req.params, contentType = req.headers["content-type"];
+      const wrongType = () => validationFailed("Send multipart/form-data with path and file");
+      if (!isStream(req.body)) throw wrongType(); // read whole by another parser: nothing left to drain
+      const max = MAX_FILE_BYTES + MAX_NON_FILE_BYTES;
+      const body = new RequestBody(req.body), { workbenchId } = req.params, contentType = req.headers["content-type"];
       // Idempotency-Key compares workbenchId, path, expected_version and the file's SHA-256 (ticket 38).
-      return sendResult(reply, await streamedBody(req, reply, () => runIdempotent(idempotency, req, {
-        operation: "uploadFile",
-        status: 201,
-        run: async ({ guard }) => {
-          const { version, path, expected } = await writeMultipart(files, req.principal!.id, workbenchId, contentType, body, guard);
-          return { body: version, fields: { workbenchId, path, expected_version: expected, file: version.sha256 } };
-        },
-        fields: async () => ({ workbenchId, ...(await multipartFields(contentType, body)) }),
-        target: { workbenchId },
-        streamed: true,
-        authorize: (target) => files.authorizeWrite(req.principal!.id, String(target.workbenchId)),
-      })));
+      return sendResult(reply, await streamedBody(req, reply, body, max, () => {
+        if (!/^multipart\/form-data\b/i.test(contentType ?? "")) throw wrongType();
+        refuseOversized(req, max);
+        return runIdempotent(idempotency, req, {
+          operation: "uploadFile",
+          status: 201,
+          run: async ({ guard }) => {
+            const { version, path, expected } = await writeMultipart(files, req.principal!.id, workbenchId, contentType, body, guard);
+            return { body: version, fields: { workbenchId, path, expected_version: expected, file: version.sha256 } };
+          },
+          fields: async () => ({ workbenchId, ...(await multipartFields(contentType, body)) }),
+          target: { workbenchId },
+          streamed: true,
+          authorize: (target) => files.authorizeWrite(req.principal!.id, String(target.workbenchId)),
+        });
+      }));
     });
     scope.post<{ Body: { workbench_id: string; parent_id?: string; name: string } }>("/folders", { schema: { body: object({ workbench_id: id, parent_id: id, name }, ["workbench_id", "name"]) } }, async (req, reply) => reply.code(201).send(await files.createFolder(req.principal!.id, req.body.workbench_id, req.body.parent_id, req.body.name)));
     scope.patch<D & { Body: { name?: string; parent_id?: string } }>("/folders/:folderId", { schema: { body: object({ name, parent_id: id }) } }, async req => files.updateFolder(req.principal!.id, req.params.folderId, req.body));
@@ -180,25 +231,29 @@ export function registerFileRoutes(v1: FastifyInstance, files: Files, tokens: Co
     scope.get<F>("/files/:fileId/versions", async req => files.versions(req.principal!.id, req.params.fileId));
     scope.put<F & { Body: unknown; Headers: { "if-match": string } }>("/files/:fileId/content", { schema: { headers: { type: "object", required: ["if-match"], properties: { ...idempotencyKeyHeader, "if-match": { type: "string", pattern: '^(?:[1-9][0-9]*|"[1-9][0-9]*")$' } } } } }, async (req, reply) => {
       // Only raw bytes: a multipart body here would be stored as a MIME envelope.
-      if (!isStream(req.body) || !/^application\/octet-stream\s*(;|$)/i.test(req.headers["content-type"] ?? "")) throw new ApiProblem(415, "unsupported_media_type", "Send application/octet-stream");
+      const wrongType = () => new ApiProblem(415, "unsupported_media_type", "Send application/octet-stream");
+      if (!isStream(req.body)) throw wrongType(); // read whole by another parser: nothing left to drain
       const expected = Number(req.headers["if-match"].replaceAll('"', ''));
-      if (!Number.isSafeInteger(expected)) throw validationFailed("Invalid If-Match");
-      refuseOversized(req, reply, MAX_FILE_BYTES);
-      const body = requestBody(req.body);
+      const body = new RequestBody(req.body);
       const { fileId } = req.params;
       // Idempotency-Key compares fileId, If-Match and the body's SHA-256 (ticket 38).
-      return sendResult(reply, await streamedBody(req, reply, () => runIdempotent(idempotency, req, {
-        operation: "saveContent",
-        status: 201,
-        run: async ({ guard }) => {
-          const version = await files.save(req.principal!.id, fileId, expected, body, guard);
-          return { body: version, fields: { fileId, "If-Match": expected, body: version.sha256 } };
-        },
-        fields: async () => ({ fileId, "If-Match": expected, body: await bodyDigest(body) }),
-        target: { fileId },
-        streamed: true,
-        authorize: (target) => files.authorizeFileWrite(req.principal!.id, String(target.fileId)),
-      })));
+      return sendResult(reply, await streamedBody(req, reply, body, MAX_FILE_BYTES, () => {
+        if (!/^application\/octet-stream\s*(;|$)/i.test(req.headers["content-type"] ?? "")) throw wrongType();
+        if (!Number.isSafeInteger(expected)) throw validationFailed("Invalid If-Match");
+        refuseOversized(req, MAX_FILE_BYTES);
+        return runIdempotent(idempotency, req, {
+          operation: "saveContent",
+          status: 201,
+          run: async ({ guard }) => {
+            const version = await files.save(req.principal!.id, fileId, expected, body, guard);
+            return { body: version, fields: { fileId, "If-Match": expected, body: version.sha256 } };
+          },
+          fields: async () => ({ fileId, "If-Match": expected, body: await bodyDigest(body) }),
+          target: { fileId },
+          streamed: true,
+          authorize: (target) => files.authorizeFileWrite(req.principal!.id, String(target.fileId)),
+        });
+      }));
     });
     scope.post<F & { Body: { destination_workbench_id: string; path: string; version?: number } }>("/files/:fileId/copy", { schema: { headers: idempotencyHeaders, body: object({ destination_workbench_id: id, path: { type: "string", maxLength: 4096 }, version: integer(1) }, ["destination_workbench_id", "path"]) } }, async (req, reply) => {
       const { fileId } = req.params, { destination_workbench_id, path, version } = req.body;
