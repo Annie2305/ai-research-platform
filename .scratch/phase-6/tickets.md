@@ -17,5 +17,7 @@ Product Owner, 2026-12-13:
 | [06](issues/06-production-sandbox-runtime.md) | Production sandbox runtime on Kubernetes (RA-01 C8) | G1 | needs-info |
 | [07](issues/07-punderfill-adapter.md) | punderfill adapter, verified in the company | G3 | needs-info |
 | [08](issues/08-kimi-k3-handoff.md) | Handoff document for Kimi K3 | — | ready-for-agent |
+| [09](issues/09-database-outage-503.md) | A database outage answers 503 retryable, not 500 (audit finding 2) | — | done |
+| [10](issues/10-proxy-early-upload-refusal.md) | An upload the API refuses early reaches the browser as that refusal, not 502 (audit finding 1) | — | ready-for-agent |
 
 Not ticketed yet: G5 (D-01 attribution), G9 (MVP ticket 35), G10 (staging fallback), G11 (Phase 5 known limits). MVP ticket 39 (LiteLLM gateway, G7) stays in `.scratch/mvp/issues/`.

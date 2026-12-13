@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: AI Research Platform API
-  version: 0.4.22
+  version: 0.4.23
   summary: Public REST and SSE API of the AI Research Platform (v1 routes).
   description: |
     Phase 0 contract for spec v0.4. The frontend (Phase 1 mocks included) and all integration tests use only this API.
@@ -10,6 +10,22 @@ info:
     - Every route is under `/api/v1`. Every request is authenticated (session cookie in the browser) except
       `/healthz`, `GET /downloads/{token}` and the content origin (token-authenticated).
     - Every response carries `X-Request-Id`. Errors use the `Error` envelope (AR-11.3).
+    - Temporary outages (ticket 6-09, 0.4.23): when a backing service can't serve for a moment (the database restarting,
+      failing over or out of connections; a dependency such as the object store refusing connections) and the failure
+      reaches the general error handling, `/healthz` and the `/api/v1` routes answer **503 `internal`** with
+      `retryable: true` and a `Retry-After` header (seconds). The message is "Database unavailable" when the failure is
+      known to be the database's (an error from the database server or its client library; always on `/healthz`), and
+      "Service temporarily unavailable" for a refused, reset or timed-out connection, even one to the database, because
+      the connection error doesn't say which service it was. Some operations answer an outage with their own documented
+      error instead (for example a 503 when a run can't be queued, or a 500 when a stored file can't be read back from
+      the object store). Retry after the delay, with these limits:
+      - An event stream (SSE) answers 503 only when it is opened. An outage after the 200 closes the stream; reconnect
+        with `Last-Event-ID`.
+      - `GET /downloads/{token}`: the link is single use, so after a 503 ask for a new link rather than retrying it.
+      - A creating operation sent without `Idempotency-Key` may already have taken effect before the 503, so a retry can
+        repeat it; send a key to retry safely. With a key, retry with the same key: if the effect had already
+        committed, the retry returns the failure stored for that key, and while the first attempt still holds the key
+        it answers 409 `idempotency_request_in_progress` (wait, then retry).
     - Inaccessible resources return **404 `not_found`**, never 403, unless the caller can read the resource and only
       the action is denied. That case returns **403 `forbidden`** (for example writing to a shared file; ADR-009).
     - Creating operations accept `Idempotency-Key` (AR-11.4; ticket 38, 0.4.13). A key is scoped to the caller and the

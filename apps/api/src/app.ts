@@ -22,6 +22,7 @@ import type { ModelPolicy } from "./catalog/model-policy.ts";
 import { Chat } from "./chat/chat.ts";
 import { streamRunEvents } from "./chat/run-events.ts";
 import { ApiProblem, envelope, isDenial, validationFailed } from "./errors.ts";
+import { findUnavailable, sendUnavailable } from "./db/unavailable.ts";
 import type { Authenticator, Principal } from "./identity/dev-auth.ts";
 import { Workbenches } from "./workbench/workbenches.ts";
 import { Members } from "./workbench/members.ts";
@@ -96,6 +97,14 @@ function tokenSafeLogger(logger: AppDeps["logger"]): AppDeps["logger"] {
 }
 
 /**
+ * Whether the request's client has gone: it aborted the request, or its connection is closed. Not `raw.destroyed`,
+ * which is also true once a body has been read to its end.
+ */
+export function clientGone(req: Pick<FastifyRequest, "raw">): boolean {
+  return req.raw.aborted || req.raw.socket?.destroyed === true;
+}
+
+/**
  * The app API listener (component-architecture §1). Conventions from the contract header:
  * every response carries `X-Request-Id`, errors use the `Error` envelope, and every `/api/v1` route is authenticated.
  */
@@ -141,19 +150,27 @@ export function buildApp({ pool, redis, agentQueue, authenticate, modelPolicy, l
     if (status === 413) return reply.status(413).send(envelope("payload_too_large", "Request body is too large", req.id));
     if (status === 415) return reply.status(415).send(envelope("unsupported_media_type", "Content-Type must be application/json", req.id));
     if (status >= 400 && status < 500) return reply.status(422).send(envelope("validation_failed", err.message, req.id));
+    // A temporary outage (database restart, failover, connection limit; a dependency refusing connections) is 503
+    // retryable, logged at warn (ticket 6-09). Not when the client itself went away (an aborted upload's body rejects
+    // with ECONNRESET): that is no outage, and it keeps the general answer below.
+    const unavailable = clientGone(req) ? undefined : findUnavailable(err);
+    if (unavailable) return sendUnavailable(req, reply, unavailable);
     req.log.error({ err }, "unhandled error");
     return reply.status(500).send(envelope("internal", "Internal error", req.id));
   });
 
   app.setNotFoundHandler((req, reply) => reply.status(404).send(envelope("not_found", "No such route", req.id)));
 
+  // Same rule as every route: an outage is 503 retryable; any other failure reaches the error handler (500).
   app.get("/healthz", async (req, reply) => {
     try {
       await pool.query("SELECT 1");
       return { status: "ok" };
     } catch (e) {
-      req.log.warn({ err: e }, "health check failed");
-      return reply.status(503).send({ ...envelope("internal", "Database unavailable", req.id), retryable: true });
+      // Only PostgreSQL is asked here, so any outage found is the database's.
+      const unavailable = findUnavailable(e);
+      if (unavailable) return sendUnavailable(req, reply, unavailable, { database: true, logMessage: "health check failed" });
+      throw e;
     }
   });
 
