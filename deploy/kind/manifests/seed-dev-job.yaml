@@ -1,0 +1,34 @@
+# Dev-only: the synthetic seed (users, workbenches on the scripted development model), so chat works on kind without
+# a model provider. Never part of the chart: the seed refuses outside DEPLOYMENT_ENV local/ci. up.sh applies it after
+# the chart's migrate hook has run, with the release's api image tag in place of arp-api:kind. Idempotent (rows that
+# exist are left alone).
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: arp-seed-dev
+  labels: { app.kubernetes.io/part-of: arp-dev-deps }
+spec:
+  backoffLimit: 2
+  ttlSecondsAfterFinished: 600
+  template:
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      securityContext: { runAsNonRoot: true, runAsUser: 1000, runAsGroup: 1000, seccompProfile: { type: RuntimeDefault } }
+      containers:
+        - name: seed
+          image: arp-api:kind
+          imagePullPolicy: Never
+          command: ["/app/node_modules/.bin/tsx", "src/cli/seed-dev.ts"]
+          env:
+            - { name: DEPLOYMENT_ENV, value: local }
+            - name: DATABASE_URL
+              valueFrom: { secretKeyRef: { name: arp-dev-secrets, key: DATABASE_URL } }
+          resources:
+            requests: { cpu: 25m, memory: 96Mi }
+            limits: { memory: 384Mi }
+          securityContext: { readOnlyRootFilesystem: true, allowPrivilegeEscalation: false, capabilities: { drop: ["ALL"] } }
+          volumeMounts:
+            - { name: tmp, mountPath: /tmp }
+      volumes:
+        - { name: tmp, emptyDir: {} }

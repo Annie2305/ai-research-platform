@@ -1,0 +1,53 @@
+{{- $fullname := include "arp.fullname" . -}}
+# Versioned migrations before every install and upgrade, with the api image of this release (deployment.md ›
+# Migrations). `up` only: the synthetic seed and `reset` never run here (both refuse outside local/ci anyway).
+# A hook runs before the release's other resources exist, so it reads nothing from the chart's ConfigMaps or service
+# account; it needs only DATABASE_URL from the existing Secret. A failed migration fails the install/upgrade, so new
+# pods never start on an old schema. The last Job is kept for inspection and replaced by the next one.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ $fullname }}-migrate
+  labels:
+    {{- include "arp.labels" . | nindent 4 }}
+    app.kubernetes.io/component: migrate
+  annotations:
+    "helm.sh/hook": pre-install,pre-upgrade
+    "helm.sh/hook-weight": "0"
+    "helm.sh/hook-delete-policy": before-hook-creation
+    arp/release-revision: {{ .Release.Revision | quote }}
+spec:
+  backoffLimit: {{ .Values.migrate.backoffLimit }}
+  activeDeadlineSeconds: {{ .Values.migrate.activeDeadlineSeconds }}
+  template:
+    metadata:
+      labels:
+        {{- include "arp.selector" (list . "migrate") | nindent 8 }}
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      securityContext:
+        {{- include "arp.podSecurityContext" . | nindent 8 }}
+      {{- include "arp.scheduling" . | nindent 6 }}
+      containers:
+        - name: migrate
+          image: {{ include "arp.apiImage" . }}
+          imagePullPolicy: {{ .Values.images.api.pullPolicy }}
+          command: ["/app/node_modules/.bin/tsx", "src/cli/migrate.ts", "up"]
+          env:
+            - name: DEPLOYMENT_ENV
+              value: {{ .Values.deploymentEnv | quote }}
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.secrets.existingSecret | quote }}
+                  key: {{ .Values.secrets.keys.databaseUrl | quote }}
+          resources:
+            {{- toYaml .Values.migrate.resources | nindent 12 }}
+          securityContext:
+            {{- include "arp.containerSecurityContext" . | nindent 12 }}
+          volumeMounts:
+            - { name: tmp, mountPath: /tmp }
+      volumes:
+        - name: tmp
+          emptyDir: { sizeLimit: 128Mi }

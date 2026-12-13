@@ -1,0 +1,53 @@
+# Dev-only S3-compatible store for the local kind cluster (deploy/kind/up.sh): SeaweedFS, the same pinned image and
+# flags as compose.yaml. up.sh creates the bucket (`arp`) once the store is ready; the company pre-provisions it.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: arp-s3
+  labels: { app.kubernetes.io/name: arp-s3, app.kubernetes.io/part-of: arp-dev-deps }
+spec:
+  replicas: 1
+  strategy: { type: Recreate }
+  selector:
+    matchLabels: { app.kubernetes.io/name: arp-s3 }
+  template:
+    metadata:
+      labels: { app.kubernetes.io/name: arp-s3, app.kubernetes.io/part-of: arp-dev-deps }
+    spec:
+      automountServiceAccountToken: false
+      containers:
+        - name: s3
+          image: chrislusf/seaweedfs:3.97
+          imagePullPolicy: IfNotPresent
+          args: ["server", "-s3", "-dir=/data", "-master.volumeSizeLimitMB=64", "-volume.max=100"]
+          ports: [{ name: s3, containerPort: 8333 }]
+          readinessProbe:
+            httpGet: { path: /, port: s3 }
+            periodSeconds: 3
+          resources:
+            requests: { cpu: 25m, memory: 64Mi }
+            limits: { memory: 512Mi }
+          securityContext: { allowPrivilegeEscalation: false }
+          volumeMounts:
+            - { name: data, mountPath: /data }
+      volumes:
+        - { name: data, persistentVolumeClaim: { claimName: arp-s3-data } }
+---
+# kind's default StorageClass (local-path): the data survives a pod restart, and goes with the cluster.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: arp-s3-data
+  labels: { app.kubernetes.io/part-of: arp-dev-deps }
+spec:
+  accessModes: [ReadWriteOnce]
+  resources: { requests: { storage: 4Gi } }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: arp-s3
+  labels: { app.kubernetes.io/part-of: arp-dev-deps }
+spec:
+  selector: { app.kubernetes.io/name: arp-s3 }
+  ports: [{ name: s3, port: 8333, targetPort: s3 }]

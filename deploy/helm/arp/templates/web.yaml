@@ -1,0 +1,84 @@
+{{- $fullname := include "arp.fullname" . -}}
+# The web app (Next.js standalone) on 3000: the app origin. Its same-origin /api proxy forwards to the api Service.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $fullname }}-web
+  labels:
+    {{- include "arp.labels" . | nindent 4 }}
+    app.kubernetes.io/component: web
+spec:
+  replicas: {{ .Values.web.replicas }}
+  selector:
+    matchLabels:
+      {{- include "arp.selector" (list . "web") | nindent 6 }}
+  strategy:
+    type: RollingUpdate
+    rollingUpdate: { maxUnavailable: 0, maxSurge: 1 }
+  template:
+    metadata:
+      labels:
+        {{- include "arp.selector" (list . "web") | nindent 8 }}
+        {{- with .Values.podLabels }}{{ toYaml . | nindent 8 }}{{ end }}
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+        {{- with .Values.podAnnotations }}{{ toYaml . | nindent 8 }}{{ end }}
+    spec:
+      # Its own unannotated service account: web never gets the object-store identity (security-boundaries).
+      serviceAccountName: {{ printf "%s-web" $fullname | quote }}
+      automountServiceAccountToken: false
+      securityContext:
+        {{- include "arp.podSecurityContext" . | nindent 8 }}
+      {{- include "arp.scheduling" . | nindent 6 }}
+      containers:
+        - name: web
+          image: {{ include "arp.webImage" . }}
+          imagePullPolicy: {{ .Values.images.web.pullPolicy }}
+          command: ["node", "apps/web/server.js"]
+          ports:
+            - { name: http, containerPort: 3000 }
+          envFrom:
+            - configMapRef:
+                name: {{ $fullname }}-web
+          # /healthz checks this process only.
+          startupProbe:
+            httpGet: { path: /healthz, port: http }
+            periodSeconds: 2
+            failureThreshold: 60
+          livenessProbe:
+            httpGet: { path: /healthz, port: http }
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+          readinessProbe:
+            httpGet: { path: /healthz, port: http }
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 2
+          resources:
+            {{- toYaml .Values.web.resources | nindent 12 }}
+          securityContext:
+            {{- include "arp.containerSecurityContext" . | nindent 12 }}
+          volumeMounts:
+            - { name: tmp, mountPath: /tmp }
+            # Next.js writes its runtime cache here; the image's own files stay read-only.
+            - { name: next-cache, mountPath: /app/apps/web/.next/cache }
+      volumes:
+        - name: tmp
+          emptyDir: { sizeLimit: 128Mi }
+        - name: next-cache
+          emptyDir: { sizeLimit: 256Mi }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $fullname }}-web
+  labels:
+    {{- include "arp.labels" . | nindent 4 }}
+    app.kubernetes.io/component: web
+spec:
+  type: {{ .Values.web.service.type }}
+  selector:
+    {{- include "arp.selector" (list . "web") | nindent 4 }}
+  ports:
+    - { name: http, port: 3000, targetPort: http }

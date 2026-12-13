@@ -1,0 +1,327 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "arp chart values",
+  "type": "object",
+  "required": ["images", "deploymentEnv", "auth", "secrets", "storage", "agentWorker"],
+  "definitions": {
+    "nonEmpty": { "type": "string", "minLength": 1 },
+    "image": {
+      "type": "object",
+      "required": ["repository", "tag"],
+      "properties": {
+        "repository": { "type": "string", "minLength": 1 },
+        "tag": { "type": "string", "minLength": 1 },
+        "pullPolicy": { "enum": ["Always", "IfNotPresent", "Never"] }
+      }
+    },
+    "origin": { "type": "string", "pattern": "^(https?://[^/]+)?$", "$comment": "Empty only with ingress.enabled: the origins are then derived from the Ingress hosts." },
+    "hostname": {
+      "type": "string",
+      "pattern": "^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$",
+      "$comment": "A lowercase DNS name: no scheme, port, path or wildcard."
+    },
+    "loopbackHostname": { "type": "string", "pattern": "^([a-z0-9]([a-z0-9-]*[a-z0-9])?\\.)*localhost$" },
+    "ingressHost": {
+      "type": "object",
+      "properties": {
+        "host": { "type": "string" },
+        "tlsSecretName": { "type": "string" },
+        "annotations": { "type": "object", "additionalProperties": { "type": ["string", "number", "boolean", "null"] } }
+      }
+    },
+    "egressRules": {
+      "type": "array",
+      "items": { "type": "object", "additionalProperties": false, "properties": { "to": { "type": "array" }, "ports": { "type": "array" } } }
+    },
+    "envValue": { "type": ["string", "number", "boolean"] },
+    "envMap": {
+      "type": "object",
+      "propertyNames": { "pattern": "^[A-Z][A-Z0-9_]*$" },
+      "additionalProperties": { "$ref": "#/definitions/envValue" }
+    },
+    "resources": {
+      "type": "object",
+      "required": ["requests", "limits"],
+      "properties": {
+        "requests": { "type": "object", "required": ["cpu", "memory"] },
+        "limits": { "type": "object", "required": ["memory"] }
+      }
+    },
+    "replicas": { "type": "integer", "minimum": 0 }
+  },
+  "properties": {
+    "images": {
+      "type": "object",
+      "required": ["api", "web"],
+      "properties": {
+        "api": { "$ref": "#/definitions/image" },
+        "web": { "$ref": "#/definitions/image" }
+      }
+    },
+    "imagePullSecrets": { "type": "array" },
+    "deploymentEnv": { "type": "string", "minLength": 1, "pattern": "^[a-z0-9][a-z0-9-]*$" },
+    "auth": {
+      "type": "object",
+      "required": ["mode"],
+      "properties": {
+        "mode": { "type": "string", "pattern": "^[a-z][a-z0-9-]*$", "$comment": "No whitespace: the API trims AUTH_MODE, so \"dev \" would otherwise slip past the dev-auth guards." },
+        "devDefaultUser": { "type": "string" }
+      }
+    },
+    "appOrigin": { "$ref": "#/definitions/origin" },
+    "contentOrigin": { "$ref": "#/definitions/origin" },
+    "ingress": {
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "className": { "type": "string" },
+        "scheme": { "enum": ["http", "https"] },
+        "port": { "oneOf": [{ "type": "integer", "minimum": 1, "maximum": 65535 }, { "type": "string", "pattern": "^([1-9][0-9]{0,4})?$" }] },
+        "app": { "$ref": "#/definitions/ingressHost" },
+        "content": { "$ref": "#/definitions/ingressHost" }
+      }
+    },
+    "networkPolicy": {
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "ingressController": {
+          "type": "object",
+          "properties": { "namespaceSelector": { "type": ["object", "null"] }, "podSelector": { "type": ["object", "null"] } }
+        },
+        "dns": { "$ref": "#/definitions/egressRules" },
+        "egress": {
+          "type": "object",
+          "properties": {
+            "database": { "$ref": "#/definitions/egressRules" },
+            "redis": { "$ref": "#/definitions/egressRules" },
+            "s3": { "$ref": "#/definitions/egressRules" },
+            "modelGateway": { "$ref": "#/definitions/egressRules" }
+          }
+        },
+        "punderfill": {
+          "type": "object",
+          "properties": { "enabled": { "type": "boolean" }, "egress": { "$ref": "#/definitions/egressRules" } },
+          "if": { "properties": { "enabled": { "const": true } }, "required": ["enabled"] },
+          "then": { "required": ["egress"], "properties": { "egress": { "minItems": 1 } } }
+        }
+      },
+      "$comment": "The database, Redis and S3 egress rules are required with the policies on: without them the platform can't start.",
+      "if": { "properties": { "enabled": { "const": true } }, "required": ["enabled"] },
+      "then": {
+        "required": ["egress"],
+        "properties": {
+          "egress": {
+            "required": ["database", "redis", "s3"],
+            "properties": { "database": { "minItems": 1 }, "redis": { "minItems": 1 }, "s3": { "minItems": 1 } }
+          }
+        }
+      }
+    },
+    "modelEndpointAllowlist": { "type": "string" },
+    "logLevel": { "enum": ["fatal", "error", "warn", "info", "debug", "trace"] },
+    "secrets": {
+      "type": "object",
+      "required": ["existingSecret", "keys"],
+      "properties": {
+        "existingSecret": { "type": "string", "minLength": 1 },
+        "keys": {
+          "type": "object",
+          "required": ["databaseUrl", "redisUrl", "lineageRedactionKey"],
+          "properties": {
+            "databaseUrl": { "$ref": "#/definitions/nonEmpty" },
+            "redisUrl": { "$ref": "#/definitions/nonEmpty" },
+            "lineageRedactionKey": { "$ref": "#/definitions/nonEmpty" }
+          }
+        }
+      }
+    },
+    "storage": {
+      "type": "object",
+      "required": ["s3"],
+      "properties": {
+        "s3": {
+          "type": "object",
+          "required": ["bucket"],
+          "properties": {
+            "bucket": { "type": "string", "minLength": 1 },
+            "region": { "type": "string", "minLength": 1 },
+            "endpoint": { "type": "string" },
+            "forcePathStyle": { "type": "boolean" },
+            "existingSecret": { "type": "string" },
+            "keys": {
+              "type": "object",
+              "properties": {
+                "accessKeyId": { "$ref": "#/definitions/nonEmpty" },
+                "secretAccessKey": { "$ref": "#/definitions/nonEmpty" }
+              }
+            }
+          },
+          "if": { "properties": { "existingSecret": { "minLength": 1 } }, "required": ["existingSecret"] },
+          "then": {
+            "required": ["keys"],
+            "properties": { "keys": { "required": ["accessKeyId", "secretAccessKey"] } }
+          }
+        },
+        "policy": {
+          "allOf": [
+            { "$ref": "#/definitions/envMap" },
+            { "propertyNames": { "pattern": "^(STORAGE_|TRASH_RETENTION_DAYS$)" } },
+            { "not": { "required": ["STORAGE_BACKEND"] } },
+            { "not": { "required": ["STORAGE_FS_ROOT"] } },
+            { "not": { "required": ["STORAGE_TEST_FAULT"] } }
+          ]
+        }
+      }
+    },
+    "library": {
+      "allOf": [{ "$ref": "#/definitions/envMap" }, { "propertyNames": { "pattern": "^LIBRARY_" } }]
+    },
+    "python": {
+      "allOf": [{ "$ref": "#/definitions/envMap" }, { "propertyNames": { "pattern": "^PYTHON_" } }]
+    },
+    "api": {
+      "type": "object",
+      "required": ["resources"],
+      "properties": {
+        "replicas": { "$ref": "#/definitions/replicas" },
+        "resources": { "$ref": "#/definitions/resources" },
+        "extraEnv": { "$ref": "#/definitions/envMap" }
+      }
+    },
+    "agentWorker": {
+      "type": "object",
+      "required": ["providerAttribution", "resources"],
+      "properties": {
+        "replicas": { "$ref": "#/definitions/replicas" },
+        "providerAttribution": { "enum": ["none", "pi-default"] },
+        "concurrency": {
+          "oneOf": [{ "type": "integer", "minimum": 1 }, { "type": "string", "pattern": "^([1-9][0-9]*)?$" }]
+        },
+        "modelSecrets": {
+          "type": "object",
+          "properties": {
+            "existingSecret": { "type": "string" },
+            "names": {
+              "type": "array",
+              "uniqueItems": true,
+              "items": { "type": "string", "pattern": "^MODEL_SECRET_[A-Z0-9_]+$" }
+            }
+          },
+          "if": { "properties": { "existingSecret": { "minLength": 1 } }, "required": ["existingSecret"] },
+          "then": { "required": ["names"], "properties": { "names": { "minItems": 1 } } }
+        },
+        "resources": { "$ref": "#/definitions/resources" },
+        "extraEnv": { "$ref": "#/definitions/envMap" }
+      }
+    },
+    "jobWorker": {
+      "type": "object",
+      "required": ["resources"],
+      "properties": {
+        "replicas": { "$ref": "#/definitions/replicas" },
+        "simulator": {
+          "type": "object",
+          "properties": {
+            "url": { "type": "string" },
+            "existingSecret": { "type": "string" },
+            "tokenKey": { "$ref": "#/definitions/nonEmpty" }
+          },
+          "if": { "properties": { "url": { "minLength": 1 } }, "required": ["url"] },
+          "then": { "required": ["existingSecret", "tokenKey"], "properties": { "existingSecret": { "minLength": 1 } } }
+        },
+        "resources": { "$ref": "#/definitions/resources" },
+        "extraEnv": { "$ref": "#/definitions/envMap" }
+      }
+    },
+    "web": {
+      "type": "object",
+      "required": ["resources"],
+      "properties": {
+        "replicas": { "$ref": "#/definitions/replicas" },
+        "platformApiUrl": { "type": "string" },
+        "service": { "type": "object", "properties": { "type": { "enum": ["ClusterIP", "NodePort", "LoadBalancer"] } } },
+        "resources": { "$ref": "#/definitions/resources" },
+        "extraEnv": { "$ref": "#/definitions/envMap" }
+      }
+    },
+    "migrate": {
+      "type": "object",
+      "required": ["resources"],
+      "properties": {
+        "backoffLimit": { "type": "integer", "minimum": 0 },
+        "activeDeadlineSeconds": { "type": "integer", "minimum": 1 },
+        "resources": { "$ref": "#/definitions/resources" }
+      }
+    }
+  },
+  "allOf": [
+    {
+      "$comment": "With the Ingress on, both hosts are required and the origins are derived from them: appOrigin and contentOrigin stay empty, so they can't drift. Without it, both origins are required. (Equal hosts, and a host that is a subdomain of the other, are refused by arp.validate: JSON Schema can't compare two values.)",
+      "if": { "properties": { "ingress": { "properties": { "enabled": { "const": true } }, "required": ["enabled"] } }, "required": ["ingress"] },
+      "then": {
+        "properties": {
+          "appOrigin": { "maxLength": 0 },
+          "contentOrigin": { "maxLength": 0 },
+          "ingress": {
+            "required": ["app", "content"],
+            "properties": {
+              "app": { "required": ["host"], "properties": { "host": { "$ref": "#/definitions/hostname" } } },
+              "content": { "required": ["host"], "properties": { "host": { "$ref": "#/definitions/hostname" } } }
+            }
+          }
+        }
+      },
+      "else": { "required": ["appOrigin", "contentOrigin"], "properties": { "appOrigin": { "minLength": 1 }, "contentOrigin": { "minLength": 1 } } }
+    },
+    {
+      "$comment": "Dev auth trusts any request, so it stays on loopback: web keeps a ClusterIP Service, and an Ingress is allowed only with loopback-only hosts (localhost and *.localhost, which browsers and curl resolve to the loopback address, RFC 6761). The controller must also listen on 127.0.0.1 only, which the chart can't see: deploy/kind/cluster.yaml maps it there.",
+      "if": { "properties": { "auth": { "properties": { "mode": { "const": "dev" } } } } },
+      "then": {
+        "properties": {
+          "web": { "properties": { "service": { "properties": { "type": { "const": "ClusterIP" } } } } },
+          "ingress": {
+            "if": { "properties": { "enabled": { "const": true } }, "required": ["enabled"] },
+            "then": {
+              "properties": {
+                "app": { "properties": { "host": { "$ref": "#/definitions/loopbackHostname" } } },
+                "content": { "properties": { "host": { "$ref": "#/definitions/loopbackHostname" } } }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "$comment": "Outside local/ci an enabled Ingress serves https (the session cookie is Secure, security-boundaries §5.1) and never a loopback host.",
+      "if": {
+        "allOf": [
+          { "not": { "properties": { "deploymentEnv": { "enum": ["local", "ci"] } } } },
+          { "properties": { "ingress": { "properties": { "enabled": { "const": true } }, "required": ["enabled"] } }, "required": ["ingress"] }
+        ]
+      },
+      "then": {
+        "properties": {
+          "ingress": {
+            "properties": {
+              "scheme": { "const": "https" },
+              "app": { "properties": { "host": { "not": { "$ref": "#/definitions/loopbackHostname" } } } },
+              "content": { "properties": { "host": { "not": { "$ref": "#/definitions/loopbackHostname" } } } }
+            }
+          }
+        }
+      }
+    },
+    {
+      "$comment": "Dev auth trusts any request (deployment.md › Auth): only DEPLOYMENT_ENV local or ci may use it, and only those may skip MODEL_ENDPOINT_ALLOWLIST.",
+      "if": { "not": { "properties": { "deploymentEnv": { "enum": ["local", "ci"] } } } },
+      "then": {
+        "required": ["modelEndpointAllowlist"],
+        "properties": {
+          "auth": { "properties": { "mode": { "not": { "const": "dev" } } } },
+          "modelEndpointAllowlist": { "minLength": 1 }
+        }
+      }
+    }
+  ]
+}

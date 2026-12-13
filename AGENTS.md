@@ -4,6 +4,8 @@ Before implementing, read `docs/conventions.md` (conventions established during 
 
 Starting or finishing a ticket: read `.scratch/mvp/handoff.md` (current state and working rules). When you finish, rewrite it in place.
 
+Working inside the company (Kimi K3, or any agent on Phase 6 tickets 04–07 or MVP 39): start with `docs/integrations/company-agent-handoff.md`.
+
 ## Agent skills
 
 ### Issue tracker

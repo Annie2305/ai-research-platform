@@ -1,0 +1,48 @@
+# Dev-only Redis 7 for the local kind cluster (deploy/kind/up.sh). Same pinned image as compose.yaml, with a
+# throwaway password from arp-dev-secrets so the chart's REDIS_URL-with-password path is exercised.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: arp-redis
+  labels: { app.kubernetes.io/name: arp-redis, app.kubernetes.io/part-of: arp-dev-deps }
+spec:
+  replicas: 1
+  strategy: { type: Recreate }
+  selector:
+    matchLabels: { app.kubernetes.io/name: arp-redis }
+  template:
+    metadata:
+      labels: { app.kubernetes.io/name: arp-redis, app.kubernetes.io/part-of: arp-dev-deps }
+    spec:
+      automountServiceAccountToken: false
+      # The image's redis user (999).
+      securityContext: { runAsNonRoot: true, runAsUser: 999, runAsGroup: 999, fsGroup: 999, seccompProfile: { type: RuntimeDefault } }
+      containers:
+        - name: redis
+          image: redis:7.4.5-bookworm
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: REDIS_PASSWORD
+              valueFrom: { secretKeyRef: { name: arp-dev-secrets, key: REDIS_PASSWORD } }
+          args: ["--requirepass", "$(REDIS_PASSWORD)", "--save", "", "--appendonly", "no"]
+          ports: [{ name: redis, containerPort: 6379 }]
+          readinessProbe:
+            exec: { command: ["sh", "-c", "redis-cli --no-auth-warning -a \"$REDIS_PASSWORD\" ping | grep -q PONG"] }
+            periodSeconds: 3
+          resources:
+            requests: { cpu: 25m, memory: 32Mi }
+            limits: { memory: 128Mi }
+          securityContext: { readOnlyRootFilesystem: true, allowPrivilegeEscalation: false, capabilities: { drop: ["ALL"] } }
+          volumeMounts:
+            - { name: data, mountPath: /data }
+      volumes:
+        - { name: data, emptyDir: {} }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: arp-redis
+  labels: { app.kubernetes.io/part-of: arp-dev-deps }
+spec:
+  selector: { app.kubernetes.io/name: arp-redis }
+  ports: [{ name: redis, port: 6379, targetPort: redis }]

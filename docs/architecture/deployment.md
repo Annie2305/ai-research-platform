@@ -1,9 +1,14 @@
 # Deployment
 
-How the platform runs as containers today (Docker Compose), and what the company's Kubernetes needs (ticket 44).
-Production target (Product Owner, 2026-11-14): the company's Kubernetes. The company's CI/CD builds the images from
-source, and SSO is probably OIDC (F-29, unconfirmed). Helm charts, Kubernetes manifests, production secrets and SSO
-are Phase 6. This page lists what they will need.
+How the platform runs as containers (Docker Compose locally, Kubernetes in the company), and what each part needs
+(ticket 44). Production target (Product Owner, 2026-11-14): the company's Kubernetes. The company's CI/CD builds the
+images from source, and SSO is probably OIDC (F-29, unconfirmed).
+
+This page is the reference: images, commands, ports, health checks, environment variables and migrations. The Helm
+chart that follows it is [`deploy/helm/arp/`](../../deploy/helm/arp/README.md) (Phase 6 tickets 01 and 02), and the
+procedure from a fresh clone to a running release is the [deployment guide](deploy-guide.md) (ticket 03). SSO (ticket
+04), the production sandbox runtime (06), the punderfill adapter (07) and the company CI (05) are still open; the
+guide lists what that leaves unusable.
 
 ## Images
 
@@ -246,7 +251,7 @@ the same values; Compose sets none, so all three use the defaults.
 
 ## Migrations
 
-Migrations are versioned SQL files in `apps/api/migrations` (`0001` to `0017` today).
+Migrations are versioned SQL files in `apps/api/migrations` (`0001` to `0021` today).
 `/app/node_modules/.bin/tsx src/cli/migrate.ts up`, run in the api image's working directory `/app/apps/api`, applies
 the pending ones in order, then publishes the builtin tool definitions. It is safe to run again when nothing is
 pending.
@@ -305,6 +310,8 @@ Places that need more than swapping the authenticator. All of them add something
    mirror URL (`NPM_REGISTRY`), and where CI pushes the two images.
 3. **Ingress and domains:** the app origin and the separate content origin. ADR-017 needs a second origin on a
    different registrable domain, with TLS for both. Body size limits (≥ 50 MiB uploads) and no buffering for SSE.
+   Which ingress controller: the chart was verified with ingress-nginx, which is archived (deploy guide › Ingress
+   controller).
 4. **Egress:** rules from the agent-worker to the LiteLLM gateway
    (ticket 39). Its URL, the header name, and whether that header's value is a secret are still open. No other
    egress is needed.

@@ -1,0 +1,63 @@
+# Dev-only PostgreSQL 17 for the local kind cluster (deploy/kind/up.sh). Same pinned image as compose.yaml.
+# The company provides PostgreSQL in production (deployment.md › Stateful dependencies). The data is on a PVC in
+# the kind node, so it lasts as long as the cluster.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: arp-postgres
+  labels: { app.kubernetes.io/name: arp-postgres, app.kubernetes.io/part-of: arp-dev-deps }
+spec:
+  replicas: 1
+  strategy: { type: Recreate }
+  selector:
+    matchLabels: { app.kubernetes.io/name: arp-postgres }
+  template:
+    metadata:
+      labels: { app.kubernetes.io/name: arp-postgres, app.kubernetes.io/part-of: arp-dev-deps }
+    spec:
+      automountServiceAccountToken: false
+      # The image's postgres user (999).
+      securityContext: { runAsNonRoot: true, runAsUser: 999, runAsGroup: 999, fsGroup: 999, seccompProfile: { type: RuntimeDefault } }
+      containers:
+        - name: postgres
+          image: postgres:17.6-bookworm
+          imagePullPolicy: IfNotPresent
+          env:
+            - { name: POSTGRES_USER, value: arp }
+            - { name: POSTGRES_DB, value: arp }
+            - name: POSTGRES_PASSWORD
+              valueFrom: { secretKeyRef: { name: arp-dev-secrets, key: POSTGRES_PASSWORD } }
+            - { name: PGDATA, value: /var/lib/postgresql/data/pgdata }
+          ports: [{ name: postgres, containerPort: 5432 }]
+          readinessProbe:
+            exec: { command: ["pg_isready", "-U", "arp", "-d", "arp", "-h", "127.0.0.1"] }
+            periodSeconds: 3
+          resources:
+            requests: { cpu: 25m, memory: 64Mi }
+            limits: { memory: 256Mi }
+          securityContext: { allowPrivilegeEscalation: false, capabilities: { drop: ["ALL"] } }
+          volumeMounts:
+            - { name: data, mountPath: /var/lib/postgresql/data }
+            - { name: run, mountPath: /var/run/postgresql }
+      volumes:
+        - { name: data, persistentVolumeClaim: { claimName: arp-postgres-data } }
+        - { name: run, emptyDir: {} }
+---
+# kind's default StorageClass (local-path): the data survives a pod restart, and goes with the cluster.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: arp-postgres-data
+  labels: { app.kubernetes.io/part-of: arp-dev-deps }
+spec:
+  accessModes: [ReadWriteOnce]
+  resources: { requests: { storage: 2Gi } }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: arp-postgres
+  labels: { app.kubernetes.io/part-of: arp-dev-deps }
+spec:
+  selector: { app.kubernetes.io/name: arp-postgres }
+  ports: [{ name: postgres, port: 5432, targetPort: postgres }]

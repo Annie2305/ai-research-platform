@@ -1,0 +1,102 @@
+# A minimal values file for a company install of deploy/helm/arp (the deployment guide:
+# docs/architecture/deploy-guide.md). Copy it out of the repository, replace every line marked PLACEHOLDER or DECIDE,
+# and keep the copy with the company's deployment configuration. Never put a secret in it: the chart only references
+# Secrets that already exist.
+#
+#   PLACEHOLDER  a company answer (registry, domains, addresses, Secret names): replace it.
+#   DECIDE       a choice someone has to make and record; the value here is only an example.
+#
+# Every value the chart can take, and its default: deploy/helm/arp/values.yaml. What each variable means:
+# docs/architecture/deployment.md. This file passes `helm lint` and `helm template` as committed, so a mistake in your
+# copy shows up there before it reaches the cluster.
+
+images:
+  api:
+    repository: registry.example.com/arp/arp-api  # PLACEHOLDER: where CI pushes the api image
+    tag: "0.1.0"  # PLACEHOLDER: the build to deploy (for example the commit SHA CI tags it with)
+  web:
+    repository: registry.example.com/arp/arp-web  # PLACEHOLDER
+    tag: "0.1.0"  # PLACEHOLDER: the same commit as the api image
+# PLACEHOLDER: a kubernetes.io/dockerconfigjson Secret, if the registry needs credentials. Otherwise [].
+imagePullSecrets:
+  - name: arp-registry
+
+deploymentEnv: production  # DECIDE: the environment name (for example staging). Never local or ci.
+
+auth:
+  # PLACEHOLDER until ticket 04: the API supports only `dev`, which the chart refuses here. With any other mode the
+  # api pods exit at start (`AUTH_MODE="oidc" is not supported yet.`). Ticket 04 replaces this with the real mode.
+  mode: oidc
+
+# Both origins through the chart's Ingresses; APP_ORIGIN, CONTENT_ORIGIN and NEXT_PUBLIC_CONTENT_ORIGIN are derived from
+# the hosts. The two hosts must be on different registrable domains (ADR-017): example.com and example.net here.
+ingress:
+  enabled: true
+  className: ""  # PLACEHOLDER: the company's IngressClass. Empty: the cluster's default class.
+  app:
+    host: arp.example.com  # PLACEHOLDER: the app origin
+    tlsSecretName: arp-app-tls  # PLACEHOLDER: a kubernetes.io/tls Secret for that host (empty: TLS ends before the controller)
+    # The chart's defaults are the ingress-nginx annotations (64m body size, request and response buffering off).
+    # For another controller, set its equivalents here and null the nginx ones (deploy guide › Ingress controller).
+  content:
+    host: arp-content.example.net  # PLACEHOLDER: the content origin, on another registrable domain
+    tlsSecretName: arp-content-tls  # PLACEHOLDER
+
+# Needs a CNI that enforces NetworkPolicy. The addresses are company answers; 192.0.2.0/24 is a documentation range.
+networkPolicy:
+  enabled: true
+  # PLACEHOLDER: selects the company's ingress controller pods (the default is ingress-nginx's). Values merge key by
+  # key with the chart's defaults: set a label key you drop to null (deploy guide › Ingress controller).
+  ingressController:
+    namespaceSelector:
+      matchLabels: { kubernetes.io/metadata.name: ingress-nginx }
+    podSelector:
+      matchLabels: { app.kubernetes.io/name: ingress-nginx }
+  egress:
+    database:  # PLACEHOLDER: the managed PostgreSQL 17
+      - to: [{ ipBlock: { cidr: 192.0.2.10/32 } }]
+        ports: [{ port: 5432, protocol: TCP }]
+    redis:  # PLACEHOLDER: the managed Redis 7
+      - to: [{ ipBlock: { cidr: 192.0.2.11/32 } }]
+        ports: [{ port: 6379, protocol: TCP }]
+    s3:  # PLACEHOLDER: the S3 endpoint
+      - to: [{ ipBlock: { cidr: 192.0.2.12/32 } }]
+        ports: [{ port: 443, protocol: TCP }]
+    modelGateway:  # PLACEHOLDER: the LiteLLM gateway (MVP ticket 39)
+      - to: [{ ipBlock: { cidr: 192.0.2.13/32 } }]
+        ports: [{ port: 443, protocol: TCP }]
+
+# PLACEHOLDER: the model gateway's origin (MVP ticket 39). Comma-separated if there are several.
+modelEndpointAllowlist: https://llm-gateway.example.com
+
+secrets:
+  # PLACEHOLDER: the Secret holding DATABASE_URL, REDIS_URL and LINEAGE_REDACTION_KEY (deploy guide › Secrets).
+  existingSecret: arp-secrets
+
+storage:
+  s3:
+    bucket: arp-files  # PLACEHOLDER: pre-provisioned, with the AbortIncompleteMultipartUpload lifecycle rule
+    region: eu-west-1  # PLACEHOLDER
+    # PLACEHOLDER: the Secret holding AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY. DECIDE: for pod identity instead,
+    # set "" and put the role annotation under serviceAccount.annotations.
+    existingSecret: arp-s3
+
+# REQUIRED until ticket 06 is done: RA-01's acceptance expired when Phase 6 deployment work started, and on expiry
+# sandbox execution must be disabled (docs/architecture/security-boundaries.md › RA-01, Expiry). The tool then answers
+# tool_disabled. Remove this only when the production sandbox runtime gate (ticket 06, G1) has closed.
+python:
+  PYTHON_EXECUTION_ENABLED: "false"
+
+agentWorker:
+  providerAttribution: none  # DECIDE: `none` or `pi-default` (D-01, open)
+  # PLACEHOLDER, if the gateway needs a key (MVP ticket 39): a Secret and the MODEL_SECRET_<NAME> keys to take from it.
+  # modelSecrets:
+  #   existingSecret: arp-model-secrets
+  #   names: [MODEL_SECRET_LITELLM]
+
+# The real Simulator Service needs its adapter first (ticket 07): leave jobWorker.simulator.url empty until then.
+
+# For S3 by pod identity (IRSA or workload identity), for example:
+# serviceAccount:
+#   annotations:
+#     eks.amazonaws.com/role-arn: arn:aws:iam::<account>:role/<role>
