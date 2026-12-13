@@ -34,7 +34,7 @@ test("Phase 1 demo: switch, browse, upload, edit and save, preview, chat", async
   await expect(item(page, name)).toContainText(/v1$/);
 
   // 3. Open it, edit a cell and save a new version.
-  await item(page, name).dblclick();
+  await item(page, name).click();
   const panel = activePanel(page);
   await panel.getByRole("button", { name: "Edit", exact: true }).click();
   await panel.getByRole("textbox", { name: "Row 2, flow_time_s" }).fill("26.4");

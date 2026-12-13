@@ -36,7 +36,7 @@ test("a deleted file goes to the Trash with its purge date and comes back with i
   type V = { id: string; version: number; sha256: string };
   const before = ((await (await page.request.get(`/api/v1/files/${v2.file_id}/versions`)).json()) as V[]).map(({ id, version, sha256 }) => ({ id, version, sha256 }));
   await item(page, dir).click();
-  await item(page, "report.txt").click();
+  await item(page, "report.txt").press("Space");
   await runAction(page, "Delete…");
   const confirm = page.getByRole("dialog", { name: "Delete file?" });
   await expect(confirm).toContainText("moves to the Trash");

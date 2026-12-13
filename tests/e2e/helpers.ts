@@ -69,7 +69,7 @@ export async function openFile(page: Page, path: string) {
     const f = item(page, folder);
     if ((await f.getAttribute("aria-expanded")) !== "true") await f.click();
   }
-  await item(page, name).dblclick();
+  await item(page, name).click();
   await expect(page.getByRole("tab", { name: new RegExp(`^${escapeRegExp(name)}`) })).toHaveAttribute("aria-selected", "true");
 }
 

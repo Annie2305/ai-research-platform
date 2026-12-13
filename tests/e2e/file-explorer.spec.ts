@@ -28,6 +28,7 @@ test("shows the workbench's root folders, and expands a folder to show its files
   await expect(item(page, "chart.png")).toBeVisible();
   await expect(item(page, "chart.png")).toContainText(/v1$/);
   await expect(item(page, "hostile.svg")).toBeVisible();
+  await expect(page.getByText(/^Click a file in the File Explorer/)).toBeVisible();
 
   await item(page, "figures").press("Enter");
   await expect(item(page, "chart.png")).toHaveCount(0);
@@ -143,6 +144,7 @@ test.describe("moving items (ticket 02, PR-5.3)", () => {
     await expect(item(page, dst).getByRole("treeitem", { name: file, exact: true })).toBeVisible();
     await expect(item(page, src).getByRole("treeitem", { name: file, exact: true })).toHaveCount(0);
     await expect(item(page, src)).toContainText("Empty folder");
+    await expect(page.getByTestId("panel-viewer").getByRole("tab")).toHaveCount(0);
   });
 
   test("drags a folder to the top level by dropping it on empty tree space", async ({ page }) => {
@@ -171,7 +173,7 @@ test.describe("moving items (ticket 02, PR-5.3)", () => {
     await item(page, src).focus();
     await page.keyboard.press("Enter");
     await item(page, file).focus();
-    await page.keyboard.press("Enter");
+    await page.keyboard.press("Space");
     await expect(item(page, file)).toHaveAttribute("aria-selected", "true");
 
     await runAction(page, "Move…");
@@ -194,7 +196,7 @@ test.describe("moving items (ticket 02, PR-5.3)", () => {
   test("cancelling a move while search results cover the tree puts focus in the search field, not on the page", async ({ page }) => {
     const { src, file } = await seedMoveCase(page);
     await item(page, src).click();
-    await item(page, file).click();
+    await item(page, file).press("Space");
     await runAction(page, "Move…");
     const panel = page.getByRole("region", { name: "Move item" });
     await expect(panel).toBeFocused();
@@ -249,7 +251,7 @@ test.describe("managing files (ticket 02)", () => {
     const dir = unique("ren");
     await seedFile(page, `/${dir}/before.txt`, "x");
     await item(page, dir).click();
-    await item(page, "before.txt").click();
+    await item(page, "before.txt").press("Space");
 
     await runAction(page, "Rename…");
     const dialog = page.getByRole("dialog", { name: "Rename file" });
@@ -282,7 +284,7 @@ test.describe("managing files (ticket 02)", () => {
     const dir = unique("cp");
     await seedFile(page, `/${dir}/data.csv`, "a\n1\n");
     await item(page, dir).click();
-    await item(page, "data.csv").click();
+    await item(page, "data.csv").press("Space");
     await runAction(page, "Make a copy…");
     await expect(page.getByLabel("File name", { exact: true })).toHaveValue("data copy.csv");
     await page.getByRole("button", { name: "Make copy" }).click();
@@ -294,7 +296,7 @@ test.describe("managing files (ticket 02)", () => {
     const dir = unique("del");
     await seedFile(page, `/${dir}/gone.txt`, "x");
     await item(page, dir).click();
-    await item(page, "gone.txt").click();
+    await item(page, "gone.txt").press("Space");
     await runAction(page, "Delete…");
     const confirm = page.getByRole("dialog", { name: "Delete file?" });
     await confirm.getByRole("button", { name: "Cancel" }).click();
@@ -320,7 +322,7 @@ test.describe("managing files (ticket 02)", () => {
     await page.reload();
     await item(page, dir).click();
     await expect(item(page, "notes.txt")).toContainText(/v2$/);
-    await item(page, "notes.txt").click();
+    await item(page, "notes.txt").press("Space");
     await runAction(page, "Version history");
 
     const options = page.getByTestId("version-option");
@@ -342,6 +344,9 @@ test.describe("managing files (ticket 02)", () => {
 
     await shared.getByRole("treeitem", { name: "material-properties.csv", exact: true }).click();
     await expect(page.getByTestId("explorer-target")).toHaveText("Shared: material-properties.csv (read-only)");
+    const viewer = page.getByTestId("panel-viewer");
+    await expect(viewer.getByRole("tab", { name: /^material-properties\.csv/ })).toHaveAttribute("aria-selected", "true");
+    await expect(viewer.getByTestId("version-info")).toHaveText(/^v1, /);
     await shared.getByRole("treeitem", { name: "material-properties.csv", exact: true }).click({ button: "right" });
     // Its source first (ticket 49), then read actions only.
     await expect(page.getByRole("menuitem")).toHaveText([/^Shared from /, /Open/, /Version history/]);
@@ -374,6 +379,9 @@ test("navigates the tree with the keyboard: one Tab stop, arrows, Home and End",
   await expect(item(page, "reflow-profile.md")).toBeVisible();
   await page.keyboard.press("ArrowRight"); // steps into it
   await expect(item(page, "reflow-profile.md")).toBeFocused();
+  await expect(item(page, "reflow-profile.md")).toHaveAttribute("aria-selected", "true");
+  const viewer = page.getByTestId("panel-viewer");
+  await expect(viewer.getByRole("tab")).toHaveCount(0);
   await page.keyboard.press("ArrowLeft"); // back to the parent
   await expect(item(page, "protocols")).toBeFocused();
   await page.keyboard.press("ArrowDown");
@@ -382,6 +390,9 @@ test("navigates the tree with the keyboard: one Tab stop, arrows, Home and End",
   await expect(item(page, "protocols")).toBeFocused();
   await page.keyboard.press("End");
   await expect(item(page, "reflow-profile.md")).toBeFocused();
+  await expect(viewer.getByRole("tab")).toHaveCount(0);
+  await page.keyboard.press("Enter");
+  await expect(viewer.getByRole("tab", { name: /^reflow-profile\.md/ })).toHaveAttribute("aria-selected", "true");
 });
 
 test.describe("right-click menus and the shared split (ticket 37)", () => {
@@ -394,9 +405,12 @@ test.describe("right-click menus and the shared split (ticket 37)", () => {
     await expect(menu.getByRole("menuitem")).toHaveText([/Open/, /Version history/, /Rename…/, /Move…/, /Make a copy…/, /Delete…/]);
     await expect(page.locator('[data-entry-id][aria-label="report.txt"]')).toHaveAttribute("aria-selected", "true");
     await menu.getByRole("menuitem", { name: /^Rename…/ }).click();
-    await page.getByLabel("File name", { exact: true }).fill("renamed.txt");
+    const name = page.getByLabel("File name", { exact: true });
+    await name.click();
+    await name.fill("renamed.txt");
     await page.getByRole("button", { name: "Rename" }).click();
     await expect(item(page, "renamed.txt")).toBeVisible();
+    await expect(page.getByTestId("panel-viewer").getByRole("tab")).toHaveCount(0);
 
     await item(page, dir).locator("> div").click({ button: "right" }); // the folder's own row, not its children
     await expect(page.getByRole("menu").getByRole("menuitem", { name: "New folder here…" })).toBeVisible();
@@ -775,3 +789,41 @@ async function centre(locator: ReturnType<Page["locator"]>): Promise<[number, nu
   const box = (await locator.boundingBox())!;
   return [box.x + Math.min(40, box.width / 2), box.y + box.height / 2];
 }
+
+test("single-click and double-click each select a file and open it once", async ({ page }) => {
+  const dir = unique("hc12");
+  await openWorkbench(page, "CoWoS-AP6");
+  const first = await apiUpload(page, `/${dir}/single.txt`, "Opened with a single click");
+  const second = await apiUpload(page, `/${dir}/double.txt`, "Opened with a double-click");
+  await page.reload();
+  await item(page, dir).click();
+
+  const versionsPath = (id: string) => `/api/v1/files/${id}/versions`;
+  const versionRequests = new Map<string, number>();
+  page.on("request", (request) => {
+    const path = new URL(request.url()).pathname;
+    versionRequests.set(path, (versionRequests.get(path) ?? 0) + 1);
+  });
+
+  const viewer = page.getByTestId("panel-viewer");
+  const tab = (name: string) => viewer.getByRole("tab", { name, exact: true });
+  const single = item(page, "single.txt");
+  await single.click();
+  await expect(single).toHaveAttribute("aria-selected", "true");
+  await expect(tab("single.txt")).toHaveAttribute("aria-selected", "true");
+  await expect(viewer.getByTestId("text-preview").filter({ visible: true })).toHaveText("Opened with a single click");
+
+  const double = item(page, "double.txt");
+  // The second click event in a double-click gesture must leave the viewer alone.
+  await double.locator("> div").dispatchEvent("click", { detail: 2 });
+  await expect(tab("double.txt")).toHaveCount(0);
+  await double.dblclick();
+  await expect(double).toHaveAttribute("aria-selected", "true");
+  await expect(tab("double.txt")).toHaveAttribute("aria-selected", "true");
+  await expect(viewer.getByTestId("text-preview").filter({ visible: true })).toHaveText("Opened with a double-click");
+  await expect(viewer.getByRole("tab")).toHaveCount(2);
+  // React Strict Mode can run the initial load effects twice in development for either gesture.
+  const singleClickLoads = versionRequests.get(versionsPath(first.file_id)) ?? 0;
+  expect(singleClickLoads).toBeGreaterThan(0);
+  expect(versionRequests.get(versionsPath(second.file_id))).toBe(singleClickLoads);
+});
