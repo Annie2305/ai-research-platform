@@ -3,7 +3,9 @@
 Deploys the AI Research Platform to Kubernetes from the images the repository builds (`apps/api/Dockerfile`,
 `apps/web/Dockerfile`). The contract it follows (commands, ports, health checks, environment, migrations) is
 [`docs/architecture/deployment.md`](../../../docs/architecture/deployment.md). Phase 6 tickets 01 (chart) and 02
-(Ingress and NetworkPolicies).
+(Ingress and NetworkPolicies). To install it for the company, follow the
+[deployment guide](../../../docs/architecture/deploy-guide.md); start from
+[`deploy/helm/values-production.example.yaml`](../values-production.example.yaml).
 
 ## What it deploys
 
