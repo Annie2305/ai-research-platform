@@ -24,7 +24,8 @@ Read first: `AGENTS.md`, `.scratch/mvp/handoff.md`, `docs/conventions.md`, `.scr
 | 3 | `09-database-outage-503.md` | **Done** (2026-12-13). Audit finding 2. Three rounds (Codex ×2, orchestrator round 3). |
 | 4 | `10-proxy-early-upload-refusal.md` | **Done** (2026-12-13). Audit finding 1. Three rounds (Codex ×2, worker round 3 checked by the orchestrator). |
 | 5 | `03-deployment-guide.md` | **Done** (2026-12-13). Three rounds (Codex ×2, kind runs ×3). |
-| 6 | `08-kimi-k3-handoff.md` | Needs 01–03 done. |
+| 6 | `08-kimi-k3-handoff.md` | **Done** (2026-12-13). Three rounds (Codex ×2, orchestrator round 3). Committed from a clone outside iCloud (git hung on evicted objects). |
+| — | 11, 12 | Audit findings 3 and 4; later cleanup, not this queue (Product Owner, 2026-12-13). |
 | — | 04–07 | `needs-info`; not for this queue. |
 
 ## Before ticket 01
