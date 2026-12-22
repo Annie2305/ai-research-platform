@@ -5,6 +5,7 @@ These ADRs record the decisions the owner approved on 2026-11-13:
 - **ADR-012 to ADR-022:** decided during the resolution of the [v0.3 architecture review](../architecture/architecture-review.md), recorded in spec v0.4.
 - **ADR-023:** decided by the owner on 2026-11-14, after sign-off. It amends spec v0.4.
 - **ADR-024:** decided by the owner on 2026-11-21. It amends the simulator integration in spec v0.4.
+- **ADR-026:** proposed on 2026-12-23, not yet decided. ADR-025 is kept for the production sandbox runtime (Phase 6 ticket 06).
 
 The confirmed v0.2 principles AP-01 to AP-07 are not repeated here; see the [spec](../specs/ai-research-platform-spec.md).
 
@@ -36,6 +37,7 @@ The confirmed v0.2 principles AP-01 to AP-07 are not repeated here; see the [spe
 | 022 | Cancellation propagation and one active run per session | Accepted | R-05 |
 | 023 | Library: scoped skills, tools and prompts, and Domain Bundles | Accepted. Extends ADR-014 and ADR-021. | Owner requirement, 2026-11-14 |
 | 024 | Platform-owned simulator contract with a punderfill adapter | Accepted. Supersedes ADR-005 and ADR-018 in part. | Owner decision, 2026-11-21 |
+| 026 | The agent continues after its simulations; recipe optimisation behind a replaceable seam | **Proposed** (draft, 2026-12-23) | Owner requirement, 2026-12-23 |
 
 ---
 
@@ -453,3 +455,24 @@ Letting users register arbitrary tool handlers would break security invariant I-
 - **Verification.** Run the OpenAPI contract suite against the Mock Simulator in CI, including token rejection. For Phase 6, verify the adapter against recorded punderfill responses in the company environment, using company-approved tools for responses and S3 paths. Keep GPU and numerical validation separate.
 
 **Consequences.** Tickets 21, 22 and 34 proceed against the mock and platform contract. The production adapter and its verification come later. The adapter handoff will track vendor questions about submit deduplication, status mapping, checksums, version metadata and S3 access. It is [punderfill-adapter-handoff.md](../integrations/punderfill-adapter-handoff.md).
+
+## ADR-026 — The agent continues after its simulations; recipe optimisation behind a replaceable seam
+
+> **Status: Proposed (draft, 2026-12-23).** Not decided. Requirement from the Product Owner on 2026-12-23. Tickets [13](../../.scratch/phase-6/issues/13-continue-after-simulations.md) (continuation) and [14](../../.scratch/phase-6/issues/14-recipe-optimization-loop.md) (optimisation). Extends ADR-022 and ADR-024.
+
+**Context.** The target workflow is iterative: from a layout, propose recipes, simulate them, analyse the results, propose better recipes, until a goal is met. The platform supports one round of this through chat, but two things stop the loop. First, `run_simulation` returns at once and the agent can only poll inside its turn; a real simulation outlives the turn, so a person must restart the agent after every round. Second, the algorithm that picks the next recipes is not a concept on the platform: today it is whatever the model does with the skill text. The Product Owner wants that algorithm replaceable. It will come from inside the company, is company IP, proposes a batch of `.csv` recipes per round and runs on the company's Kubernetes with GPU.
+
+**Decision (proposed).**
+
+- **Continuation after simulations.** When an agent run ended `succeeded` while simulations it submitted were still active, and all of them have since reached a terminal state, the platform starts one follow-up run in the same chat, as the same user, authorised again at that moment. A platform-authored message (marked so the UI shows it as a notice, never as the user's words) tells the agent what finished and where the results are. A sweep in the job-worker creates it, so a lost event or a crash is recovered at the next pass; the database allows at most one continuation per run. Runs that failed or were cancelled get none. A busy chat delays it. A chain cap (default 5 automatic runs since the user's last message), the ADR-019 context checks and an environment kill switch bound the cost. The model is never called by the job-worker.
+- **The optimisation algorithm is a seam, shaped by what the company provides.** If it is knowledge (rules and engineering judgement), it is a skill in a Domain Bundle and the loop is the continuation above. If it is a program, it is an **optimizer service** behind a platform-owned contract, exactly as the Simulator is (ADR-024): a deterministic Mock Optimizer for development and CI, the company's algorithm connected by an adapter inside the company, reachable only from the job-worker, holding no platform credentials. Either way:
+  - the platform scores candidates with an analysis script tool, so changing the algorithm doesn't change how recipes are judged;
+  - the history lives in Workbench files and an optimisation record, never only in the chat transcript (ADR-019 would end a long loop);
+  - each round is a batch: N recipe CSVs become N file versions and N simulations, and the next round starts when the batch is done;
+  - an engineer approves the chosen recipe before it counts as approved (ticket 35).
+- **Confidentiality.** The algorithm's code and parameter ranges, and real recipes, never enter this repository or an outside service. Real recipes reaching the model need the company's approval of the model gateway for that data (ticket 39, gate G7) and end RA-01's synthetic-only scope (gate G1).
+
+**Consequences.**
+- Ticket 13 can be built now, outside the company, against the Mock Simulator. It changes the platform contract (run trigger, platform-authored entries, new workbench events) and the web chat (a run it didn't start).
+- Ticket 14 waits on the company's answer to "rules or program". The service shape can be built against a mock before the move; the adapter is built inside the company, like ticket 07.
+- Automatic runs spend model tokens without a person present. The chain cap is the bound; a per-run tool-call limit does not exist yet and should come with it.

@@ -2,8 +2,8 @@
 
 | | |
 |---|---|
-| **Status** | Handoff for the work that continues inside the company. Written 2026-12-13 (Phase 6 ticket 08), on `feat/phase-6-deployment` after `affed73`. |
-| **Audience** | **Kimi K3**, the coding agent that takes over Phase 6 tickets 04–07 and MVP ticket 39 after the repository moves into company Git (Product Owner, 2026-12-13). Also any company engineer. No earlier context or chat history is assumed. |
+| **Status** | Handoff for the work that continues inside the company. Written 2026-12-13 (Phase 6 ticket 08), on `feat/phase-6-deployment` after `affed73`. Section 3.6 added 2026-12-23 (tickets 13–15, ADR-026). |
+| **Audience** | **Kimi K3**, the coding agent that takes over Phase 6 tickets 04–07 and 13–15 and MVP ticket 39 after the repository moves into company Git (Product Owner, 2026-12-13). Also any company engineer. No earlier context or chat history is assumed. |
 | **Model** | [punderfill adapter handoff](punderfill-adapter-handoff.md), the brief for ticket 07 |
 
 You continue a working platform. Phases 1–5 (the MVP) are done and merged: an AI research workbench where users chat
@@ -34,7 +34,7 @@ page in your next PR.
 | Current state and working rules | `.scratch/mvp/handoff.md`; older snapshots in `.scratch/mvp/handoff-archive/` |
 | Tickets | One file per ticket: `.scratch/phase-6/issues/NN-*.md` (Phase 6) and `.scratch/mvp/issues/NN-*.md` (MVP). Each has a `Status:` line near the top (`docs/agents/triage-labels.md`); finished tickets are `Status: done`. Phase 6 table: `.scratch/phase-6/tickets.md`. Format: `docs/agents/issue-tracker.md` |
 | Spec, glossary, acceptance criteria | `docs/specs/ai-research-platform-spec.md` (§ Glossary; AC-01 to AC-20; decisions D-01 to D-09) |
-| Decisions | `docs/decisions/initial-adrs.md` (ADR-001 to ADR-024; the next is ADR-025) |
+| Decisions | `docs/decisions/initial-adrs.md` (ADR-001 to ADR-024; ADR-025 is kept for ticket 06's sandbox runtime, ADR-026 is Proposed for the recipe loop, the next free is ADR-027) |
 | Gates before production | `docs/implementation-plan.md` › Phase 6, gates G1–G11 |
 | Security model and the accepted risk | `docs/architecture/security-boundaries.md`; RA-01 in §8 |
 | Deploying | `docs/architecture/deploy-guide.md` (the procedure, ticket 03), `docs/architecture/deployment.md` (reference: images, env vars, ports, open questions for IT), `deploy/helm/arp/README.md` (the chart's rules and known limits), `deploy/helm/values-production.example.yaml` (the one production values file; keeps passing `helm lint` and `helm template`) |
@@ -48,6 +48,10 @@ page in your next PR.
 Work them in this order: 06, 07, 39, 04 (Product Owner, 2026-12-13); 05 whenever the company answers. All five are
 `needs-info` today: each waits on a company answer or approval. If the next ticket is blocked on an answer, ask the
 person directing you before taking a later one.
+
+The recipe-loop tickets (section 3.6, Product Owner, 2026-12-23) come on top: 13 and 15 are `ready-for-agent` and need
+no company answer, so they are what you take while the ticket in the order above is blocked (ask first, as above); 14
+waits on the company's answers and on 13.
 
 Record each answer in the ticket's `## Comments` before building on it: the decision, the provisioning status, and a
 reference to where the details live in the company-approved system. Bucket names, S3 paths, hostnames, credentials
@@ -179,6 +183,45 @@ Whenever the company answers; nothing else waits on it.
   Compose runtime** with `SANDBOX_TESTS_REQUIRED=1` (gate G2, RA-01 C7 on the company CI). Once 06 has made the suites
   run on the production runtime, CI runs that too; a production-runtime run alone doesn't meet G2.
 
+### 3.6 Tickets 13–15: the recipe loop (ADR-026, Proposed)
+
+The goal (Product Owner, 2026-12-23): from a layout, propose recipes, simulate them, analyse the results and propose
+better recipes, round after round, with the algorithm that picks the next recipes replaceable. A fitness review on
+2026-12-23 found the platform does one round through chat, but not the loop. These tickets were left to you because
+they depend on the real simulator and on how engineers actually use the platform. ADR-026 is **Proposed**: confirm it
+with the Product Owner, and record the decision, before building on its parts that the tickets mark open.
+
+What the review found (each verified in the code on 2026-12-23; re-check before relying on it):
+
+| Gap | Where | Ticket |
+|---|---|---|
+| A simulation outlives the agent's turn: `run_simulation` returns at once, the agent can only poll, and nothing restarts it when results arrive, so a person must type "continue" every round | `apps/api/src/simulation/tools.ts`; `Chat.sendMessage` in `apps/api/src/chat/chat.ts` is the only way a run starts | 13 |
+| No limit on a run's tool calls, turns or time; the agent configuration's `limits` holds only `python.job_timeout_s` | `apps/api/src/agent-config/schema.ts`; `apps/api/src/agent-worker/runner.ts` | 15 |
+| The next-recipe algorithm is not a concept: today it is whatever the model does with the skill text | `apps/api/domain-bundles/underfill/` | 14 |
+| No recipe format: nothing validates a recipe; the Mock Simulator treats it as opaque bytes it hashes | `apps/mock-simulator/`; ticket 35 | 14, 35 |
+| No engineer approval of a generated recipe, though the domain requires one | ticket 35 Comments (2026-11-19) | 14 |
+| A long loop in one chat ends at the context window (ADR-019, fail-fast), so the history must live in Workbench files, not the transcript | ADR-019 | 13, 14 |
+
+- **Ticket 13: continue after simulations.** [`13-continue-after-simulations.md`](../../.scratch/phase-6/issues/13-continue-after-simulations.md).
+  Platform-only: it builds and tests against the Mock Simulator, no company answer needed; verify it once more with
+  the punderfill adapter (07) when that exists, because real run times are what it is for. The ticket holds the
+  behaviour, the defaults and three Product Owner questions (always on or per workbench; chain cap 5; continue after a
+  cancelled run).
+- **Ticket 15: run limits.** [`15-agent-run-limits.md`](../../.scratch/phase-6/issues/15-agent-run-limits.md). Do it
+  with or before 13: automatic runs spend tokens with no one watching. The default values are the Product Owner's.
+- **Ticket 14: the optimisation loop.** [`14-recipe-optimization-loop.md`](../../.scratch/phase-6/issues/14-recipe-optimization-loop.md).
+  Known (Product Owner, 2026-12-23): the algorithm comes from inside the company and is company IP; it proposes a
+  batch of recipes per round; a recipe is a `.csv` file; it runs on the company's Kubernetes with GPU. Open, and
+  decisive: whether it is **knowledge** (rules and judgement, so a skill, and the loop is ticket 13) or **a program**
+  (a service behind a platform-owned contract with a Mock Optimizer and an adapter, the same pattern as the
+  Simulator in ADR-024 and ticket 07). The ticket lists the questions for the company and the checklist for each
+  shape. Read the real simulator's inputs and outputs before you design the recipe CSV schema and the score.
+- **Confidentiality.** Real recipes and the algorithm are company IP: they never go in Git outside the company, in
+  fixtures or in Comments (section 5). Real recipes reaching the model need the company's approval of the model
+  gateway for that data (39, G7), and any non-synthetic data ends RA-01's acceptance (06, G1).
+- **Read first:** ADR-026 and ADR-024; the three tickets; ticket 35 and its Comments; `docs/conventions.md` ›
+  Simulations and › Built-in Domain Bundles.
+
 ## 4. Pending company IT confirmation (待公司 IT 確認)
 
 Two items the Product Owner is asking company IT about (ticket 08 Comments, 2026-12-13). Don't decide them; build on
@@ -209,6 +252,8 @@ Other company questions already recorded in the repository (answers go into the 
 | Provider attribution policy, `AGENT_PROVIDER_ATTRIBUTION` (D-01; `none` in the example values) | G5 | spec D-01; `values-production.example.yaml` |
 | Managed PostgreSQL 17 with backups and PITR, Redis 7, S3 with the multipart lifecycle rule; secret delivery; S3 by workload identity or static keys | G8 | deployment.md › Open questions 7 |
 | Whether outside Git history is allowed, must be scanned, or needs company author identities | the move | version-control.md › Moving into the company; deploy-guide.md › Moving the repository into company Git |
+| The recipe algorithm: rules (a skill) or a program (a service); its inputs, state, batch size, deployment and licence; the recipe CSV schema; the objective; stopping rules | 14 | ticket 14 › Questions for the company |
+| Whether real recipes (company IP) may reach the model through the gateway | 14, 39, G7 | ADR-026 › Confidentiality |
 
 Not yours, but they gate production too: ticket 35 (underfill content, G9), the staging fallback F-05/F-51 (G10), and
 the Phase 5 limits to accept or close (G11).
