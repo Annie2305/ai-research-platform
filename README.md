@@ -9,53 +9,39 @@ together, and every result can be traced back to the exact inputs, code and sett
 ## How it fits together
 
 ```mermaid
-flowchart TB
-    user(["Researcher<br/>(browser)"])
+flowchart LR
+    user(["Researcher"]) --> web["Web app"]
 
-    subgraph app["Platform: Docker Compose locally, one Helm chart on Kubernetes"]
-        web["Web app<br/>workbench UI: files, results, chat"]
-        api["Platform API<br/>auth, files, chat, Library, lineage"]
-        content["Content origin<br/>sandboxed previews (part of the API process)"]
-        agent["Agent worker<br/>runs the AI agent and its tools"]
-        job["Job worker<br/>simulations, Python jobs, storage"]
+    subgraph platform["AI Research Platform"]
+        web --> api["Platform API"]
+        api --> queue[["Work queue"]]
+        queue -->|chat| agent["Agent worker"]
+        queue -->|jobs| job["Job worker"]
+        api -.- data[("PostgreSQL + S3")]
     end
 
-    subgraph data["Data"]
-        pg[("PostgreSQL<br/>state, transcripts, lineage")]
-        redis[("Redis<br/>queues and live events")]
-        s3[("S3<br/>file bytes")]
+    subgraph services["Connected services"]
+        llm["LLM gateway"]
+        sim["Simulator"]
+        sandbox["Python sandbox"]
     end
 
-    subgraph ext["Outside the platform"]
-        llm["LLM gateway<br/>(LiteLLM, ticket 39)"]
-        sim["Simulator<br/>Mock Simulator now; punderfill (07)"]
-        sandbox["Sandbox Manager + Python sandbox<br/>no network; off in production until 06"]
-    end
-
-    user -->|HTTPS| web
-    web -->|REST / SSE| api
-    web -.->|previews| content
-    api --> pg
-    api --> redis
-    api --> s3
-    redis --> agent
-    redis --> job
-    agent -->|model calls| llm
-    agent --> pg
-    agent --> s3
-    job --> pg
-    job --> s3
-    job -->|submit, poll, collect| sim
-    job -->|run Python| sandbox
+    agent --> llm
+    job --> sim
+    job --> sandbox
 ```
 
-- **A researcher** works in the web app. The **Platform API** owns everything durable: who may do what, files,
-  chats, the Library of skills and tools, and the lineage of every result.
-- **The agent worker** runs the AI agent. When it uses a tool, it acts with the user's permissions, inside the workbench.
-- **The job worker** does the slow work: it submits simulations, runs Python in the sandbox, and writes results back
-  as workbench files with their lineage. It is the only service that talks to the simulator and the sandbox.
-- **Outside the platform:** the services in the right-hand box are reached through their own contracts, so each can
-  be replaced. The Mock Simulator stands in for punderfill until ticket 07.
+In one sentence: **a researcher asks the agent in chat; the agent reads the workbench's files, asks the model what
+to do, and hands simulations and Python runs to the job worker, which writes the results back as files you can trace.**
+
+- **Web app and Platform API:** what the researcher sees, and the single owner of permissions, files, chats, the
+  Library of skills and tools, and the lineage of every result.
+- **Agent worker:** runs the AI agent. Every tool it uses acts with the user's own permissions, inside the workbench.
+  When the agent starts a simulation or a Python run, that work goes on the queue for the job worker.
+- **Job worker:** the slow work. It is the only part that talks to the simulator and the sandbox.
+- **Connected services** (LLM gateway, Simulator, Python sandbox): each sits behind its own contract, so it can be swapped. Today the simulator is the Mock
+  Simulator (punderfill comes with ticket 07), the LLM gateway arrives with ticket 39, and the sandbox stays off in
+  production until ticket 06.
 
 Full component view and module-level dependencies: [docs/architecture/component-architecture.md](docs/architecture/component-architecture.md).
 
