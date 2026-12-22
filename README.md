@@ -6,6 +6,59 @@ together, and every result can be traced back to the exact inputs, code and sett
 
 > **Synthetic data only** until the production sandbox and company approvals are in place (RA-01).
 
+## How it fits together
+
+```mermaid
+flowchart TB
+    user(["Researcher<br/>(browser)"])
+
+    subgraph app["Platform: Docker Compose locally, one Helm chart on Kubernetes"]
+        web["Web app<br/>workbench UI: files, results, chat"]
+        api["Platform API<br/>auth, files, chat, Library, lineage"]
+        content["Content origin<br/>sandboxed previews (part of the API process)"]
+        agent["Agent worker<br/>runs the AI agent and its tools"]
+        job["Job worker<br/>simulations, Python jobs, storage"]
+    end
+
+    subgraph data["Data"]
+        pg[("PostgreSQL<br/>state, transcripts, lineage")]
+        redis[("Redis<br/>queues and live events")]
+        s3[("S3<br/>file bytes")]
+    end
+
+    subgraph ext["Outside the platform"]
+        llm["LLM gateway<br/>(LiteLLM, ticket 39)"]
+        sim["Simulator<br/>Mock Simulator now; punderfill (07)"]
+        sandbox["Sandbox Manager + Python sandbox<br/>no network; off in production until 06"]
+    end
+
+    user -->|HTTPS| web
+    web -->|REST / SSE| api
+    web -.->|previews| content
+    api --> pg
+    api --> redis
+    api --> s3
+    redis --> agent
+    redis --> job
+    agent -->|model calls| llm
+    agent --> pg
+    agent --> s3
+    job --> pg
+    job --> s3
+    job -->|submit, poll, collect| sim
+    job -->|run Python| sandbox
+```
+
+- **A researcher** works in the web app. The **Platform API** owns everything durable: who may do what, files,
+  chats, the Library of skills and tools, and the lineage of every result.
+- **The agent worker** runs the AI agent. When it uses a tool, it acts with the user's permissions, inside the workbench.
+- **The job worker** does the slow work: it submits simulations, runs Python in the sandbox, and writes results back
+  as workbench files with their lineage. It is the only service that talks to the simulator and the sandbox.
+- **Outside the platform:** the services in the right-hand box are reached through their own contracts, so each can
+  be replaced. The Mock Simulator stands in for punderfill until ticket 07.
+
+Full component view and module-level dependencies: [docs/architecture/component-architecture.md](docs/architecture/component-architecture.md).
+
 ## Status at a glance
 
 | | |
