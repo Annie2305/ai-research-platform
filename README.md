@@ -10,7 +10,13 @@ A multi-workbench agentic research platform built on the Pi agent runtime.
 
 ## Current phase
 
-**Phase 5: Security, sandbox and Python analysis** (starting with ticket 24; Phase 4 exited on 2026-11-22). Identity, workbenches, chat, model configuration, the Library, unified file storage (PostgreSQL staging, S3 packing, isolated previews, lineage) and simulations through the Mock Simulator run on the real API (`apps/api`, PostgreSQL/Redis, job-worker). Grants, role enforcement, audit events and the Python sandbox follow in Phase 5. **Synthetic data only.**
+**Phase 6: enterprise deployment** (from 2026-12-13). The MVP (Phases 1–5) is done and merged (tags `phase-5`, `mvp`): identity, workbenches, chat, model configuration, the Library and Domain Bundles, unified file storage, simulations through the Mock Simulator, grants, roles, audit events and the Python sandbox, on the real API (`apps/api`, PostgreSQL/Redis, agent-worker, job-worker). **Synthetic data only** (RA-01).
+
+What Phase 6 built outside the company: a Helm chart verified on a local kind cluster, Ingresses and NetworkPolicies, the deployment guide, and two outage fixes (Phase 6 tickets 01–03, 09, 10). The rest continues **inside the company** with the coding agent Kimi K3: production sandbox runtime (06), punderfill adapter (07), LiteLLM gateway (MVP 39), SSO (04), company CI (05), and the recipe loop (13–15: the agent continues after its simulations, a replaceable optimisation algorithm, run limits; ADR-026, Proposed). Until 04 and 39 are done, no install outside local/ci can serve users.
+
+- **Deploying:** [docs/architecture/deploy-guide.md](docs/architecture/deploy-guide.md) (procedure; rehearse with `deploy/kind/up.sh`), [deploy/helm/arp/README.md](deploy/helm/arp/README.md) (the chart), [docs/architecture/deployment.md](docs/architecture/deployment.md) (images, env vars, open questions for IT).
+- **Inside the company:** start with [docs/integrations/company-agent-handoff.md](docs/integrations/company-agent-handoff.md). Moving the repository: deploy-guide.md › Moving the repository into company Git (full history, never a copy of the files).
+- **Tickets:** [.scratch/phase-6/tickets.md](.scratch/phase-6/tickets.md).
 
 ## Development
 
