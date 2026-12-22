@@ -1,30 +1,98 @@
 # AI Research Platform
 
-A multi-workbench agentic research platform built on the Pi agent runtime.
+A research workbench where people chat with an AI agent that reads their files, runs Python analyses in a sandbox
+and submits simulations. Each team works in its own **workbench**: files, chats, agent settings and results stay
+together, and every result can be traced back to the exact inputs, code and settings that produced it.
 
-- **Spec (baseline, signed off):** [docs/specs/ai-research-platform-spec.md](docs/specs/ai-research-platform-spec.md) (v0.4)
-- **Architecture:** [docs/architecture](docs/architecture)
-- **Decisions:** [docs/decisions/initial-adrs.md](docs/decisions/initial-adrs.md)
-- **Contracts:** [docs/api](docs/api). The OpenAPI documents are the source of truth for generated types.
-- **Plan:** [docs/implementation-plan.md](docs/implementation-plan.md)
+> **Synthetic data only** until the production sandbox and company approvals are in place (RA-01).
 
-## Current phase
+## Status at a glance
 
-**Phase 5: Security, sandbox and Python analysis** (starting with ticket 24; Phase 4 exited on 2026-11-22). Identity, workbenches, chat, model configuration, the Library, unified file storage (PostgreSQL staging, S3 packing, isolated previews, lineage) and simulations through the Mock Simulator run on the real API (`apps/api`, PostgreSQL/Redis, job-worker). Grants, role enforcement, audit events and the Python sandbox follow in Phase 5. **Synthetic data only.**
+| | |
+|---|---|
+| **MVP (Phases 1–5)** | Done and merged, tags `phase-5` and `mvp` |
+| **Phase 6: deploy on the company's Kubernetes** | Built outside the company: Helm chart (verified on kind), Ingresses and NetworkPolicies, deployment guide, outage fixes. Continues **inside the company** with the coding agent Kimi K3 |
+| **Left for inside the company** | Production sandbox (06), punderfill simulator adapter (07), LLM gateway (MVP 39), SSO (04), company CI (05), and the recipe loop (13–15; ADR-026, Proposed) |
+| **Can it serve users yet?** | Not yet: only local and CI installs work until SSO (04) and the LLM gateway (39) are done |
 
-## Development
+Ticket list: [.scratch/phase-6/tickets.md](.scratch/phase-6/tickets.md).
 
-Requires Node.js ≥ 22.14.
+## Where to read next
+
+| If you want to… | Read |
+|---|---|
+| Understand what the platform must do | [Spec v0.4](docs/specs/ai-research-platform-spec.md) (glossary, acceptance criteria AC-01–AC-20) |
+| Know why it is built this way | [Decisions (ADRs)](docs/decisions/initial-adrs.md) · [Architecture](docs/architecture) |
+| Change an API | [Contracts](docs/api) (OpenAPI is the source of truth; run `npm run generate` after a change) |
+| Follow the rules every change keeps | [Conventions](docs/conventions.md) |
+| Deploy it | [Deployment guide](docs/architecture/deploy-guide.md) · [Helm chart](deploy/helm/arp/README.md) · [Deployment reference](docs/architecture/deployment.md) |
+| Continue the work inside the company | [Company agent handoff](docs/integrations/company-agent-handoff.md) (start here, Kimi K3) |
+| See the plan and gates | [Implementation plan](docs/implementation-plan.md) |
+
+## Quick start
+
+Requires Node.js ≥ 22.14 (and Docker for the full stack).
+
+**The whole app, with Docker:**
+
+```sh
+docker compose up --build     # web app on http://localhost:3000, signed in as `researcher`
+docker compose down -v        # stop it and delete its data
+```
+
+**Only the web app, against the mock API** (fastest for UI work):
 
 ```sh
 npm install
+npm run dev:mock                     # mock API on :8080, mock content origin on :8081
+npm run dev:web -- -H 127.0.0.1      # web app on 127.0.0.1:3000
+```
+
+**Checks before you commit:**
+
+```sh
 npm run generate      # regenerate @arp/shared-types from docs/api/*.openapi.yaml
 npm run typecheck
 npm test
-
-npm run dev:mock      # mock API on :8080, mock content origin on :8081
-npm run dev:web -- -H 127.0.0.1   # web app on 127.0.0.1:3000 (proxies /api to the mock)
 ```
+
+**Kubernetes rehearsal on your machine:** `deploy/kind/up.sh` (about 6 minutes the first time; see the
+[deployment guide › Rehearse on kind](docs/architecture/deploy-guide.md#rehearse-on-kind)).
+
+## Repository layout
+
+| Path | What it is |
+|---|---|
+| `apps/web` | Next.js user interface |
+| `apps/api` | Platform API, agent-worker and job-worker; SQL migrations in `apps/api/migrations`; built-in Domain Bundles in `apps/api/domain-bundles` |
+| `apps/mock-api` | Mock of the platform API for UI work, plus a mock content origin (ADR-017) |
+| `apps/mock-simulator` | Deterministic Mock Simulator (Python) for development and CI; never deployed |
+| `apps/sandbox-manager` | Sandbox Manager: the only holder of the container runtime socket; runs Python sandboxes |
+| `apps/sandbox-image` | The `run_python` sandbox image (Python 3.13, D-04 packages) |
+| `packages/agent-runtime` | The agent loop on the Pi runtime |
+| `packages/shared-types` | Types generated from the OpenAPI contracts. Don't edit `src/generated` by hand |
+| `deploy/helm`, `deploy/kind` | Helm chart and the local kind rehearsal |
+| `tests/e2e`, `tests/simulator-contract` | Playwright E2E suites; the simulator contract suite (AC-14) |
+| `docs/` | Spec, architecture, decisions, contracts, conventions |
+| `.scratch/` | Tickets (one Markdown file each) and the current handoff |
+
+**Toolchain note.** TypeScript is pinned to 5.9.3, because `openapi-typescript` 7.13 requires TypeScript 5.x. All dependency versions are pinned exactly (`.npmrc` `save-exact`).
+
+---
+
+## Reference
+
+Details for running each part and each test suite. Sections are named after the feature and the ticket that built it.
+
+- [Real API (identity and workbenches)](#real-api-identity-and-workbenches): Docker, without Docker, dev auth, tests
+- [Mock Simulator contract tests (AC-14)](#mock-simulator-contract-tests-ac-14)
+- [Simulations](#simulations-ticket-22)
+- [Sandbox Manager and AC-13](#sandbox-manager-and-ac-13-ticket-26)
+- [Python analysis, `run_python` and AC-15](#python-analysis-run_python-and-ac-15-ticket-27)
+- [Models and agent configuration](#models-and-agent-configuration-ticket-13)
+- [File storage](#file-storage-ticket-15) · [Lineage and chat attachments](#lineage-and-chat-attachments-ticket-18) · [Content origin, previews and download links](#content-origin-previews-and-download-links-ticket-17) · [Object storage and packing](#object-storage-and-packing-ticket-16)
+- [Library API](#library-api-tickets-3031), including Domain Bundles and preset tools
+- [Removing a workbench](#removing-a-workbench) · [Fonts on Linux](#fonts-on-linux)
 
 ### Real API (identity and workbenches)
 
@@ -306,25 +374,7 @@ Settings contains model, instructions and response preferences; item enablement 
 Library** action opens that view after settings changes have been saved. Library includes search and section shortcuts.
 The Library uses the real API; its browser fault/permission tests use route fixtures in the mock suite.
 
-### Removing a workbench
-
-An owner can choose **Delete current workbench…** in the workbench switcher and confirm its exact name.
-Editors and viewers cannot delete it. Queued or running agent runs must finish or be cancelled first.
-Removal is a soft delete: the workbench leaves listings and normal access checks reject it, while database
-records and lineage are retained. There is no workbench restore or permanent-purge action. If no accessible
-workbench remains, the home screen offers **Create workbench**. Apply migration `0007` before updating the API.
-The real metadata/chat backend and the development mock file service remain separate stores; deletion is not
-synchronized between them. The mixed preview is not the production storage implementation.
-
-### Fonts on Linux
-
-Typography uses local system sans/monospace stacks, with explicit Linux CJK (Noto Sans CJK TC, Noto Sans TC,
-WenQuanYi) and monospace (DejaVu, Liberation, Noto) fallbacks. No external font service or build-time font
-download is required. Fonts render on the **browser's machine**, so deploying the server on Linux does not
-change a Mac/Windows user's installed fonts. Managed Linux browser images should include CJK-capable fonts;
-otherwise Chinese glyph coverage depends on the available generic fallback. Validate English/繁體中文 labels,
-scientific symbols, CSV cells, code and 200% zoom on the actual client image. Identical cross-OS letterforms
-would require a separate decision to ship licensed font assets; the current stack does not bundle them.
+#### Domain Bundles, built-in bundles and preset tools
 
 Domain Bundles use the same authoring/version/history routes with `kind: "bundle"`, `domain`, `name`, `description`,
 `version` and `manifest: { skills: [], tools: [], prompts: [], parameters?, limits? }`. Every reference must be
@@ -391,15 +441,22 @@ token counter, so fixed-input estimates conservatively use UTF-8 bytes as tokens
 provider could fit. This estimate is not an exact cross-provider guarantee. Expanded messages and later conversation
 remain subject to admission/runtime `context_exceeded`; content is never truncated or compacted automatically.
 
-### Workspace layout
+### Removing a workbench
 
-| Path | Purpose |
-|---|---|
-| `apps/web` | Next.js UI |
-| `apps/api` | Platform API: identity, workbenches, membership authorisation; SQL migrations in `apps/api/migrations` |
-| `apps/mock-api` | Phase 1 mock of the platform API, plus a mock content origin (ADR-017) |
-| `apps/sandbox-manager` | Sandbox Manager (ticket 26): the only holder of the container runtime socket; runs Python sandboxes, stages inputs, validates outputs |
-| `apps/sandbox-image` | The `run_python` sandbox image (Python 3.13, D-04 packages) |
-| `packages/shared-types` | Types generated from the OpenAPI contracts. Don't edit `src/generated` by hand. |
+An owner can choose **Delete current workbench…** in the workbench switcher and confirm its exact name.
+Editors and viewers cannot delete it. Queued or running agent runs must finish or be cancelled first.
+Removal is a soft delete: the workbench leaves listings and normal access checks reject it, while database
+records and lineage are retained. There is no workbench restore or permanent-purge action. If no accessible
+workbench remains, the home screen offers **Create workbench**. Apply migration `0007` before updating the API.
+The real metadata/chat backend and the development mock file service remain separate stores; deletion is not
+synchronized between them. The mixed preview is not the production storage implementation.
 
-**Toolchain note.** TypeScript is pinned to 5.9.3, because `openapi-typescript` 7.13 requires TypeScript 5.x. All dependency versions are pinned exactly (`.npmrc` `save-exact`).
+### Fonts on Linux
+
+Typography uses local system sans/monospace stacks, with explicit Linux CJK (Noto Sans CJK TC, Noto Sans TC,
+WenQuanYi) and monospace (DejaVu, Liberation, Noto) fallbacks. No external font service or build-time font
+download is required. Fonts render on the **browser's machine**, so deploying the server on Linux does not
+change a Mac/Windows user's installed fonts. Managed Linux browser images should include CJK-capable fonts;
+otherwise Chinese glyph coverage depends on the available generic fallback. Validate English/繁體中文 labels,
+scientific symbols, CSV cells, code and 200% zoom on the actual client image. Identical cross-OS letterforms
+would require a separate decision to ship licensed font assets; the current stack does not bundle them.
